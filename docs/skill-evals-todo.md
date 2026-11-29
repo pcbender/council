@@ -151,3 +151,8 @@ Distilled from Philipp Schmid's talk *"Don't Ship Skills Without Evals"* (AI Eng
     - Repo code goes to third-party providers: respect `Allowed paths`, never send `.env` or secrets, and support restricting to zero-data-retention providers.
     - Enabling it is a Tier 2 config change.
   - **Touch points:** new adapter beside `run_ollama_task` in `scripts/council.py`; `check` status line; routing rules in `SKILL.md` §2; tests with a mocked HTTP endpoint.
+
+- [ ] **Minor follow-ups from the `skill-evals` cross-reviews (2026-11-29)**
+  - `scripts/council_install.py` `_release_files`: a symlink or junction at `references/` is silently skipped, so the release builds without the reference files. Fail loudly instead. (codex, round 5)
+  - `scripts/policy_gate.py` `commit_gate`: a commit preceded by a Git-Bash `cd /d/...` is denied with "cannot locate repository state", because the POSIX path is resolved as a Windows path. It fails closed, but it blocks legitimate commits; normalize MSYS paths. (chair, round 3)
+  - Gate-review loop cost: open-ended re-reviews of `evals/validators.py` kept finding new trace-shape edge cases across 5 rounds. Consider scoping review briefs by default for test-harness code (blocker/major only for bundled-case misgrades).
