@@ -315,6 +315,9 @@ def fixture_command(args, kind, handler, argv, started, load_config, live):
 
         contained(root / ".council/council.config.json", root)
         config = load_config(home=root)
+        # Provider subprocesses in evaluations use the controlled live launcher
+        # or canned adapters. Keep quota probes outside the fixture protocol.
+        args.quota = False
         if live:
             configure_live(config, root, settings)
         else:

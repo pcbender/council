@@ -80,6 +80,24 @@ class DistributionTest(unittest.TestCase):
         self.assertFalse(self.app.exists())
         self.assertTrue(all(not (self.home / relative).exists() for relative in installer.HOST_PATHS.values()))
 
+    def test_release_with_quota_runner_requires_both_modules(self):
+        release = self.bundle("1.0.0", "quota")
+        payload = self.root / "quota-payload"
+        installer._unpack_release(release.read_bytes(), payload, "1.0.0")
+        for name in installer.QUOTA_FILES:
+            self.assertTrue((payload / name).is_file())
+            (payload / name).unlink()
+        with self.assertRaisesRegex(ValueError, "Incomplete Council quota modules"):
+            installer._release_files(payload)
+
+        incomplete = io.BytesIO()
+        with zipfile.ZipFile(release) as src, zipfile.ZipFile(incomplete, "w") as out:
+            for name in src.namelist():
+                if name not in installer.QUOTA_FILES:
+                    out.writestr(name, src.read(name))
+        with self.assertRaisesRegex(ValueError, "Incomplete Council quota modules"):
+            installer._unpack_release(incomplete.getvalue(), self.root / "incomplete", "1.0.0")
+
     def test_migrate_legacy_links_config_and_own_hooks(self):
         old = self.root / "Former Checkout"
         installer._unpack_release(self.bundle("1.0.0", "old").read_bytes(), old, "1.0.0")

@@ -19,7 +19,7 @@ Each CLI uses its own skill-trigger prefix in chat:
 | **Ask** | `council <question>` | Open design/architecture deliberation across the council |
 | **Task** | `council task <what to do>` | Dispatches a worker (`ollama`, `codex`, `claude`, or `gemini`) inside an isolated `.council/worktrees/` branch |
 | **Review** | `council review` | Voting council reviews the staged diff and runs the fail-closed `gate` |
-| **Check** | `council check` | Reports member auth, rolling 5h/24h usage, quota cooldowns, and installed/warm Ollama models |
+| **Check** | `council check` | Reports member auth, provider-reported five-hour and weekly quota, Council dispatch counts and cooldowns, and installed or warm Ollama models |
 
 Run artifacts live in `.council/runs/` and isolated task worktrees in `.council/worktrees/`. Add `.council/` to each repo's `.gitignore` (`task` mode refuses to run without it).
 
@@ -82,13 +82,19 @@ python -m unittest discover -s tests -v
 `council.config.json` defines semantic tiers (`fast`, `standard`, `deep`) mapped to each CLI's `--model` and reasoning `--effort` flags, while `delegates.ollama` configures local worker models, context size (`num_ctx`), and `keep_alive`.
 
 Because subscription rate limits are account-wide across repositories, `council.py` maintains a lightweight rolling ledger in `~/.council/state.json`:
-- Tracks 5-hour and 24-hour dispatch counts per agent. These are local counts, not a measure of remaining subscription quota.
+- Tracks 5-hour and 24-hour Council dispatch counts per agent.
 - Automatically places a member into a 60-minute cooldown if a run hits `QUOTA` (clearable early with `python scripts/council.py check --clear-cooldown <member|all>`).
 - Queries Ollama's `/api/tags` and `/api/ps` so the Chairman can see which local model is already warm in VRAM.
 
+### Subscription quota and assignments
+
+`python scripts/council.py check --chairman codex` reads signed-in provider quota through Codex App Server, Antigravity's standalone `/usage`, and the version-gated Claude Code usage control request. These probes start no model turns. `--no-quota` skips provider probes. `--json` includes quota buckets, the configured model/effort profiles, and assignments ordered by quota within each tier under the standard gate. A CLI default stays unresolved unless the provider supplies its identity. Unknown or unreported windows remain visible.
+
+Models can share an account or group quota. Antigravity's Claude and GPT group is part of the Google sign-in. Assess the assigned model's applicable buckets and the reviewers' capacity before selecting a route. Keep task fit and the run's voting policy in the assignment decision. A fresh, known exhausted route stops dispatch before worktree creation. Near-limit routes warn, and critical shared buckets admit one Council dispatch at a time. Unknown quota falls back to the existing dispatch behavior. The dispatch commands accept `--ignore-quota` for an explicit override. The provider still applies its limits.
+
 ## Chair Failover (opt-in)
 
-A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. It is a manual, user-confirmed handoff: Council does not launch CLIs, call provider APIs or read remaining quota.
+A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility.
 
 ```powershell
 $council = "$HOME/.council/app/scripts/council.py"

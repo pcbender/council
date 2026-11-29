@@ -67,6 +67,7 @@ class ShimTests(unittest.TestCase):
     def test_check_chair_report_and_refused_installers_keep_user_state(self):
         status = json.loads(self.invoke("check", "--chairman", "codex", "--json").stdout)
         self.assertEqual(set(status["voting_members"]), {"gemini", "claude"})
+        self.assertEqual({row["quota"]["status"] for row in status["members"]}, {"skipped"})
         self.assertEqual(status["delegates"][0]["status"], "ready")
         self.settings("ollama_offline")
         offline = json.loads(self.invoke("check", "--json").stdout)["delegates"][0]

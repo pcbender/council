@@ -37,6 +37,7 @@ RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
 RELEASE_FILES = ("README.md", "SKILL.md", "VERSION", "council.config.json",
                  "scripts/council.py", "scripts/council_install.py", "scripts/policy_gate.py")
+QUOTA_FILES = ("scripts/council_quota.py", "scripts/council_quota_probes.py")
 MAX_RELEASE_SIZE = 4 * 1024 * 1024
 
 
@@ -90,8 +91,18 @@ def _reference_name(name: str) -> bool:
     return not re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", stem, re.I)
 
 
+def _validate_quota_files(files: set[str], runner: bytes) -> None:
+    quota_files = files.intersection(QUOTA_FILES)
+    uses_quota = b"from council_quota import " in runner or b"from council_quota_probes import " in runner
+    if (uses_quota or quota_files) and quota_files != set(QUOTA_FILES):
+        raise ValueError("Incomplete Council quota modules")
+
+
 def _release_files(source: Path) -> set[str]:
     files = set(RELEASE_FILES)
+    files.update(name for name in QUOTA_FILES if (source / name).is_file())
+    runner = source / "scripts/council.py"
+    _validate_quota_files(files, runner.read_bytes() if runner.is_file() and not _is_reparse(runner) else b"")
     if (source / "LICENSE").is_file() and not _is_reparse(source / "LICENSE"):
         files.add("LICENSE")
     refs = source / "references"
@@ -187,6 +198,7 @@ def _unpack_release(data: bytes, destination: Path, version: str) -> None:
             raise ValueError("Release ZIP does not contain the expected Council files")
         if sum(info.file_size for info in infos) > MAX_RELEASE_SIZE:
             raise ValueError("Unpacked release exceeds the Council release size limit")
+        _validate_quota_files(set(names), bundle.read("scripts/council.py"))
         for name in names:
             target = destination / name
             target.parent.mkdir(parents=True, exist_ok=True)
