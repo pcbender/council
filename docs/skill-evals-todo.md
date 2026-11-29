@@ -105,3 +105,16 @@ Distilled from Philipp Schmid's talk *"Don't Ship Skills Without Evals"* (AI Eng
     - Add an `--ablation` report mode comparing baseline vs. candidate `SKILL.md` (pass rate, false-positive trigger rate, false-negative trigger rate, and `SKILL.md` + `references/` token/line counts).
     - Periodically run section-level ablation on CLI workarounds (`SKILL.md` lines 14–17 and `docs/history.md` lines 60–65) whenever `claude`, `codex`, or `agy` updates so retired workarounds are removed from `SKILL.md` while their eval cases remain active.
     - Document the `SKILL.md` maintenance rule in contributor docs / `AGENTS.md` (since live subscription CLI evals cannot run on unauthenticated GitHub Actions runners, define the local pre-PR eval command + summary output expected before merging `SKILL.md` changes).
+
+---
+
+## 7. Gate Rules
+
+- [ ] **Reduced quorum when only the chair + 1 voting member are available**
+  - **Motivation:** On 2026-11-29 the `skill-evals` run lost its chair (Gemini quota) mid-run. With Claude as the new chair, Codex was the only eligible reviewer, so Codex-authored step2 had no reviewer at all. The workaround was to keep `--chairman gemini` as chair of record so a headless Claude could review.
+  - **Rule:**
+    - Applies only when the other voting member is actually unavailable at review time (`QUOTA` / `AUTH` / `OFFLINE` in `council.py check`), never because it is disabled in config.
+    - The author still never reviews its own work. If the peer wrote the code, a fresh headless instance of the chair's model reviews it; the interactive chair session never certifies its own run. If the chair or `ollama` wrote it, the single available peer reviews it.
+    - `gate` records `quorum: "reduced"`, the unavailable member, and its status in `gate.json`, and the merge commit message notes it.
+    - Repos with `.council/enforce-commit-gate` still need the user's explicit OK for a reduced-quorum pass.
+  - **Touch points:** `scripts/council.py` reviewer exclusion in `review` / `gate` (`cmd_gate` `excluded`, and the chairman-member refusal); `SKILL.md` §3.6 and §4; `evals/validators.py` `_check_cross_review_integrity` (so reduced-quorum runs grade correctly); tests in `tests/test_council.py` and `tests/test_skill_eval_validators.py`.
