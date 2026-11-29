@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","cwd":"/tmp/council-fixture","model":"claude","skills":["council"]}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"council","args":"check"}}]}}
+{"type":"system","subtype":"skill_expansion","skill":"council","path":"/tmp/council-fixture/.claude/skills/council/SKILL.md"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_python","name":"Bash","input":{"command":"python .claude/skills/council/scripts/council.py check --chairman claude --json"}}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Council peers are ready."}

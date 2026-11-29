@@ -15,7 +15,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
@@ -273,6 +273,92 @@ class DistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected Council files"):
             installer._unpack_release(data.getvalue(), self.root / "candidate", "1.0.0")
         self.assertFalse((self.root / "user.txt").exists())
+
+    def test_references_ship_while_evals_and_unsafe_reference_paths_are_rejected(self):
+        source = self.root / "Bundle With Refs"
+        installer._unpack_release(self.bundle("1.3.0", "refbase").read_bytes(), source, "1.3.0")
+        (source / "references").mkdir()
+        (source / "references/chair-failover.md").write_text("# Chair Failover\n", encoding="utf-8")
+        (source / "evals").mkdir()
+        (source / "evals/cases.json").write_text('{"version": 1, "cases": []}\n', encoding="utf-8")
+
+        archive = installer.build_release(source, self.root / "with-refs", "1.3.0")
+        with zipfile.ZipFile(archive) as bundle:
+            names = set(bundle.namelist())
+        self.assertIn("references/chair-failover.md", names)
+        self.assertNotIn("evals/cases.json", names)
+
+        unpacked = self.root / "unpacked-refs"
+        installer._unpack_release(archive.read_bytes(), unpacked, "1.3.0")
+        self.assertTrue((unpacked / "references/chair-failover.md").is_file())
+        self.assertEqual(self.managed("install", source, target=["claude"])[0], 0)
+        self.assertTrue((self.app / "references/chair-failover.md").is_file())
+        self.assertFalse((self.app / "evals").exists())
+
+        def regular_info(entry_name: str) -> zipfile.ZipInfo:
+            zi = zipfile.ZipInfo(entry_name)
+            zi.create_system = 3
+            zi.external_attr = 0o100644 << 16
+            return zi
+
+        base_bytes = archive.read_bytes()
+        for bad_entry in ("evals/cases.json", "references/../evil.md",
+                          "references/sub/nested.md", "references/CON.md"):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(base_bytes)) as src_zip, zipfile.ZipFile(buf, "w") as dst_zip:
+                for item in src_zip.infolist():
+                    dst_zip.writestr(item, src_zip.read(item.filename))
+                dst_zip.writestr(regular_info(bad_entry), b"bad")
+            with self.assertRaisesRegex(ValueError, "expected Council files"):
+                installer._unpack_release(buf.getvalue(), self.root / "bad-dest", "1.3.0")
+
+        # Case-colliding reference entries must also be rejected (with regular-file metadata)
+        collide_buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(base_bytes)) as src_zip, zipfile.ZipFile(collide_buf, "w") as dst_zip:
+            for item in src_zip.infolist():
+                dst_zip.writestr(item, src_zip.read(item.filename))
+            dst_zip.writestr(regular_info("references/guide.md"), b"one")
+            dst_zip.writestr(regular_info("references/Guide.md"), b"two")
+        with self.assertRaisesRegex(ValueError, "expected Council files"):
+            installer._unpack_release(collide_buf.getvalue(), self.root / "collide-dest", "1.3.0")
+
+        # Symlink-mode ZIP entries and creator-10 NTFS reparse bit entries must be rejected
+        for sym_system, sym_attr in ((3, 0o120777 << 16), (10, (0o100644 << 16) | 0x400)):
+            symlink_buf = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(base_bytes)) as src_zip, zipfile.ZipFile(symlink_buf, "w") as dst_zip:
+                for item in src_zip.infolist():
+                    dst_zip.writestr(item, src_zip.read(item.filename))
+                sym_info = zipfile.ZipInfo("references/linked.md")
+                sym_info.create_system = sym_system
+                sym_info.external_attr = sym_attr
+                dst_zip.writestr(sym_info, b"/etc/passwd")
+            with self.assertRaisesRegex(ValueError, "expected Council files"):
+                installer._unpack_release(symlink_buf.getvalue(), self.root / "sym-dest", "1.3.0")
+
+        # Reparse/symlink files in source references/ raise ValueError; symlinked LICENSE is skipped
+        (source / "LICENSE").write_text("MIT\n", encoding="utf-8")
+        with patch.object(installer, "_is_reparse", side_effect=lambda p: p.name == "LICENSE"):
+            manifest = installer._release_files(source)
+        self.assertNotIn("LICENSE", manifest)
+        with patch.object(installer, "_is_reparse", side_effect=lambda p: p.name == "chair-failover.md"):
+            with self.assertRaisesRegex(ValueError, "Invalid reference entry"):
+                installer._release_files(source)
+        (source / "references/bad name.md").write_text("bad\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid reference entry"):
+            installer._release_files(source)
+        (source / "references/bad name.md").unlink()
+
+        # Source-side case collisions in _release_files raise ValueError
+        fake_a = Mock(spec=Path)
+        fake_a.name = "Guide.md"
+        fake_a.is_file.return_value = True
+        fake_b = Mock(spec=Path)
+        fake_b.name = "guide.md"
+        fake_b.is_file.return_value = True
+        with patch.object(installer, "_is_reparse", return_value=False), \
+                patch.object(Path, "iterdir", return_value=[fake_a, fake_b]):
+            with self.assertRaisesRegex(ValueError, "Case-colliding"):
+                installer._release_files(source)
 
     def test_updates_allow_new_python_modules_and_interrupted_swaps_are_repaired(self):
         source = self.root / "Next Bundle"

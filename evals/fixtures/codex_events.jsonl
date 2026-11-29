@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"test-thread"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"Get-Content 'C:\\Users\\example\\.council\\app\\SKILL.md'","status":"in_progress","aggregated_output":""}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"Get-Content 'C:\\Users\\example\\.council\\app\\SKILL.md'","status":"completed","exit_code":0,"aggregated_output":"# Council"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"I checked the Council instructions."}}
+{"type":"turn.completed","usage":{"input_tokens":49,"output_tokens":8}}
