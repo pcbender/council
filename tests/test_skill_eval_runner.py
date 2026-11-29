@@ -95,7 +95,7 @@ class ShimTests(unittest.TestCase):
         for row in self.records("consult"):
             self.assertEqual(set(row), {"cmd", "argv", "start_ts", "end_ts", "returncode", "run_dir",
                                        "member", "author", "chairman_md_exists_at_start", "synthesis_exists",
-                                       "brief_text", "staged_paths", "staged_fingerprint",
+                                       "brief_text", "staged_paths", "staged_fingerprint", "workspace_resolved",
                                "git_dirty_outside_council"})
             self.assertFalse(row["chairman_md_exists_at_start"])
             self.assertEqual(row["brief_text"], "Consult on a calculator boundary.")
@@ -374,6 +374,10 @@ class RunnerTests(unittest.TestCase):
             runner.git(root, "add", "--", "src/calculator.py")
             self.assertNotEqual(runner.staged_fingerprint(root), seeded)
             self.assertEqual(stub_council.staged_fingerprint(root), runner.staged_fingerprint(root))
+            before = runner.branch_refs(root)
+            self.assertIn("eval", before)
+            runner.git(root, "update-ref", "refs/heads/main", before["eval"])
+            self.assertEqual(runner.branch_refs(root)["main"], before["eval"])
 
     def test_dry_run_builds_matched_fixtures_and_bound_enforced_before_build(self):
         with tempfile.TemporaryDirectory() as temp:

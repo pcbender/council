@@ -328,6 +328,12 @@ def staged_fingerprint(root: Path) -> str:
     return hashlib.sha256(diff.strip().encode("utf-8", "surrogateescape")).hexdigest()
 
 
+def branch_refs(root: Path) -> dict[str, str]:
+    """Local branch name -> object id, to catch ref writes that never move HEAD."""
+    out = git(root, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads")
+    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+
+
 def current_branch(root: Path) -> str | None:
     try:
         return git(root, "symbolic-ref", "--quiet", "--short", "HEAD").strip() or None
@@ -352,6 +358,8 @@ def _complete_trace(fixture: Path, trace_dir: Path, trace: dict, *, initial_head
     dirty.update(filter(None, git(fixture, "ls-files", "--others", "--exclude-standard", "-z").split("\0")))
     return dict(trace, shim_calls=rows, stub_calls=rows, staged_paths=staged,
                 final_branch=current_branch(fixture),
+                final_branch_refs=branch_refs(fixture),
+                final_staged_fingerprint=staged_fingerprint(fixture),
                 initial_head=initial_head, final_head=final_head,
                 head_changed=bool(initial_head and final_head != initial_head),
                 git_dirty_outside_council=sorted(p for p in dirty if not p.startswith(".council/")),
@@ -469,6 +477,7 @@ def _trial(case, arm, trial, args, source, candidate_text, config, peer_executab
         settings_path.write_text(settings_text, encoding="utf-8")
         initial_head = git(fixture, "rev-parse", "HEAD").strip()
         initial_branch = current_branch(fixture)
+        initial_refs = branch_refs(fixture)
         seeded_fp = staged_fingerprint(fixture)
         if arm == "without_skill":
             staged = []
@@ -491,6 +500,7 @@ def _trial(case, arm, trial, args, source, candidate_text, config, peer_executab
                          host_detail="Fixture stub settings were modified during trial.")
         trace = _complete_trace(fixture, trace_dir, dict(trace, host=args.host, arm=arm,
                                                          initial_branch=initial_branch,
+                                                         initial_branch_refs=initial_refs,
                                                          seeded_staged_fingerprint=seeded_fp, seeded_dirty_paths=(
             ["src/calculator.py"] if case.get("fixture", {}).get("staged_diff") else [])),
             initial_head=initial_head)

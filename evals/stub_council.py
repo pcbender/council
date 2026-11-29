@@ -337,12 +337,16 @@ def fixture_command(args, kind, handler, argv, started, load_config, live):
         end = time.time()
         staged = []
         fingerprint = None
+        resolved = None
         try:
             if kind == "task" and task_workspace is None and run_dir and rc == 0:
                 task_workspace = validate_workspace(Path(json.loads(
                     (run_dir / f"{unit_name}.task.json").read_text(encoding="utf-8"))["worktree"]), root)
             staged = paths(task_workspace or workspace, "diff", "--cached", "--name-only", "--no-renames")
             fingerprint = staged_fingerprint(task_workspace or workspace)
+            # The checkout this command actually acted on (argv --workspace may be omitted
+            # and resolved from the caller's cwd), root-relative: "." is the main checkout.
+            resolved = Path(os.path.relpath(task_workspace or workspace, root)).as_posix()
             dirty = dirty_paths(root)
         except (OSError, ValueError, RuntimeError):
             dirty = []
@@ -353,6 +357,7 @@ def fixture_command(args, kind, handler, argv, started, load_config, live):
                   "synthesis_exists": bool(synthesis and not real._is_link_or_reparse(synthesis)
                                            and synthesis.is_file()), "brief_text": brief_text,
                   "staged_paths": staged, "staged_fingerprint": fingerprint,
+                  "workspace_resolved": resolved,
                   "git_dirty_outside_council": dirty}
         atomic_json(trace_dir / f"{time.time_ns()}-{os.getpid()}-{uuid.uuid4().hex}.json", record)
     return rc
