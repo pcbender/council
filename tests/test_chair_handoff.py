@@ -1,0 +1,575 @@
+"""Chair ledger and failover tests with stub members (no real CLI or network is used)."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import council  # noqa: E402
+import policy_gate  # noqa: E402
+
+PASS = '```json\n{"verdict": "pass", "findings": []}\n```'
+
+
+def sh(cwd, *args):
+    subprocess.run(args, cwd=cwd, check=True, capture_output=True)
+
+
+class ChairHandoffTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / "elsewhere").mkdir()
+        env = {k: str(root / "elsewhere") for k in ("TEMP", "TMP", "TMPDIR")}
+        env["COUNCIL_STATE_PATH"] = str(root / "state.json")
+        env_patch = patch.dict(os.environ, env)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        sh(self.repo, "git", "init", "-q", "-b", "main")
+        sh(self.repo, "git", "config", "user.email", "t@t")
+        sh(self.repo, "git", "config", "user.name", "t")
+        (self.repo / ".gitignore").write_text(".council/\n")
+        (self.repo / "a.txt").write_text("a\n")
+        sh(self.repo, "git", "add", ".")
+        sh(self.repo, "git", "commit", "-qm", "init")
+        sh(self.repo, "git", "checkout", "-q", "-b", "claude/work")
+        self.run_dir = self.repo / ".council" / "runs" / "h1"
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "brief.md").write_text("question\n")
+        (self.run_dir / "task.md").write_text("# Task\n\n## Allowed paths\n- src/**\n")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
+
+        config = json.loads(json.dumps(council.DEFAULT_CONFIG))
+        config["delegates"] = {}
+        patches = [patch.object(council, "load_config", return_value=config)]
+        for adapter in council.ADAPTERS.values():
+            patches += [patch.object(adapter, "executable", return_value="stub"),
+                        patch.object(adapter, "check_auth", return_value="stub auth")]
+        self.answer = PASS
+        patches.append(patch.object(council, "run_member", side_effect=self.fake_member))
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def fake_member(self, name, prompt_file, workspace, out_dir, cfg, timeout, write=False, **kwargs):
+        if write:
+            (workspace / "src").mkdir(exist_ok=True)
+            (workspace / "src" / f"{name}.py").write_text("x = 1\n")
+        return council.RunResult(member=name, ok=True, text=self.answer, exit_code=0)
+
+    # -- helpers -----------------------------------------------------------
+    def cli(self, *argv):
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["council.py", *map(str, argv)]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = council.main()
+        return code, out.getvalue()
+
+    def ok(self, *argv):
+        code, out = self.cli(*argv)
+        self.assertEqual(code, 0, out)
+        return out
+
+    def refused(self, text, *argv):
+        code, out = self.cli(*argv)
+        self.assertEqual(code, 2, out)
+        self.assertIn(text, out)
+
+    def chair(self, action, *extra):
+        return ("chair", action, "--dir", self.run_dir, *extra)
+
+    def own(self, chair="claude", epoch=1):
+        return ("--chairman", chair, "--epoch", epoch)
+
+    def run_cmd(self, kind, member, chair="claude", epoch=1):
+        return (kind, "--member", member, "--brief", self.run_dir / "brief.md", *self.own(chair, epoch))
+
+    def task(self, member, chair="claude", epoch=1, *extra):
+        return ("task", "--member", member, "--brief", self.run_dir / "task.md", *self.own(chair, epoch), *extra)
+
+    def gate(self, chair="claude", epoch=1):
+        return ("gate", "--dir", self.run_dir, *self.own(chair, epoch))
+
+    def init(self, *extra):
+        self.ok(*self.chair("init", "--chairman", "claude", *extra))
+
+    def offer(self, to="codex", chair="claude", epoch=1):
+        return self.ok(*self.chair("offer", *self.own(chair, epoch), "--to", to, "--user-confirmed"))
+
+    def accept(self, who="codex", epoch=1, *extra):
+        return self.chair("accept", *self.own(who, epoch), "--user-confirmed", *extra)
+
+    def ledger(self):
+        return json.loads((self.run_dir / "chair.json").read_text(encoding="utf-8"))
+
+    def status(self):
+        return json.loads(self.ok(*self.chair("status", "--json")))
+
+    def hook(self):
+        return policy_gate.commit_gate(self.repo, [], [], [], "git commit -m x")
+
+    # -- tests -------------------------------------------------------------
+    def test_command_path_confirmation_and_old_chair_fence(self):
+        self.init()
+        self.refused("already has", *self.chair("init", "--chairman", "claude"))
+        status = self.status()
+        self.assertEqual([c["name"] for c in status["candidates"]], ["codex", "gemini"])
+        self.assertEqual({c["quota"] for c in status["candidates"]}, {"unverified"})
+        self.assertEqual(status["candidates"][1]["auth"], "unknown")
+        self.assertIn("chair offer", status["next_commands"][0])
+
+        self.refused("chair-ledgered", "consult", "--member", "codex", "--brief", self.run_dir / "brief.md")
+        self.refused("Stale", *self.run_cmd("consult", "codex", epoch=0))
+        self.refused("Stale", *self.run_cmd("consult", "claude", chair="codex"))
+        self.ok(*self.run_cmd("consult", "gemini"))
+        self.refused("user's confirmation", *self.chair("offer", *self.own(), "--to", "codex"))
+        self.assertIn("chair accept", self.offer())
+
+        for command in (self.run_cmd("ask", "gemini"), self.run_cmd("review", "gemini"), self.gate(),
+                        self.task("codex"), ("cleanup", "--dir", self.run_dir, *self.own()),
+                        self.chair("checkpoint", *self.own())):
+            with self.subTest(command=command[:3]):
+                self.refused("pending", *command)
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+        self.refused("No offer", *self.accept("gemini"))
+        self.refused("No offer", *self.accept("codex", 2))
+        self.refused("user's confirmation", *self.chair("accept", *self.own("codex")))
+        self.ok(*self.accept())
+        self.assertEqual((self.ledger()["chair"], self.ledger()["epoch"]), ("codex", 2))
+        self.refused("No offer", *self.accept())
+        self.refused("Stale", *self.run_cmd("consult", "gemini"))
+        status = self.status()
+        self.assertEqual(status["matching_notes"][0]["member"], "gemini")
+        self.ok(*self.run_cmd("consult", "gemini", "codex", 2))
+        kept = list(self.run_dir.glob("gemini.md.before-*"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(self.status()["matching_notes"][0]["artifacts"], [str(kept[0])])
+
+    def test_cancel_returns_control(self):
+        self.init()
+        self.offer()
+        self.ok(*self.chair("cancel", *self.own(), "--user-confirmed"))
+        self.ok(*self.run_cmd("consult", "codex"))
+        self.refused("No offer", *self.accept())
+
+    def test_concurrent_accept_has_one_winner(self):
+        self.init()
+        self.offer()
+        codes = []
+        parser = argparse.ArgumentParser()
+        council.add_chair_commands(parser.add_subparsers(dest="cmd"))
+        args = parser.parse_args(list(map(str, self.accept())))
+        start = threading.Barrier(2)
+
+        def attempt():
+            start.wait()
+            codes.append(council.cmd_chair(args, council.load_config()))
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            threads = [threading.Thread(target=attempt) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(sorted(codes), [0, 2])
+        self.assertEqual(self.ledger()["chairs"], ["claude", "codex"])
+
+    def test_reported_low_headroom_excludes_successors_and_explains_wait(self):
+        self.init()
+        self.ok("chair", "report", "--member", "codex", "--reason", "low-headroom")
+        council.record_usage("codex", "consult", council.RunResult(member="codex", ok=True))
+        self.assertFalse(council.usage_summary("codex")["available_quota"])
+        status = self.status()
+        self.assertEqual(status["candidates"][0]["name"], "gemini")
+        self.assertIn("low-headroom", status["candidates"][1]["reason"])
+        check = json.loads(self.cli("check", "--chairman", "claude", "--json")[1])
+        self.assertEqual(check["voting_members"], ["gemini"])
+        self.refused("not an eligible successor", *self.chair("offer", *self.own(), "--to", "codex",
+                                                              "--user-confirmed"))
+        self.ok("chair", "report", "--member", "gemini", "--reason", "startup")
+        self.assertIn("WAIT", self.status()["wait"])
+        self.assertEqual(self.cli("check", "--chairman", "claude", "--json")[0], 1)
+        self.ok("check", "--chairman", "claude", "--clear-cooldown", "all")
+        self.offer()
+
+    def test_quota_signals_ignore_discussion_and_prompt_echo(self):
+        for text in ("Claude AI usage limit reached|1700000000", "You've hit your usage limit.",
+                     "429 Too Many Requests", "RESOURCE_EXHAUSTED", "Rate limit exceeded",
+                     "Quota exceeded for quota metric", "You exceeded your current quota",
+                     "ERROR: quota check failed", "5-hour limit reached"):
+            with self.subTest(text=text):
+                self.assertTrue(council.looks_like_quota(text))
+        for text in ("This change tracks quota and rate limit handling.", "usage limit docs",
+                     "we hit the file size limit"):
+            with self.subTest(text=text):
+                self.assertFalse(council.looks_like_quota(text))
+        self.assertFalse(council.looks_like_quota("Rate limit exceeded", "Brief:\nRate limit exceeded"))
+
+    def test_interrupted_task_keeps_provenance_and_is_not_redispatched(self):
+        self.init("--votes", "1")
+        wt = self.repo / ".council" / "worktrees" / "h1-claude"
+
+        def die(name, prompt_file, workspace, *args, **kwargs):
+            journal = self.ledger()
+            self.assertEqual(journal["authors"], ["claude"])  # recorded before dispatch
+            self.assertEqual(journal["ops"][0]["workspace"], str(wt))
+            self.fake_member(name, prompt_file, workspace, None, None, 0, write=True)
+            raise KeyboardInterrupt
+
+        with patch.object(council, "run_member", side_effect=die), self.assertRaises(KeyboardInterrupt):
+            self.cli(*self.task("claude"))
+        self.assertEqual(self.ledger()["ops"][0]["status"], "interrupted")
+        self.refused("never re-dispatched", *self.task("claude", "claude", 1, "--continue"))
+        self.refused("never re-dispatched", *self.task("codex"))
+        self.assertEqual(self.cli(*self.gate())[0], 1)
+        self.offer()
+        (wt / "src" / "claude.py").write_text("x = 2\n")  # the worktree drifts after the offer
+        self.refused("--workers-stopped", *self.accept())
+        self.refused("--accept-drift", *self.accept("codex", 1, "--workers-stopped"))
+        self.ok(*self.accept("codex", 1, "--workers-stopped", "--accept-drift"))
+        self.refused("never re-dispatched", *self.task("claude", "codex", 2, "--continue"))
+        self.refused("Nothing removed", "cleanup", "--dir", self.run_dir, "--discard", *self.own("codex", 2))
+        self.assertTrue((wt / "src" / "claude.py").is_file())
+        op = self.status()["needs_reconcile"][0]["id"]
+        self.ok(*self.chair("reconcile", *self.own("codex", 2), "--op", op, "--note", "partial edit kept",
+                            "--workers-stopped"))
+        self.ok(*self.task("claude", "codex", 2, "--continue"))
+        self.assertEqual(self.ledger()["authors"], ["claude"])
+        self.refused("cannot review", *self.run_cmd("review", "claude", "codex", 2))
+
+    def test_completed_brief_is_not_duplicated_by_a_new_chair(self):
+        self.init()
+        self.ok(*self.task("gemini"))
+        record = (self.run_dir / "gemini.task.json").read_text()
+        self.offer()
+        self.ok(*self.accept())
+        self.refused("already completed", *self.task("claude", "codex", 2))
+        self.assertEqual((self.run_dir / "gemini.task.json").read_text(), record)
+
+    def test_live_operation_blocks_accept_and_old_chair_publishes_no_approval(self):
+        self.init()
+
+        def during(name, *args, **kwargs):
+            self.offer()
+            self.refused("Still running", *self.accept("codex", 1, "--workers-stopped", "--accept-drift"))
+            return council.RunResult(member=name, ok=True, text="note", exit_code=0)
+
+        with patch.object(council, "run_member", side_effect=during):
+            self.ok(*self.run_cmd("consult", "gemini"))
+        self.refused("pending", *self.gate())
+        self.ok(*self.accept("codex", 1, "--accept-drift"))
+
+    def test_git_drift_requires_acknowledgement(self):
+        self.init()
+        (self.repo / "untracked.txt").write_text("one\n")
+        self.assertTrue(self.status()["drift"])
+        self.ok(*self.chair("checkpoint", *self.own(), "--phase", "task", "--next", "finish step 1"))
+        self.assertEqual(self.status()["drift"], [])
+        self.offer()
+        (self.repo / "untracked.txt").write_text("two\n")
+        self.refused("--accept-drift", *self.accept())
+        self.assertEqual(self.ledger()["epoch"], 1)
+        self.ok(*self.accept("codex", 1, "--accept-drift"))
+        self.assertEqual(self.ledger()["progress"]["next_action"], "finish step 1")
+
+    def test_gate_quorum_fresh_verdicts_and_bound_approval(self):
+        (self.repo / ".council" / "enforce-commit-gate").write_text("")
+        (self.repo / "b.txt").write_text("b\n")
+        sh(self.repo, "git", "add", "b.txt")
+        self.init("--votes", "1")
+        for member in ("codex", "gemini"):
+            self.ok(*self.run_cmd("review", member))
+        self.ok(*self.gate())
+        stamp = json.loads((self.repo / ".council" / "approved.json").read_text())
+        self.assertEqual((stamp["epoch"], stamp["run_id"]), (1, self.ledger()["run_id"]))
+        self.assertIsNone(self.hook())
+        self.offer()
+        self.assertEqual(self.hook()[0], "deny")
+        self.ok(*self.accept())
+        self.assertEqual(self.hook()[0], "deny")
+        self.refused("cannot review", *self.run_cmd("review", "claude", "codex", 2))
+        code, out = self.cli(*self.gate("codex", 2))
+        self.assertEqual(code, 1, out)
+        self.assertIn("stale", out)
+        self.ok(*self.run_cmd("review", "gemini", "codex", 2))
+        self.ok(*self.gate("codex", 2))
+        self.assertIsNone(self.hook())
+
+    def test_fixed_policy_pauses_instead_of_lowering(self):
+        self.init()
+        self.assertEqual(self.ledger()["policy"]["votes"], 2)
+        self.offer()
+        self.ok(*self.accept())
+        self.ok(*self.run_cmd("review", "gemini", "codex", 2))
+        code, out = self.cli(*self.gate("codex", 2))
+        self.assertEqual(code, 1, out)
+        self.assertIn("1 of 2", out)
+        self.assertFalse((self.repo / ".council" / "approved.json").exists())
+
+    def test_required_reviewers_and_authors_accumulate(self):
+        self.init("--votes", "1")
+        for member in ("codex", "gemini"):
+            self.ok(*self.run_cmd("review", member))
+        code, _ = self.cli(*self.gate(), "--author", "gemini", "--require", "gemini")
+        self.assertEqual(code, 1)
+        code, out = self.cli(*self.gate())
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.ledger()["authors"], ["gemini"])
+        self.assertEqual(self.ledger()["policy"]["reviewers"], ["gemini"])
+
+    def test_optional_reviews_cannot_block_a_fresh_quorum(self):
+        self.init("--votes", "1")
+        for member in ("codex", "gemini"):
+            self.ok(*self.run_cmd("review", member))
+        path = self.run_dir / "gemini.verdict.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), fingerprint="old")))
+        self.ok(*self.gate())  # a stale optional review is ignored
+
+        failed = council.RunResult(member="gemini", ok=False)
+        with patch.object(council, "run_member", return_value=failed):
+            self.assertEqual(self.cli(*self.run_cmd("review", "gemini"))[0], 1)
+        self.assertEqual(json.loads(path.read_text())["verdict"], "unavailable")
+        self.ok(*self.gate())  # so is an unavailable one
+        marker = self.repo / ".council" / "enforce-commit-gate"
+        marker.write_text("")
+        self.assertEqual(self.cli(*self.gate())[0], 1)  # enforced: every eligible reviewer is mandatory
+        marker.unlink()
+
+        for verdict in ("revise", "reject"):
+            self.answer = f'```json\n{{"verdict": "{verdict}", "findings": []}}\n```'
+            self.ok(*self.run_cmd("review", "gemini"))
+            self.assertEqual(self.cli(*self.gate())[0], 1)
+            with patch.object(council, "run_member", return_value=failed):
+                self.cli(*self.run_cmd("review", "gemini"))
+            self.assertEqual(json.loads(path.read_text())["verdict"], verdict)  # a failed rerun keeps it
+            self.assertEqual(self.cli(*self.gate())[0], 1)
+        path.write_text("{broken")
+        self.assertEqual(self.cli(*self.gate())[0], 1)  # freshness unknown: fail closed
+
+        self.answer = PASS
+        self.ok(*self.run_cmd("review", "gemini"))
+        self.ok(*self.gate(), "--require", "gemini")
+        fresh = json.loads(path.read_text())
+        for change in ({"fingerprint": "old"}, {"verdict": "unavailable"}):
+            path.write_text(json.dumps(dict(fresh, **change)))
+            self.assertEqual(self.cli(*self.gate())[0], 1)  # required reviewers must be fresh and pass
+
+    def test_failed_task_needs_confirmation_until_cleanup_removes_it(self):
+        self.init("--votes", "1")
+        failed = council.RunResult(member="gemini", ok=False)
+        with patch.object(council, "run_member", return_value=failed):
+            self.assertEqual(self.cli(*self.task("gemini"))[0], 1)
+        self.offer()
+        self.refused("--workers-stopped", *self.accept())  # judged against the successor's epoch
+        self.ok(*self.chair("cancel", *self.own(), "--user-confirmed"))
+        self.ok("cleanup", "--dir", self.run_dir, *self.own())
+        self.assertFalse((self.repo / ".council" / "worktrees" / "h1-gemini").exists())
+        self.assertIn("removed", self.ledger()["ops"][0])
+        self.offer()
+        self.ok(*self.accept())
+        self.assertEqual(self.status()["needs_reconcile"], [])
+        self.assertEqual(self.ledger()["authors"], ["gemini"])
+
+    def test_new_chair_is_never_offered_itself_and_policy_cannot_be_poisoned(self):
+        self.init("--votes", "1")
+        self.offer()
+        self.ok(*self.accept())
+        self.assertNotIn("codex", [c["name"] for c in self.ledger()["candidates"]])
+        out = self.ok(*self.chair("checkpoint", *self.own("codex", 2)))
+        self.assertIn("--to ", out)
+        self.assertNotIn("--to codex", out)
+        self.refused("fixed policy is unchanged", *self.gate("codex", 2), "--require", "claude")
+        self.assertEqual(self.ledger()["policy"]["reviewers"], [])
+
+    def test_ledger_containment_separates_routine_writes_from_tampering(self):
+        self.init("--votes", "1", "--reviewers", "gemini", "--author", "ollama")
+        self.ok(*self.run_cmd("consult", "codex"))
+
+        def view():
+            return council.snapshot(self.repo)["chair_ledgers"]
+
+        before = view()
+        self.ok(*self.chair("checkpoint", *self.own(), "--phase", "task"))
+        self.ok(*self.run_cmd("consult", "gemini"))
+        self.cli(*self.gate(), "--author", "claude")
+        self.offer()
+        self.assertEqual(council.ledger_tamper(before, view()), [])
+
+        path = self.run_dir / "chair.json"
+        original = path.read_text(encoding="utf-8")
+        before = view()
+        mutations = {
+            "authors": lambda d: d.update(authors=[]),
+            "reviewers": lambda d: d["policy"].update(reviewers=[]),
+            "chair only": lambda d: d.update(chair="codex"),
+            "owner": lambda d: d.update(chair="codex", chairs=["claude", "codex"]),
+            "votes": lambda d: d["policy"].update(votes=2),
+            "history": lambda d: d.update(ops=[]),
+            "op author": lambda d: d["ops"][0].update(member="claude"),
+            "worktrees": lambda d: d.update(worktrees=[str(self.repo)]),
+            "policy shape": lambda d: d.update(policy=[]),
+            "op shape": lambda d: d.update(ops=[None]),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                data = json.loads(original)
+                mutate(data)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                self.assertTrue(council.ledger_tamper(before, view()))
+        self.refused("malformed", *self.run_cmd("consult", "codex"))
+        path.write_text("[" * 100000, encoding="utf-8")
+        self.assertTrue(council.ledger_tamper(before, view()))
+        self.refused("refusing", *self.run_cmd("consult", "codex"))
+
+    def test_task_tolerates_journal_writes_and_flags_removed_authors(self):
+        self.init("--votes", "1")
+
+        def routine(name, prompt_file, workspace, *args, write=False, **kwargs):
+            if write:
+                self.ok(*self.chair("checkpoint", *self.own()))
+                self.ok(*self.run_cmd("consult", "codex"))
+            return self.fake_member(name, prompt_file, workspace, None, None, 0, write=write)
+
+        with patch.object(council, "run_member", side_effect=routine):
+            self.assertIn("DONE", self.ok(*self.task("gemini")))
+
+        def tamper(name, prompt_file, workspace, *args, **kwargs):
+            data = self.ledger()
+            data["authors"] = []
+            (self.run_dir / "chair.json").write_text(json.dumps(data), encoding="utf-8")
+            return self.fake_member(name, prompt_file, workspace, None, None, 0, write=True)
+
+        with patch.object(council, "run_member", side_effect=tamper):
+            code, out = self.cli(*self.task("gemini"), "--task-id", "two")
+        self.assertEqual(code, 1, out)
+        self.assertIn("authors or required reviewers removed", out)
+
+    def test_task_stages_only_while_owned_and_under_both_locks(self):
+        self.init("--votes", "1")
+        real, seen = council.worktree_changes, []
+
+        def staging(wt):
+            with self.assertRaises(TimeoutError), \
+                    council._file_lock(self.run_dir / "chair.lock", timeout=0, required=True):
+                pass
+            seen.append(council.op_live(self.run_dir, self.ledger()["ops"][-1]))
+            return real(wt)
+
+        def lose_ownership(name, prompt_file, workspace, *args, **kwargs):
+            data = self.ledger()
+            data.update(chair="codex", chairs=["claude", "codex"], epoch=2)
+            (self.run_dir / "chair.json").write_text(json.dumps(data), encoding="utf-8")
+            return self.fake_member(name, prompt_file, workspace, None, None, 0, write=True)
+
+        with patch.object(council, "worktree_changes", side_effect=staging):
+            self.ok(*self.task("gemini"))
+            self.assertEqual(seen, [True])
+            with patch.object(council, "run_member", side_effect=lose_ownership):
+                code, out = self.cli(*self.task("gemini"), "--task-id", "two")
+        self.assertEqual((code, seen), (1, [True]), out)
+        self.assertIn("SUPERSEDED", out)
+        wt = self.repo / ".council" / "worktrees" / "h1-two-gemini"
+        staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=wt, check=True,
+                                capture_output=True, text=True).stdout
+        self.assertEqual(staged, "")
+        self.assertFalse((self.run_dir / "two-gemini.task.json").exists())
+        self.assertEqual(self.ledger()["ops"][-1]["status"], "superseded")
+        self.assertEqual([o["unit"] for o in self.status()["needs_reconcile"]], ["two-gemini"])
+
+    def test_run_is_bound_to_its_checkout_and_recorded_worktrees(self):
+        (self.repo / ".council" / "enforce-commit-gate").write_text("")
+        self.init("--votes", "1")
+        alias = self.repo.parent / "elsewhere" / "h1"
+        alias.mkdir()
+        (alias / "brief.md").write_text("question\n")
+        for kind in ("consult", "review"):
+            self.refused("same name", kind, "--member", "codex", "--brief", alias / "brief.md")
+        self.refused("same name", "gate", "--dir", alias)
+
+        trees = self.repo / ".council" / "worktrees"
+        stray = trees / "h1-codex"  # shares the run's prefix but was never journaled
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "council/h1-codex", str(stray))
+        self.refused("recorded", *self.run_cmd("review", "codex"), "--workspace", stray)
+        self.refused("recorded", *self.gate(), "--workspace", stray)
+        self.refused("not recorded", *self.task("codex"), "--continue")
+        (stray / ".council" / "runs" / "x").mkdir(parents=True)
+        self.refused("main checkout", "chair", "init", "--dir", stray / ".council" / "runs" / "x",
+                     "--chairman", "claude")
+
+        self.ok(*self.task("gemini"))
+        wt = trees / "h1-gemini"
+        self.ok(*self.run_cmd("review", "codex"), "--workspace", wt)
+        self.ok(*self.gate(), "--workspace", wt)
+        stamp = wt / ".council" / "approved.json"
+        good = json.loads(stamp.read_text())
+
+        def hook():
+            return policy_gate.commit_gate(wt, [], [], [], "git commit -m x")
+
+        self.assertIsNone(hook())
+        copy = self.repo.parent / "elsewhere" / "copy"
+        copy.mkdir()
+        (copy / "chair.json").write_text((self.run_dir / "chair.json").read_text())
+        for change in ({"run": ""}, {"run_id": ""}, {"run": str(copy)}, {"epoch": "1"}):
+            with self.subTest(change=change):
+                stamp.write_text(json.dumps(dict(good, **change)))
+                self.assertEqual(hook()[0], "deny")
+        stamp.write_text(json.dumps(good))
+        ledger = self.ledger()
+        for change in ({"checkout": str(copy)}, {"ops": []}):
+            with self.subTest(change=change):
+                (self.run_dir / "chair.json").write_text(json.dumps(dict(ledger, **change)))
+                self.assertEqual(hook()[0], "deny")
+
+    def test_init_adopts_exact_worktrees_of_earlier_tasks(self):
+        self.ok("task", "--member", "gemini", "--brief", self.run_dir / "task.md")
+        wt = self.repo / ".council" / "worktrees" / "h1-gemini"
+        self.init("--votes", "1")
+        self.assertEqual(self.ledger()["worktrees"], [str(wt)])
+        self.ok(*self.run_cmd("review", "codex"), "--workspace", wt)
+
+    def test_corrupt_or_ambiguous_ledger_fails_closed(self):
+        self.init()
+        (self.run_dir / "chair.json").write_text("{broken")
+        self.refused("refusing", *self.run_cmd("consult", "codex"))
+        (self.run_dir / "chair.json").unlink()
+        self.refused("Cannot read", *self.gate())
+
+    def test_legacy_runs_and_protection(self):
+        self.refused("no chair ledger", *self.run_cmd("consult", "codex"))
+        self.ok("consult", "--member", "codex", "--brief", self.run_dir / "brief.md")
+        for member in ("codex", "gemini", "claude"):
+            self.ok("review", "--member", member, "--brief", self.run_dir / "brief.md")
+        (self.repo / ".council" / "enforce-commit-gate").write_text("")
+        self.ok("gate", "--dir", self.run_dir)
+        stamp = json.loads((self.repo / ".council" / "approved.json").read_text())
+        self.assertEqual(set(stamp), {"staged_fingerprint", "source"})
+        self.assertIsNone(self.hook())
+        self.init()
+        self.assertEqual(self.hook()[0], "deny")  # approval predates the ledger
+
+        for name in ("chair.json", "chair.lock", "op-abc.oplock"):
+            self.assertEqual(policy_gate.check_file_tool(str(self.run_dir / name), self.repo)[0], "deny")
+        for action in ("offer", "accept", "cancel"):
+            command = f'python "C:\\x\\scripts\\council.py" chair {action} --dir r'
+            self.assertEqual(policy_gate.check_shell(command, self.repo)[0], "ask")
+        self.assertIsNone(policy_gate.check_shell("python scripts/council.py chair status --dir r", self.repo))
+
+
+if __name__ == "__main__":
+    unittest.main()

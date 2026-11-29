@@ -82,9 +82,31 @@ python -m unittest discover -s tests -v
 `council.config.json` defines semantic tiers (`fast`, `standard`, `deep`) mapped to each CLI's `--model` and reasoning `--effort` flags, while `delegates.ollama` configures local worker models, context size (`num_ctx`), and `keep_alive`.
 
 Because subscription rate limits are account-wide across repositories, `council.py` maintains a lightweight rolling ledger in `~/.council/state.json`:
-- Tracks 5-hour and 24-hour dispatch counts per agent.
+- Tracks 5-hour and 24-hour dispatch counts per agent. These are local counts, not a measure of remaining subscription quota.
 - Automatically places a member into a 60-minute cooldown if a run hits `QUOTA` (clearable early with `python scripts/council.py check --clear-cooldown <member|all>`).
 - Queries Ollama's `/api/tags` and `/api/ps` so the Chairman can see which local model is already warm in VRAM.
+
+## Chair Failover (opt-in)
+
+A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. It is a manual, user-confirmed handoff: Council does not launch CLIs, call provider APIs or read remaining quota.
+
+```powershell
+$council = "$HOME/.council/app/scripts/council.py"
+$run = ".council/runs/20260101-1200-example"
+python $council chair init --dir $run --chairman claude --votes 1
+python $council consult --member codex --brief $run/brief.md --chairman claude --epoch 1
+python $council chair report --member claude --reason low-headroom
+python $council chair status --dir $run                       # ranked successors and the next command
+python $council chair offer --dir $run --chairman claude --epoch 1 --to codex --user-confirmed
+# In a new Codex terminal, in the same checkout:
+python $council chair accept --dir $run --chairman codex --epoch 1 --user-confirmed
+```
+
+- Once initialized, `consult`, `ask`, `review`, `task`, `gate` and `cleanup` on that run require `--chairman` and `--epoch`. Stale requests, and all new work while an offer is pending, are refused. Folders without a ledger behave as before.
+- If the old session is gone, run `offer` and `accept` from any terminal. `accept` may ask for `--workers-stopped` (an operation did not finish) or `--accept-drift` (Git changed since the last checkpoint). Unfinished writes need `chair reconcile` before further writes or cleanup.
+- Former chairs and task authors cannot review or satisfy the gate. The vote count and required reviewers fixed in the ledger do not drop; the gate pauses if they cannot be met. A transfer voids earlier verdicts and `approved.json` (the commit hook checks run, epoch, checkout and worktree). Stale or unavailable optional reviews do not block a fresh quorum, except where the enforced commit gate requires every eligible reviewer.
+- A ledger belongs to its main checkout: only that checkout and the exact task worktrees it recorded can be reviewed, gated or approved, and an outside run folder with the same name is refused. `cleanup` records removed worktrees so they never need reconciliation later.
+- Limitations: the ledger guards against mistakes, not a determined local user (the epoch is not a secret and files can be deleted from a shell). Liveness covers `council.py` processes, not worker CLIs that outlive them, hence the explicit confirmation. Git drift detection ignores ignored files. A run and its worktrees cannot be moved to another checkout.
 
 ## How Write Mode Is Confined
 
