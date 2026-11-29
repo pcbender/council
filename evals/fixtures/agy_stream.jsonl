@@ -1,0 +1,6 @@
+{"type":"init","session_id":"fixture-session","model":"gemini"}
+{"type":"message","role":"user","content":"Check Council member availability."}
+{"type":"tool_use","tool_name":"run_shell_command","tool_id":"shell-1","parameters":{"command":"python .agent/skills/council/scripts/council.py check --chairman gemini"}}
+{"type":"tool_result","tool_id":"shell-1","status":"error","error":{"type":"permission_denied","message":"AGY_DENIED: the shell command was auto-denied in sandbox mode."}}
+{"type":"message","role":"assistant","delta":true,"content":"Shell access "}
+{"type":"message","role":"assistant","delta":true,"content":"was denied."}

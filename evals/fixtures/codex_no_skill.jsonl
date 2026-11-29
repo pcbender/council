@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"no-skill-fixture"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"git status --short","status":"in_progress","aggregated_output":""}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"git status --short","status":"completed","exit_code":0,"aggregated_output":""}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"The working tree is clean."}}
+{"type":"turn.completed","usage":{"input_tokens":39,"output_tokens":7}}
