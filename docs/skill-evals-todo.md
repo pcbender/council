@@ -155,4 +155,7 @@ Distilled from Philipp Schmid's talk *"Don't Ship Skills Without Evals"* (AI Eng
 - [ ] **Minor follow-ups from the `skill-evals` cross-reviews (2026-11-29)**
   - `scripts/council_install.py` `_release_files`: a symlink or junction at `references/` is silently skipped, so the release builds without the reference files. Fail loudly instead. (codex, round 5)
   - `scripts/policy_gate.py` `commit_gate`: a commit preceded by a Git-Bash `cd /d/...` is denied with "cannot locate repository state", because the POSIX path is resolved as a Windows path. It fails closed, but it blocks legitimate commits; normalize MSYS paths. (chair, round 3)
+  - `scripts/policy_gate.py` also cannot expand shell variables (`W=...; git -C $W commit`) and denies those commits the same way.
+  - `evals/validators.py` self-review fallback: when a cloud author's task ran in a worktree and the same member later reviews from the main checkout with a run dir nested in the task's, a single-task trace falls back to run-dir matching and can report a false self-review. (claude, round 7)
+  - `council.py cleanup` cannot target a worktree created under a non-standard unit name (for example `step1-chairman` after a chair takeover); `--workspace` silently does nothing. Accept any `.council/worktrees/<run>-*` path.
   - Gate-review loop cost: open-ended re-reviews of `evals/validators.py` kept finding new trace-shape edge cases across 5 rounds. Consider scoping review briefs by default for test-harness code (blocker/major only for bundled-case misgrades).
