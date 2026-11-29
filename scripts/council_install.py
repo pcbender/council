@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,10 +83,26 @@ def _script_name(name: str) -> bool:
                for part in name.split("/"))
 
 
+def _reference_name(name: str) -> bool:
+    if not re.fullmatch(r"references/[A-Za-z0-9][A-Za-z0-9_-]*\.md", name, re.ASCII):
+        return False
+    stem = name.split("/", 1)[1].split(".")[0]
+    return not re.fullmatch(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", stem, re.I)
+
+
 def _release_files(source: Path) -> set[str]:
     files = set(RELEASE_FILES)
-    if (source / "LICENSE").is_file():
+    if (source / "LICENSE").is_file() and not _is_reparse(source / "LICENSE"):
         files.add("LICENSE")
+    refs = source / "references"
+    if refs.is_dir() and not _is_reparse(refs):
+        for child in refs.iterdir():
+            rel = f"references/{child.name}"
+            if _is_reparse(child) or not child.is_file() or not _reference_name(rel):
+                raise ValueError(f"Invalid reference entry in Council release source: {rel}")
+            files.add(rel)
+    if len({name.lower() for name in files}) != len(files):
+        raise ValueError("Case-colliding files in Council release source")
     return files
 
 
@@ -149,13 +166,26 @@ def _latest_release() -> tuple[str, str, str]:
     raise ValueError(f"GitHub Release {tag} has no {name} asset with a SHA-256 digest")
 
 
+def _is_regular_zip_entry(info: zipfile.ZipInfo) -> bool:
+    if info.orig_filename != info.filename or info.is_dir() or (info.flag_bits & 0x1):
+        return False
+    # Reject DOS/NTFS directory (0x10) and reparse-point (0x400) attribute bits regardless of creator OS.
+    if info.external_attr & 0x410:
+        return False
+    file_type = stat.S_IFMT(info.external_attr >> 16)
+    return file_type in (0, stat.S_IFREG)
+
+
 def _unpack_release(data: bytes, destination: Path, version: str) -> None:
     with zipfile.ZipFile(io.BytesIO(data)) as bundle:
-        names = bundle.namelist()
+        infos = bundle.infolist()
+        names = [info.filename for info in infos]
         if (not set(RELEASE_FILES) <= set(names) or len({name.lower() for name in names}) != len(names)
-                or any(name not in RELEASE_FILES and name != "LICENSE" and not _script_name(name) for name in names)):
+                or any(not _is_regular_zip_entry(info) for info in infos)
+                or any(name not in RELEASE_FILES and name != "LICENSE"
+                       and not _script_name(name) and not _reference_name(name) for name in names)):
             raise ValueError("Release ZIP does not contain the expected Council files")
-        if sum(info.file_size for info in bundle.infolist()) > MAX_RELEASE_SIZE:
+        if sum(info.file_size for info in infos) > MAX_RELEASE_SIZE:
             raise ValueError("Unpacked release exceeds the Council release size limit")
         for name in names:
             target = destination / name
