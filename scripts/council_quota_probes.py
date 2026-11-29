@@ -1,7 +1,16 @@
 """Read-only subscription quota probes: never sends a prompt or starts a model turn."""
 from __future__ import annotations
 
-import contextlib, json, os, queue, re, signal, subprocess, threading, time
+import contextlib
+import json
+import math
+import os
+import queue
+import re
+import signal
+import subprocess
+import threading
+import time
 from datetime import datetime
 
 MAX_OUTPUT = 4 * 1024 * 1024
@@ -149,7 +158,8 @@ def _number(value, high: float = 1e300) -> float | None:
 
 def _timestamp(value) -> float | None:
     if isinstance(value, str):
-        text = re.sub(r"(\.\d{6})\d+", r"\1", value.replace("Z", "+00:00"))
+        text = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"),
+                      value.replace("Z", "+00:00"))
         try:
             parsed = datetime.fromisoformat(text)
             value = parsed.timestamp() if parsed.utcoffset() is not None else None
@@ -171,7 +181,14 @@ def _bucket(ident: str, scope: str, label: str, models: list, windows: list) -> 
             "models": list(dict.fromkeys(models)), "windows": windows}
 
 
-def _codex(exe: str, env: dict, deadline: float, models: list) -> list:
+def _model_ids(rows, field: str) -> list[str]:
+    if not isinstance(rows, list):
+        return []
+    return sorted({ident for row in rows if isinstance(row, dict)
+                   and isinstance(ident := row.get(field), str) and SAFE_ID.fullmatch(ident)})
+
+
+def _codex(exe: str, env: dict, deadline: float, models: list, metadata: dict) -> list:
     with _Child([exe, "app-server", "--listen", "stdio://"], env, deadline) as child:
         def request(ident: int, method: str, **extra) -> dict:
             child.send({"id": ident, "method": method, **extra})
@@ -179,7 +196,7 @@ def _codex(exe: str, env: dict, deadline: float, models: list) -> list:
                 reply = child.message()
                 if type(reply.get("id")) is int and reply["id"] == ident and "method" not in reply:
                     break
-            if "error" in reply:
+            if reply.get("error") is not None:
                 if _dict(reply["error"]).get("code") == -32601:
                     raise _ProbeError("provider method is not supported", "unsupported")
                 raise _ProbeError("provider returned an error")
@@ -190,12 +207,16 @@ def _codex(exe: str, env: dict, deadline: float, models: list) -> list:
         request(1, "initialize", params={"clientInfo": {"name": "council", "version": "0.1.0"}})
         child.send({"method": "initialized"})
         result = request(2, "account/rateLimits/read")
+        if metadata["catalog"]:
+            with contextlib.suppress(_ProbeError):
+                catalog = request(3, "model/list", params={"includeHidden": False, "limit": 100})
+                metadata["available_models"] = _model_ids(catalog.get("data"), "model")
 
     by_id = _dict(result.get("rateLimitsByLimitId"))
     buckets = {}
-    for key, entry in by_id.items() if by_id else [(None, result.get("rateLimits"))]:
+    for key, entry in by_id.items() if by_id else [("codex", result.get("rateLimits"))]:
         entry = _dict(entry)
-        ident = entry.get("limitId", key)
+        ident = entry.get("limitId") or key
         if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident):
             continue
         windows = []
@@ -215,18 +236,39 @@ def _codex(exe: str, env: dict, deadline: float, models: list) -> list:
     return list(buckets.values())
 
 
-def _gemini(exe: str, env: dict, deadline: float, models: list) -> list:
-    _require_version(exe, env, deadline, (1, 5, 20))
-    output = _run([exe, "-p", "/usage", "--output-format", "json"], env, deadline)
+def _agy_command(exe: str, command: str, env: dict, deadline: float) -> dict:
+    output = _run([exe, "-p", f"/{command}", "--output-format", "json"], env, deadline)
     try:
         payload = _dict(json.loads(output))
     except (ValueError, RecursionError):
         raise _ProbeError(*SHAPE_ERROR) from None
-    command, turns = _dict(payload.get("command")), payload.get("num_turns")
-    groups = _dict(command.get("data")).get("groups")
-    if (command.get("name") != "usage" or type(turns) is not int or turns != 0
-            or not isinstance(groups, list)):
+    reply, turns = _dict(payload.get("command")), payload.get("num_turns")
+    if reply.get("name") != command or type(turns) is not int or turns != 0:
         raise _ProbeError(*SHAPE_ERROR)
+    return _dict(reply.get("data"))
+
+
+def _gemini(exe: str, env: dict, deadline: float, models: list, metadata: dict) -> list:
+    _require_version(exe, env, deadline, (1, 5, 20))
+    groups = _agy_command(exe, "usage", env, deadline).get("groups")
+    if not isinstance(groups, list):
+        raise _ProbeError(*SHAPE_ERROR)
+    if metadata["observe_default"]:
+        with contextlib.suppress(_ProbeError):
+            selected = _agy_command(exe, "model", env, deadline)
+            ident, effort = selected.get("id"), selected.get("effort")
+            if isinstance(ident, str) and SAFE_ID.fullmatch(ident):
+                metadata["observed_model"] = ident
+                models.append(ident)
+                if isinstance(effort, str) and SAFE_ID.fullmatch(effort):
+                    metadata["observed_effort"] = effort
+    if metadata["catalog"]:
+        with contextlib.suppress(_ProbeError):
+            output = _run([exe, "models"], env, deadline)
+            available = sorted({ident for line in output.splitlines()
+                                if (ident := line.partition("\t")[0]) != line and SAFE_ID.fullmatch(ident)})
+            metadata["available_models"] = available
+            models.extend(available)
     found: dict = {}
     for group in groups:
         children = _dict(group).get("buckets")
@@ -236,14 +278,16 @@ def _gemini(exe: str, env: dict, deadline: float, models: list) -> list:
             if not known or item.get("window") != known[1]:
                 continue
             left = _number(item.get("remaining_fraction"), 1)
-            used = None if left is None else round((1 - left) * 100, 6)
+            used = None if left is None else (1 - left) * 100
+            if left:
+                used = min(used, math.nextafter(100, 0))
             found.setdefault(known[0], {})[known[2]] = _window(known[2], used, item.get("reset_time"))
     return [_bucket(name, "group", label, [m for m in models if m.startswith(prefixes)],
                     list(found[name].values()))
             for name, (label, prefixes) in AGY_GROUPS.items() if name in found]
 
 
-def _claude(exe: str, env: dict, deadline: float, models: list) -> list:
+def _claude(exe: str, env: dict, deadline: float, models: list, metadata: dict) -> list:
     _require_version(exe, env, deadline, (2, 1, 332))
     with _Child([exe, *CLAUDE_ARGS], env, deadline) as child:
         def control(ident: str, request: dict) -> dict:
@@ -259,7 +303,11 @@ def _claude(exe: str, env: dict, deadline: float, models: list) -> list:
                 raise _ProbeError("provider rejected the control request")
             return _dict(reply.get("response"))
 
-        control("init", {"subtype": "initialize", "hooks": {}})
+        initialized = control("init", {"subtype": "initialize", "hooks": {}})
+        if metadata["catalog"]:
+            available = _model_ids(initialized.get("models"), "value")
+            metadata["available_models"] = available
+            models.extend(available)
         usage = control("usage", {"subtype": "get_usage", "skip_behaviors": True})
 
     if usage.get("rate_limits_available") is False:
@@ -285,7 +333,8 @@ def _claude(exe: str, env: dict, deadline: float, models: list) -> list:
     return buckets
 
 
-def probe_quota(member: str, executable: str, env: dict, *, timeout: float = 8, models=()) -> dict:
+def probe_quota(member: str, executable: str, env: dict, *, timeout: float = 8, models=(),
+                catalog: bool = False, observe_default: bool = False) -> dict:
     """Return a quota snapshot for one member. Provider failures are reported, not raised."""
     source, probe = {"codex": ("codex app-server account/rateLimits/read", _codex),
                      "gemini": ("agy /usage", _gemini),
@@ -296,11 +345,14 @@ def probe_quota(member: str, executable: str, env: dict, *, timeout: float = 8, 
     try:
         deadline = time.monotonic() + timeout
         concrete = [m for m in models if isinstance(m, str) and SAFE_ID.fullmatch(m)]
-        buckets = probe(executable, env, deadline, concrete)
+        metadata = {"catalog": catalog, "observe_default": observe_default}
+        buckets = probe(executable, env, deadline, concrete, metadata)
         if not buckets:
             raise _ProbeError("no recognized quota data", "unsupported")
     except _ProbeError as exc:
         return dict(snapshot, status=exc.status, reason=exc.reason)
     except Exception:  # raw exception text may contain provider output or account data
         return dict(snapshot, status="unavailable", reason="probe failed")
-    return dict(snapshot, status="live", observed_at=time.time(), buckets=buckets)
+    metadata.pop("catalog")
+    metadata.pop("observe_default")
+    return dict(snapshot, status="live", observed_at=time.time(), buckets=buckets, **metadata)

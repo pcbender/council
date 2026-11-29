@@ -13,7 +13,12 @@ _SEVERITY = {"near": 1, "critical": 2, "exhausted": 3}
 
 
 def _is_num(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _is_pos_int(value: object) -> bool:
@@ -40,12 +45,14 @@ def _bucket_matches(bucket: dict, model_key: str | None) -> bool:
 
 
 def _result(status: str = "unknown", bucket_ids: list[str] | None = None,
-            blocking: list[dict] | None = None, worst: float | None = None) -> dict:
+            blocking: list[dict] | None = None, worst: float | None = None,
+            weekly: float | None = None) -> dict:
     return {
         "status": status,
         "bucket_ids": list(bucket_ids or []),
         "blocking_windows": list(blocking or []),
         "worst_used_percent": worst,
+        "weekly_used_percent": weekly,
     }
 
 
@@ -80,13 +87,18 @@ def assess_quota(
     blocking: list[dict] = []
     worst_level: str | None = None
     worst_used: float | None = None
+    weekly_used: float | None = None
     has_5h = has_weekly = has_unknown = False
 
     for bucket in buckets:
         if not isinstance(bucket, dict):
+            has_unknown = True
             continue
         bucket_id = bucket.get("id")
-        if not isinstance(bucket_id, str) or not bucket_id.strip() or not _bucket_matches(bucket, model_key):
+        if not _bucket_matches(bucket, model_key):
+            continue
+        if not isinstance(bucket_id, str) or not bucket_id.strip():
+            has_unknown = True
             continue
         if bucket_id not in bucket_ids:
             bucket_ids.append(bucket_id)
@@ -95,24 +107,23 @@ def assess_quota(
         if not isinstance(windows, list) or not windows:
             has_unknown = True
             continue
+        observed_windows = set()
         for window in windows:
-            if not isinstance(window, dict):
+            if not isinstance(window, dict) or not _is_pos_int(window.get("duration_minutes")):
                 has_unknown = True
                 continue
+            duration = window["duration_minutes"]
             resets_at = window.get("resets_at")
-            if resets_at is None:
-                reset_valid = True
-            elif _is_num(resets_at):
-                if resets_at <= now_ts:
-                    continue
-                reset_valid = True
-            else:
-                reset_valid = False
+            if _is_num(resets_at) and resets_at <= now_ts:
+                continue
+            reset_valid = resets_at is None or _is_num(resets_at)
 
             raw_used = window.get("used_percent")
             used = float(raw_used) if _is_num(raw_used) and raw_used >= 0 else None
             if used is not None:
                 worst_used = used if worst_used is None else max(worst_used, used)
+                if duration == WEEKLY_MINUTES:
+                    weekly_used = used if weekly_used is None else max(weekly_used, used)
 
             exhausted = window.get("exhausted")
             if exhausted is True or (used is not None and used >= 100):
@@ -125,22 +136,23 @@ def assess_quota(
                 level = None
 
             if level is not None:
-                blocking.append({**window, "bucket_id": bucket_id})
+                blocking.append({
+                    "bucket_id": bucket_id, "duration_minutes": duration, "used_percent": used,
+                    "resets_at": resets_at if reset_valid else None, "exhausted": level == "exhausted",
+                })
                 if worst_level is None or _SEVERITY[level] > _SEVERITY[worst_level]:
                     worst_level = level
-            elif used is not None and reset_valid and exhausted in (None, True, False):
-                duration = window.get("duration_minutes")
-                if not _is_pos_int(duration):
-                    has_unknown = True
-                elif duration == FIVE_HOUR_MINUTES:
-                    has_5h = True
-                elif duration == WEEKLY_MINUTES:
-                    has_weekly = True
+            elif used is not None and reset_valid and (exhausted is None or isinstance(exhausted, bool)):
+                observed_windows.add(duration)
             else:
                 has_unknown = True
+        has_5h |= FIVE_HOUR_MINUTES in observed_windows
+        has_weekly |= WEEKLY_MINUTES in observed_windows
+        if bucket["scope"] in ("account", "group"):
+            has_unknown |= not {FIVE_HOUR_MINUTES, WEEKLY_MINUTES}.issubset(observed_windows)
 
     status = worst_level or ("healthy" if has_5h and has_weekly and not has_unknown else "unknown")
-    return _result(status, bucket_ids, blocking, worst_used)
+    return _result(status, bucket_ids, blocking, worst_used, weekly_used)
 
 
 def _duration_label(minutes: object) -> str:

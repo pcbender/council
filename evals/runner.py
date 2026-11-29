@@ -147,6 +147,9 @@ def stage_skill(root: Path, host: str, source: Path = ROOT, *, mode: str = "stub
             shutil.copyfile(path if _regular(path) else ROOT / name, target / name)
         for name, dest in (("council.py", "council_real.py"), ("council_install.py", "council_install.py")):
             shutil.copyfile(ROOT / "scripts" / name, scripts / dest)
+        for name in hosts.council.council_install.QUOTA_FILES:
+            source_file = ROOT / name
+            shutil.copyfile(source_file, scripts / source_file.name)
         if mode == "live":
             text = STUB_FILE.read_text(encoding="utf-8").replace("sys.exit(main())", "sys.exit(main(live=True))")
             (scripts / "council.py").write_text(text, encoding="utf-8")

@@ -25,7 +25,7 @@ Trigger syntax varies slightly by CLI:
 - **Antigravity (`agy`)**: `council <mode> ...` (plain prompt without `/`, since `/` is reserved for built-in UI commands)
 
 Modes:
-- `council check` — Run `python "SKILL_DIR/scripts/council.py" check --chairman CHAIR`; report which voting members and local Ollama models are ready, warm in VRAM, or in quota cooldown.
+- `council check` — Run `python "SKILL_DIR/scripts/council.py" check --chairman CHAIR`. Report roster readiness, provider-reported five-hour and weekly quota, and local Ollama model availability. Use `--no-quota` for a readiness-only check.
 - `council approach <problem>` — **Consult & plan**: convene the 2 voting council members, synthesize the best approach + worker/tier assignments, and **wait for the user's go-ahead**.
 - `council implement <problem>` (or when the user says "go ahead" after `approach`) — **End-to-end**: run consult (if not already done), execute the adaptive task plan across workers, cross-review, and merge passing branches into your work branch.
 - `council <question>` — **Ask**: open deliberation on an architectural or design question.
@@ -55,6 +55,9 @@ Modes:
 Every `consult`, `review`, and `task` call accepts `--tier fast|standard|deep` (plus optional `--model` and `--effort` overrides). `council.py` records rolling 5h/24h dispatches and automatic `QUOTA` cooldowns in `~/.council/state.json`.
 
 Assign each task using live availability (`check --json`) and task fit:
+
+- Compare the `assignments` for a suitable tier. Each row shows the requested model and effort, the quota state, and the required reviewers for the standard gate. Confirm the actual run's reviewer policy before dispatch. Models that reference the same bucket draw from the same allowance.
+- Keep an unknown quota eligible and prefer healthy headroom among otherwise suitable assignments. Treat a fresh exhausted bucket as unavailable for the affected model. Pass `--model` to pin a model chosen from provider metadata so dispatch can enforce its scoped limit. The dispatch checks the requested model and, for tasks with a known chair, required review capacity before creating a worktree. A quota refusal names the window and reset when available. Select an eligible alternate explicitly or defer until reset.
 
 1. **`ollama` (local delegate — first choice for bounded work, zero cloud quota)**:
    - Best for: well-specified functions, refactors, data models, CLI plumbing, boilerplate, and unit tests (`easy` or clearly-specified `medium`).
@@ -107,7 +110,7 @@ Assign each task using live availability (`check --json`) and task fit:
 
 ## 5. Chair failover (opt-in, per run)
 
-Use this when the user wants a run to survive the current chair running low on quota or its session ending. Runs without a ledger behave as above. Nothing launches another CLI, and quota is never measured: "eligible" only means the binary and local auth look usable and there is no local cooldown.
+Use this when the user wants a run to survive the current chair running low on quota or its session ending. Runs without a ledger behave as above. Chair failover still uses local availability for successor eligibility. The chair can use `check` to read provider quota separately.
 
 **Opt in** right after creating the run folder (`<checkout>/.council/runs/<id>/`):
 `python "SKILL_DIR/scripts/council.py" chair init --dir <dir> --chairman CHAIR [--votes N] [--reviewers a,b] [--author a,b]`

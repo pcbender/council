@@ -1,4 +1,8 @@
-import io, json, sys, threading, unittest
+import io
+import json
+import sys
+import threading
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -57,6 +61,17 @@ class QuotaProbeTests(unittest.TestCase):
         bad = run("gemini", Proc("1.6.0"), Proc(dict(body, num_turns=1)))
         self.assertEqual(("unsupported", None), (bad["status"], bad["observed_at"]))
         self.assertEqual("unsupported", run("gemini", Proc("1.5.19"))["status"])
+
+    def test_metadata_augments_model_mapping_without_another_usage_query(self):
+        usage = {"num_turns": 0, "command": {"name": "usage", "data": {"groups": [{
+            "buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.2}]}]}}}
+        model = {"num_turns": 0, "command": {"name": "model", "data": {
+            "id": "gemini-current", "effort": "high"}}}
+        snap = run("gemini", Proc("1.5.20"), Proc(usage), Proc(model),
+                   Proc("gemini-available\tGemini Available"), catalog=True, observe_default=True)
+        self.assertEqual(snap["available_models"], ["gemini-available"])
+        self.assertEqual((snap["observed_model"], snap["observed_effort"]), ("gemini-current", "high"))
+        self.assertEqual(snap["buckets"][0]["models"], ["gemini-current", "gemini-available"])
 
     def test_claude_usage_and_rejections(self):
         usage = {"rate_limits_available": True, "session": {"model_usage": {}}, "rate_limits": {

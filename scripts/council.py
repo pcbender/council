@@ -38,10 +38,13 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import council_install
+from council_quota import assess_quota, quota_lines
+from council_quota_probes import probe_quota
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
@@ -2163,6 +2166,179 @@ def add_chair_commands(sub) -> None:
 # ---------------------------------------------------------------------------
 # CLI commands: check, consult/ask/review, gate, task, cleanup, install
 # ---------------------------------------------------------------------------
+def _quota_unavailable(status: str, reason: str) -> dict:
+    return {"status": status, "reason": reason, "observed_at": None, "source": None, "buckets": []}
+
+
+def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executable: str | None = None) -> dict:
+    if not cfg.get("enabled"):
+        return _quota_unavailable("skipped", "disabled")
+    catalog = executable is not None
+    if executable is None:
+        adapter = ADAPTERS[name](cfg)
+        try:
+            executable = adapter.executable()
+            adapter.check_auth()
+        except MemberUnavailable:
+            return _quota_unavailable("unavailable", "CLI or subscription auth unavailable")
+    configured = (resolve_tier(cfg, tier)[0] for tier in (None, *TIERS))
+    models = sorted({item for item in (model, *configured) if isinstance(item, str) and item})
+    return probe_quota(name, executable, scrubbed_env(), models=models, catalog=catalog, observe_default=catalog)
+
+
+def _quota_pinned_model(cfg: dict, model: str | None) -> str | None:
+    # CLI arguments appended by user config may override the requested model.
+    return None if cfg.get("extra_args") else model
+
+
+def _quota_profiles(cfg: dict, snapshot: dict) -> tuple[dict, list]:
+    profiles = {}
+    observed_model = snapshot.get("observed_model")
+    observed_effort = snapshot.get("observed_effort")
+    named_models = set(snapshot.get("available_models", ()))
+    named_models.update(model for bucket in snapshot["buckets"] for model in bucket["models"])
+    for tier in (*TIERS, None):
+        model, effort = resolve_tier(cfg, tier)
+        pinned = _quota_pinned_model(cfg, model)
+        profiles[tier or "default"] = {
+            "model": model, "effort": effort,
+            "model_source": "configured" if model else "cli-default",
+            "effort_source": "configured" if effort else "cli-default",
+            "observed_model": observed_model if model is None else None,
+            "observed_effort": observed_effort if effort is None and model in (None, observed_model) else None,
+            "observed_status": assess_quota(snapshot, observed_model)["status"] if model is None and observed_model else None,
+            "assessed_model": pinned,
+            **assess_quota(snapshot, pinned),
+        }
+        if model:
+            named_models.add(model)
+    return profiles, [{"model": model, **assess_quota(snapshot, model)} for model in sorted(named_models)]
+
+
+def _enabled_reviewers(config: dict, excluded: set) -> list[str]:
+    return [name for name, cfg in config["members"].items() if cfg.get("enabled") and name not in excluded]
+
+
+def _quota_assignment_rows(rows: list[dict], chairman: str | None, config: dict) -> list[dict]:
+    """Show default gate requirements and a quota order within each tier."""
+    by_name = {row["name"]: row for row in rows}
+    result = []
+    order = {"healthy": 0, "unknown": 1, "near": 2, "critical": 3, "exhausted": 4}
+    for tier in TIERS:
+        routes = []
+        for name, row in by_name.items():
+            reviewers = _enabled_reviewers(config, {chairman, name})
+            reviewer_states = {peer: by_name[peer]["profiles"]["default"]["status"]
+                               if by_name[peer]["dispatch_ready"] else "unavailable" for peer in reviewers}
+            profile = row["profiles"][tier]
+            states = [profile["status"], *reviewer_states.values()]
+            eligible = row["dispatch_ready"] and all(s not in ("exhausted", "unavailable") for s in states)
+            routes.append({
+                "member": name, "tier": tier, "model": profile["model"], "effort": profile["effort"],
+                "assessed_model": profile["assessed_model"], "observed_model": profile["observed_model"],
+                "observed_status": profile["observed_status"],
+                "status": profile["status"], "required_reviewers": reviewer_states, "eligible": eligible,
+                "quota_priority": max(order.get(s, 4) for s in states),
+                "worst_used_percent": profile["worst_used_percent"],
+                "weekly_used_percent": profile["weekly_used_percent"],
+            })
+        result.extend(sorted(routes, key=lambda route: (
+            not route["eligible"], route["quota_priority"], order[route["status"]],
+            order.get(route["observed_status"], order["unknown"]),
+            route["weekly_used_percent"] if route["weekly_used_percent"] is not None else 100,
+            route["worst_used_percent"] if route["worst_used_percent"] is not None else 100,
+        )))
+    return result
+
+
+def _quota_refusal(name: str, assessment: dict) -> str:
+    windows = []
+    for window in assessment["blocking_windows"]:
+        if window.get("exhausted") is not True and (window.get("used_percent") or 0) < 100:
+            continue
+        label = {300: "five-hour", 10080: "weekly"}.get(window["duration_minutes"],
+                                                      f'{window["duration_minutes"]}-minute')
+        reset_text = "reset unknown"
+        if window["resets_at"] is not None:
+            with contextlib.suppress(OSError, OverflowError, ValueError, TypeError):
+                reset_text = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(window["resets_at"]))
+        windows.append(f'{window["bucket_id"]} {label} ({reset_text})')
+    return f"QUOTA: {name} exhausted " + ", ".join(windows)
+
+
+def _quota_lease_busy(path: Path) -> bool:
+    try:
+        with _file_lock(path, timeout=0, required=True):
+            pass
+    except OSError:
+        return True
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return False
+
+
+def _remove_quota_lease(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        path.unlink()
+
+
+def _admit_quota(scope, name: str, model: str | None, snapshot: dict, assessment: dict) -> None:
+    """Keep OS-owned leases only for matched buckets with fresh reports."""
+    if snapshot["status"] != "live" or not assessment["bucket_ids"]:
+        return
+    root = _state_file().parent / "quota-leases"
+    matched = {bucket["id"]: bucket for bucket in snapshot["buckets"]
+               if bucket["id"] in assessment["bucket_ids"]}
+    try:
+        with _file_lock(root / "admission.lock", timeout=1, required=True), contextlib.ExitStack() as pending:
+            for bucket_id, bucket in sorted(matched.items()):
+                bucket_path = root / hashlib.sha256(f"{name}:{bucket_id}".encode()).hexdigest()
+                live = [path for path in bucket_path.glob("*.lease") if _quota_lease_busy(path)]
+                critical = assess_quota(dict(snapshot, buckets=[bucket]), model)["status"] == "critical"
+                if any(path.name.startswith("critical-") for path in live) or (critical and live):
+                    raise ChairError(f"QUOTA: {name} has critical headroom and a Council dispatch "
+                                     f"is already using bucket {bucket_id}.")
+                prefix = "critical" if critical else "active"
+                path = bucket_path / f"{prefix}-{uuid.uuid4().hex}.lease"
+                pending.callback(_remove_quota_lease, path)
+                pending.enter_context(_file_lock(path, timeout=1, required=True))
+            scope.enter_context(pending.pop_all())
+    except OSError:
+        print("Quota lease unavailable. Continuing with the live quota assessment.", file=sys.stderr)
+
+
+def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0) -> None:
+    targets = {name: model} if name in config["members"] else {}
+    targets.update({peer: resolve_tier(config["members"][peer])[0] for peer in reviewers})
+    if not targets:
+        return
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        snapshots = {member: pool.submit(_quota_snapshot, member, config["members"][member], choice)
+                     for member, choice in targets.items()}
+        snapshots = {member: future.result() for member, future in snapshots.items()}
+    # A probe observes its own current directory. Dispatch flags and worktree
+    # defaults can differ, so only a pinned model can enforce a scoped limit.
+    targets = {member: _quota_pinned_model(config["members"][member], choice)
+               for member, choice in targets.items()}
+    assessments = {member: assess_quota(snapshots[member], choice) for member, choice in targets.items()}
+    exhausted = {member for member, result in assessments.items() if result["status"] == "exhausted"}
+    if name in exhausted:
+        raise ChairError(_quota_refusal(name, assessments[name]) + ". Use --ignore-quota to override Council preflight.")
+    exhausted_reviewers = exhausted.intersection(reviewers)
+    blocked = exhausted_reviewers.intersection(required)
+    if exhausted_reviewers and len(reviewers) - len(exhausted_reviewers) < votes:
+        blocked |= exhausted_reviewers
+    if blocked:
+        details = ", ".join(_quota_refusal(peer, assessments[peer]) for peer in sorted(blocked))
+        raise ChairError(f"Required review capacity exhausted. {details}. "
+                         "Use --ignore-quota to override Council preflight.")
+    if name in assessments:
+        target = assessments[name]
+        if target["status"] in ("near", "critical"):
+            print(f"Quota headroom is {target['status']} for {name}.", file=sys.stderr)
+        _admit_quota(scope, name, targets[name], snapshots[name], target)
+
+
 def cmd_check(args, config):
     clear_target = getattr(args, "clear_cooldown", None)
     if clear_target:
@@ -2176,6 +2352,7 @@ def cmd_check(args, config):
     state = load_state()
     now = time.time()
     member_rows = []
+    ready_executables = {}
     for name, cfg in config["members"].items():
         usage = usage_summary(name, state, now)
         if not cfg.get("enabled"):
@@ -2187,6 +2364,7 @@ def cmd_check(args, config):
         try:
             exe = adapter.executable()
             auth = adapter.check_auth()
+            ready_executables[name] = exe
             status = "cooldown" if usage["cooldown_remaining_s"] > 0 else "ready"
             detail = f"{exe} — {auth}"
             if usage["cooldown_remaining_s"] > 0:
@@ -2196,8 +2374,18 @@ def cmd_check(args, config):
         except MemberUnavailable as exc:
             member_rows.append({"name": name, "role_kind": role_kind, "status": "NOT READY",
                                 "detail": str(exc), "usage": usage})
+    live_quota = {}
+    if getattr(args, "quota", False):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {name: pool.submit(_quota_snapshot, name, config["members"][name], executable=exe)
+                       for name, exe in ready_executables.items()}
+            live_quota = {name: future.result() for name, future in futures.items()}
     for row in member_rows:
         row["dispatch_ready"] = row["status"] == "ready"
+        status = "unavailable" if getattr(args, "quota", False) and row["status"] == "NOT READY" else "skipped"
+        reason = {"unavailable": "CLI or subscription auth unavailable", "skipped": "quota probe skipped"}[status]
+        row["quota"] = live_quota.get(row["name"], _quota_unavailable(status, reason))
+        row["profiles"], row["models"] = _quota_profiles(config["members"][row["name"]], row["quota"])
 
     delegate_rows = []
     ollama_cfg = (config.get("delegates") or {}).get("ollama") or {}
@@ -2243,18 +2431,28 @@ def cmd_check(args, config):
             "voting_members": voting_peers,
             "members": member_rows,
             "delegates": delegate_rows,
+            "assignments": _quota_assignment_rows(member_rows, chairman, config),
             "pywinpty": pywinpty_ok if os.name == "nt" else None,
         }
         print(json.dumps(payload, indent=2))
     else:
         if chairman:
-            print(f"chairman  {chairman} (dispatchable voting peers: {', '.join(voting_peers) or 'none'}; "
-                  "subscription quota is not verified)")
+            print(f"chairman  {chairman} (dispatchable voting peers: {', '.join(voting_peers) or 'none'})")
         for r in member_rows:
             u = r["usage"]
             tag = " [chairman]" if r["role_kind"] == "chairman" else ""
-            stats = f" [5h:{u['runs_5h']} 24h:{u['runs_24h']}]" if r["status"] != "disabled" else ""
+            stats = f" [Council dispatches 5h:{u['runs_5h']} 24h:{u['runs_24h']}]" if r["status"] != "disabled" else ""
             print(f"{r['name']:8} {r['status']:10} {r['detail']}{stats}{tag}")
+            if r["status"] != "disabled":
+                for line in quota_lines(r["quota"]):
+                    print(f"          {line}")
+                profiles = ", ".join(f"{tier}={profile['model'] or 'CLI default'}/"
+                                     f"{profile['effort'] or 'CLI default'}"
+                                     for tier, profile in r["profiles"].items() if tier != "default")
+                print(f"          Requested {profiles}")
+                if selected := r["quota"].get("observed_model"):
+                    print(f"          Observed CLI selection {selected}/"
+                          f"{r['quota'].get('observed_effort') or 'effort unknown'}")
         for r in delegate_rows:
             u = r["usage"]
             stats = f" [5h:{u['runs_5h']} 24h:{u['runs_24h']}]" if r["status"] != "disabled" else ""
@@ -2321,6 +2519,10 @@ def _cmd_run(args, config, kind: str, scope):
     model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
                                  effort=getattr(args, "effort", None))
     ledger_dir, op = run_ledger(out_dir, args, home_checkout(workspace)), None
+    if getattr(args, "quota", False):
+        if ledger_dir:
+            authorize(load_ledger(ledger_dir), args)
+        _quota_preflight(scope, config, args.member, model)
     if ledger_dir:
         pinned = pin_workspace(load_ledger(ledger_dir), workspace)
         op = scope.enter_context(chair_operation(ledger_dir, args, kind, args.member, pinned, brief))
@@ -2474,7 +2676,7 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         ledger["policy"]["reviewers"] = requested
         excluded |= set(ledger["chairs"])
     excluded |= authors & set(config["members"])
-    eligible = [n for n, c in config["members"].items() if c.get("enabled") and n not in excluded]
+    eligible = _enabled_reviewers(config, excluded)
 
     ineligible_requested = [m for m in requested if m in excluded]
     required = requested if requested or ledger else list(eligible)
@@ -2808,15 +3010,12 @@ def _cmd_task(args, config, scope):
               "committed to the main checkout.", file=sys.stderr)
         return 2
     ledger_dir, op = run_ledger(run_dir, args, repo), None
-
-    def journal():
-        # Before any write: the author and worktree are on record even if we die mid-task.
-        return scope.enter_context(chair_operation(
-            ledger_dir, args, "task", args.member, wt, brief, unit=unit, task_id=task_id, branch=branch,
-            allowed_paths=allowed_paths(brief.read_text(encoding="utf-8"))))
-
-    exists =wt.exists() or bool(git(repo, "branch", "--list", branch).strip())
-    if getattr(args, "resume", False):
+    tier = getattr(args, "tier", None)
+    model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
+                                 effort=getattr(args, "effort", None))
+    exists = wt.exists() or bool(git(repo, "branch", "--list", branch).strip())
+    resuming = getattr(args, "resume", False)
+    if resuming:
         listing = git(repo, "worktree", "list", "--porcelain")
         entry = next((block for block in listing.split("\n\n")
                       if block.startswith("worktree ") and Path(block.splitlines()[0][9:]).resolve() == wt.resolve()), "")
@@ -2824,7 +3023,6 @@ def _cmd_task(args, config, scope):
             print(f"--continue needs the registered worktree {wt} on {branch}.", file=sys.stderr)
             return 2
         base = git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
-        op = journal() if ledger_dir else None
     elif exists:
         print(f"{branch} or {wt} already exists. Pass --continue for another round, run "
               f"`council.py cleanup --dir {run_dir}`, or pass --task-id <step>.", file=sys.stderr)
@@ -2832,7 +3030,33 @@ def _cmd_task(args, config, scope):
     else:
         base = getattr(args, "base", None) or git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
         base_sha = git(repo, "rev-parse", base, check=True).strip()
-        op = journal() if ledger_dir else None
+    if getattr(args, "quota", False):
+        try:
+            chairman = resolve_chairman(getattr(args, "chairman", None) or "auto")
+        except ValueError as exc:
+            raise ChairError(str(exc)) from exc
+        reviewers, required, votes = (), (), 0
+        if ledger_dir:
+            ledger = load_ledger(ledger_dir)
+            authorize(ledger, args)
+            reviewers = _enabled_reviewers(config, {args.member, *ledger["chairs"], *ledger["authors"]})
+            required = ledger["policy"]["reviewers"]
+            votes = ledger["policy"]["votes"]
+            if _commit_gate_enforced(repo):
+                required = {*required, *reviewers}
+        elif chairman:
+            reviewers = required = _enabled_reviewers(config, {chairman, args.member})
+            votes = len(reviewers)
+        _quota_preflight(scope, config, args.member, model, reviewers, required, votes)
+
+    def journal():
+        # Before any write: the author and worktree are on record even if we die mid-task.
+        return scope.enter_context(chair_operation(
+            ledger_dir, args, "task", args.member, wt, brief, unit=unit, task_id=task_id, branch=branch,
+            allowed_paths=allowed_paths(brief.read_text(encoding="utf-8"))))
+
+    op = journal() if ledger_dir else None
+    if not resuming:
         wt.parent.mkdir(parents=True, exist_ok=True)
         git(repo, "worktree", "add", "-b", branch, str(wt), base_sha, check=True)
     start_sha = git(wt, "rev-parse", "HEAD").strip()
@@ -2840,9 +3064,6 @@ def _cmd_task(args, config, scope):
 
     brief_text = brief.read_text(encoding="utf-8")
     allowed = allowed_paths(brief_text)
-    tier = getattr(args, "tier", None)
-    model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
-                                 effort=getattr(args, "effort", None))
     timeout = getattr(args, "timeout", None) or config["timeout_seconds"]
 
     ignored_before = set(ignored_files(wt))
@@ -3098,6 +3319,11 @@ def main() -> int:
     for p in (*(sub.choices[n] for n in ("ask", "consult", "review", "gate")), t, c):
         p.add_argument("--epoch", "--generation", dest="epoch", type=int,
                        help="expected chair epoch (required for a run with a chair ledger)")
+    chk.add_argument("--no-quota", dest="quota", action="store_false",
+                     help="report readiness and local counters without subscription quota probes")
+    for p in (*(sub.choices[n] for n in ("ask", "consult", "review")), t):
+        p.add_argument("--ignore-quota", dest="quota", action="store_false",
+                       help="skip Council quota preflight and let the provider enforce its limits")
     for p in (t, c):
         p.add_argument("--chairman", help="active chair (required for a run with a chair ledger)")
 

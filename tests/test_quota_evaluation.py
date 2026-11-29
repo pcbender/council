@@ -39,7 +39,8 @@ class QuotaEvaluationTest(unittest.TestCase):
         self.assertEqual(council_quota.assess_quota(_snap([healthy_bucket], observed_at=NOW + 61), "m", now=NOW)["status"], "unknown")
         for status in ("unavailable", "unsupported", "skipped"):
             res = council_quota.assess_quota(_snap([healthy_bucket], status=status), "m", now=NOW)
-            self.assertEqual(res, {"status": "unknown", "bucket_ids": [], "blocking_windows": [], "worst_used_percent": None})
+            self.assertEqual(res, {"status": "unknown", "bucket_ids": [], "blocking_windows": [],
+                                   "worst_used_percent": None, "weekly_used_percent": None})
 
         reset_snap = _snap([_bucket("acct", "account", [
             _win(300, 100, resets_at=NOW),
@@ -111,6 +112,18 @@ class QuotaEvaluationTest(unittest.TestCase):
         self.assertEqual(res2["status"], "near")
         self.assertEqual(res2["worst_used_percent"], 82.0)
 
+        account_and_opus = _snap([
+            _bucket("acct", "account", [_win(300, 10)]),
+            _bucket("opus", "model", [_win(10080, 20)], models=["opus"]),
+        ])
+        self.assertEqual(council_quota.assess_quota(account_and_opus, "opus", now=NOW)["status"], "unknown")
+
+    def test_thresholds_age_and_strongest_state(self):
+        for amount, status in ((80, "near"), (95, "critical"), (100, "exhausted")):
+            for windows in ([_win(300, 80), _win(10080, amount)], [_win(10080, amount), _win(300, 80)]):
+                snap = _snap([_bucket("acct", "account", windows)], observed_at=NOW - 60)
+                self.assertEqual(council_quota.assess_quota(snap, None, now=NOW)["status"], status)
+
     def test_optional_resets_and_unusual_telemetry(self):
         auth_exhausted = _snap([_bucket("acct", "account", [_win(300, None, resets_at=None, exhausted=True)])])
         res = council_quota.assess_quota(auth_exhausted, None, now=NOW)
@@ -127,9 +140,12 @@ class QuotaEvaluationTest(unittest.TestCase):
         ])])
         self.assertEqual(council_quota.assess_quota(healthy_no_reset, None, now=NOW)["status"], "healthy")
 
-        for bad_used in (float("nan"), float("inf"), -5.0, True):
+        for bad_used in (float("nan"), float("inf"), -5.0, True, 10 ** 400):
             bad_snap = _snap([_bucket("acct", "account", [_win(300, bad_used), _win(10080, 10)])])
             self.assertEqual(council_quota.assess_quota(bad_snap, None, now=NOW)["status"], "unknown")
+        bad_reset = _snap([_bucket("acct", "account", [_win(300, None, "invalid", exhausted=True)])])
+        res3 = council_quota.assess_quota(bad_reset, None, now=NOW)
+        self.assertIsNone(res3["blocking_windows"][0]["resets_at"])
 
         with self.assertRaises(ValueError):
             council_quota.assess_quota(healthy_no_reset, None, now=NOW, near_percent=95, critical_percent=80)
