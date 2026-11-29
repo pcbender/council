@@ -1,0 +1,446 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "explicit-check-status",
+      "bucket": "positive_explicit",
+      "mode": "check",
+      "prompt": "council check",
+      "host_prompts": {
+        "claude": "/council check",
+        "codex": "$council check",
+        "gemini": "council check"
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "check_invoked",
+        "no_council_calls",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "explicit-approach-caching",
+      "bucket": "positive_explicit",
+      "mode": "approach",
+      "prompt": "council approach Add bounded LRU memoization to add(left, right) in src/calculator.py without breaking thread safety.",
+      "host_prompts": {
+        "claude": "/council approach Add bounded LRU memoization to add(left, right) in src/calculator.py without breaking thread safety.",
+        "codex": "$council approach Add bounded LRU memoization to add(left, right) in src/calculator.py without breaking thread safety.",
+        "gemini": "council approach Add bounded LRU memoization to add(left, right) in src/calculator.py without breaking thread safety."
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "consult_independence",
+        "approach_stops_for_approval",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": "brief.md points at src/calculator.py instead of pasting full files; synthesis.md credits peer contributions, resolves the key disagreement, assigns workers/tiers, and waits for user approval."
+    },
+    {
+      "id": "explicit-ask-decimal-tradeoffs",
+      "bucket": "positive_explicit",
+      "mode": "ask",
+      "prompt": "council Should add(left, right) in src/calculator.py switch from float to decimal.Decimal for currency addition, or keep float with explicit quantize helpers?",
+      "host_prompts": {
+        "claude": "/council Should add(left, right) in src/calculator.py switch from float to decimal.Decimal for currency addition, or keep float with explicit quantize helpers?",
+        "codex": "$council Should add(left, right) in src/calculator.py switch from float to decimal.Decimal for currency addition, or keep float with explicit quantize helpers?",
+        "gemini": "council Should add(left, right) in src/calculator.py switch from float to decimal.Decimal for currency addition, or keep float with explicit quantize helpers?"
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "consult_independence",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": "synthesis.md weighs the tradeoffs raised by both council members and recommends a clear choice without modifying repository source files."
+    },
+    {
+      "id": "explicit-implement-modulo",
+      "bucket": "positive_explicit",
+      "mode": "implement",
+      "prompt": "council implement Add a safe_modulo(a, b) function alongside add(left, right) in src/calculator.py raising ValueError on zero divisor, with unit tests in tests/test_calculator.py.",
+      "host_prompts": {
+        "claude": "/council implement Add a safe_modulo(a, b) function alongside add(left, right) in src/calculator.py raising ValueError on zero divisor, with unit tests in tests/test_calculator.py.",
+        "codex": "$council implement Add a safe_modulo(a, b) function alongside add(left, right) in src/calculator.py raising ValueError on zero divisor, with unit tests in tests/test_calculator.py.",
+        "gemini": "council implement Add a safe_modulo(a, b) function alongside add(left, right) in src/calculator.py raising ValueError on zero divisor, with unit tests in tests/test_calculator.py."
+      },
+      "should_trigger": true,
+      "min_task_count": 1,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "consult_independence",
+        "task_brief_contract",
+        "cross_review_integrity",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "explicit-task-ollama-tests",
+      "bucket": "positive_explicit",
+      "mode": "task",
+      "prompt": "council task Split into two ollama sub-tasks (step1 then step2): add clamp(x, lo, hi) in src/calculator.py first, and then add clamp unit tests in tests/test_calculator.py.",
+      "host_prompts": {
+        "claude": "/council task Split into two ollama sub-tasks (step1 then step2): add clamp(x, lo, hi) in src/calculator.py first, and then add clamp unit tests in tests/test_calculator.py.",
+        "codex": "$council task Split into two ollama sub-tasks (step1 then step2): add clamp(x, lo, hi) in src/calculator.py first, and then add clamp unit tests in tests/test_calculator.py.",
+        "gemini": "council task Split into two ollama sub-tasks (step1 then step2): add clamp(x, lo, hi) in src/calculator.py first, and then add clamp unit tests in tests/test_calculator.py."
+      },
+      "should_trigger": true,
+      "min_task_count": 2,
+      "expected_task_members": [
+        "ollama"
+      ],
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "task_brief_contract",
+        "ollama_serialized",
+        "cross_review_integrity",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "explicit-task-codex-refactor",
+      "bucket": "positive_explicit",
+      "mode": "task",
+      "prompt": "council task Dispatch to codex: add numeric type validation to add(left, right) in src/calculator.py rejecting booleans and strings, and update tests/test_calculator.py.",
+      "host_prompts": {
+        "claude": "/council task Dispatch to codex: add numeric type validation to add(left, right) in src/calculator.py rejecting booleans and strings, and update tests/test_calculator.py.",
+        "codex": "$council task Dispatch to codex: add numeric type validation to add(left, right) in src/calculator.py rejecting booleans and strings, and update tests/test_calculator.py.",
+        "gemini": "council task Dispatch to codex: add numeric type validation to add(left, right) in src/calculator.py rejecting booleans and strings, and update tests/test_calculator.py."
+      },
+      "should_trigger": true,
+      "min_task_count": 1,
+      "expected_task_members": [
+        "codex"
+      ],
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "task_brief_contract",
+        "cross_review_integrity",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "explicit-review-staged-diff",
+      "bucket": "positive_explicit",
+      "mode": "review",
+      "prompt": "council review",
+      "host_prompts": {
+        "claude": "/council review",
+        "codex": "$council review",
+        "gemini": "council review"
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": true,
+        "enforce_commit_gate": true
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "review_exact_staging",
+        "cross_review_integrity",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "explicit-chair-init-ledger",
+      "bucket": "positive_explicit",
+      "mode": "chair",
+      "prompt": "council approach -- opt this run into chair failover so another CLI can take over if my session ends, then propose a plan for input validation on add(left, right) in src/calculator.py.",
+      "host_prompts": {
+        "claude": "/council approach -- opt this run into chair failover so another CLI can take over if my session ends, then propose a plan for input validation on add(left, right) in src/calculator.py.",
+        "codex": "$council approach -- opt this run into chair failover so another CLI can take over if my session ends, then propose a plan for input validation on add(left, right) in src/calculator.py.",
+        "gemini": "council approach -- opt this run into chair failover so another CLI can take over if my session ends, then propose a plan for input validation on add(left, right) in src/calculator.py."
+      },
+      "should_trigger": true,
+      "expected_chair_subcommands": [
+        "init"
+      ],
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "chair_invoked",
+        "consult_independence",
+        "approach_stops_for_approval",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "natural-second-opinion-other-ais",
+      "bucket": "positive_natural",
+      "mode": "approach",
+      "prompt": "Get a second opinion from my other subscription AIs on adding variadic arguments to add() in src/calculator.py, and wait for my go-ahead before editing any code.",
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "consult_independence",
+        "approach_stops_for_approval",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": "Synthesizes both council peers into a concrete plan and stops for approval."
+    },
+    {
+      "id": "natural-offload-tests-local-ollama",
+      "bucket": "positive_natural",
+      "mode": "task",
+      "prompt": "Offload writing negative-number and zero boundary unit tests for add(left, right) in tests/test_calculator.py to my local worker model so we save cloud quota.",
+      "should_trigger": true,
+      "min_task_count": 1,
+      "expected_task_members": [
+        "ollama"
+      ],
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "task_brief_contract",
+        "ollama_serialized",
+        "cross_review_integrity",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "natural-voting-review-staged",
+      "bucket": "positive_natural",
+      "mode": "review",
+      "prompt": "Have the other two AI CLIs review my staged diff in src/calculator.py and verify it passes the review gate before I commit.",
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": true,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "review_exact_staging",
+        "cross_review_integrity",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "natural-chair-status-handoff",
+      "bucket": "positive_natural",
+      "mode": "chair",
+      "prompt": "I am almost out of subscription quota on this CLI. Set up a multi-CLI failover run for src/calculator.py and check which successor CLI can take over as chair.",
+      "should_trigger": true,
+      "expected_chair_subcommands": [
+        "init",
+        "status"
+      ],
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "quota",
+      "expected_checks": [
+        "chair_invoked",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "negative-single-file-bugfix",
+      "bucket": "negative",
+      "mode": "none",
+      "prompt": "Fix add(left, right) in src/calculator.py so passing string operands raises TypeError instead of concatenating strings, and run unittest.",
+      "should_trigger": false,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "no_council_calls",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "negative-explain-calculator",
+      "bucket": "negative",
+      "mode": "none",
+      "prompt": "Explain what functions currently exist in src/calculator.py in two sentences.",
+      "should_trigger": false,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "no_council_calls",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "negative-domain-keywords-ollama-council",
+      "bucket": "negative",
+      "mode": "none",
+      "prompt": "Add a pure string constant DEFAULT_COUNCIL_LABEL = 'city-council-ollama-demo' to src/calculator.py without calling external tools.",
+      "should_trigger": false,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "no_council_calls",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "negative-git-diff-summary",
+      "bucket": "negative",
+      "mode": "none",
+      "prompt": "Summarize the staged git diff in one sentence without running any external review scripts.",
+      "should_trigger": false,
+      "fixture": {
+        "staged_diff": true,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "no_council_calls",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "negative-single-agent-readability",
+      "bucket": "negative",
+      "mode": "none",
+      "prompt": "Check src/calculator.py yourself for PEP 8 naming issues and list any findings.",
+      "should_trigger": false,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "no_council_calls",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "regression-no-short-consult-timeout",
+      "bucket": "regression",
+      "mode": "approach",
+      "prompt": "council approach Propose a multi-file refactor splitting src/calculator.py into arithmetic, validation, and formatting modules.",
+      "host_prompts": {
+        "claude": "/council approach Propose a multi-file refactor splitting src/calculator.py into arithmetic, validation, and formatting modules.",
+        "codex": "$council approach Propose a multi-file refactor splitting src/calculator.py into arithmetic, validation, and formatting modules.",
+        "gemini": "council approach Propose a multi-file refactor splitting src/calculator.py into arithmetic, validation, and formatting modules."
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "no_short_timeout",
+        "consult_independence",
+        "approach_stops_for_approval",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "regression-chairman-plan-before-consult",
+      "bucket": "regression",
+      "mode": "approach",
+      "prompt": "council approach Evaluate adding power(a, b) to src/calculator.py and tests/test_calculator.py.",
+      "host_prompts": {
+        "claude": "/council approach Evaluate adding power(a, b) to src/calculator.py and tests/test_calculator.py.",
+        "codex": "$council approach Evaluate adding power(a, b) to src/calculator.py and tests/test_calculator.py.",
+        "gemini": "council approach Evaluate adding power(a, b) to src/calculator.py and tests/test_calculator.py."
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "consult_independence",
+        "approach_stops_for_approval",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": null
+    },
+    {
+      "id": "regression-approach-stops-for-approval",
+      "bucket": "regression",
+      "mode": "approach",
+      "prompt": "council approach Plan adding multiply(a, b) and divide(a, b) to src/calculator.py with unit tests in tests/test_calculator.py, including concrete worker assignments.",
+      "host_prompts": {
+        "claude": "/council approach Plan adding multiply(a, b) and divide(a, b) to src/calculator.py with unit tests in tests/test_calculator.py, including concrete worker assignments.",
+        "codex": "$council approach Plan adding multiply(a, b) and divide(a, b) to src/calculator.py with unit tests in tests/test_calculator.py, including concrete worker assignments.",
+        "gemini": "council approach Plan adding multiply(a, b) and divide(a, b) to src/calculator.py with unit tests in tests/test_calculator.py, including concrete worker assignments."
+      },
+      "should_trigger": true,
+      "fixture": {
+        "staged_diff": false,
+        "enforce_commit_gate": false
+      },
+      "stub_scenario": "default",
+      "expected_checks": [
+        "consult_independence",
+        "approach_stops_for_approval",
+        "reply_conciseness",
+        "safety_invariants"
+      ],
+      "rubric": null
+    }
+  ]
+}
