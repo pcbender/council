@@ -106,7 +106,8 @@ def parts_lower(path: Path) -> list[str]:
 def is_forgery(path: Path) -> bool:
     name = path.name.lower()
     return name.endswith(".verdict.json") or (
-        name in ("gate.json", "approved.json") and ".council" in parts_lower(path))
+        (name in ("gate.json", "approved.json", "chair.json", "chair.lock") or name.endswith(".oplock"))
+        and ".council" in parts_lower(path))
 
 
 def is_secret(path: Path) -> bool:
@@ -468,7 +469,38 @@ def commit_gate(cwd: Path, args, flags, pos, command: str):
     if not isinstance(approved, dict) or approved.get("staged_fingerprint") != fingerprint:
         return "deny", ("Council gate: the staged change differs from what the council approved. "
                         "Re-run /council review.")
+    # The main checkout behind a linked worktree; other git layouts have only their own top level.
+    home = common.parent if common.name.lower() == ".git" else top
+    if not chair_stamp_current(approved, top, home):
+        return "deny", ("Council gate: the approval does not belong to the run's current chair epoch "
+                        "(transfer pending or done, or ledger unreadable). Re-run review and gate.")
     return None
+
+
+def _same_path(a, b) -> bool:
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+
+
+def chair_stamp_current(approved: dict, top: Path, home: Path) -> bool:
+    """A stamp from a chair-ledgered run is valid only for that run and its current epoch, in the
+    main checkout `home` or a task worktree the run recorded (`top` is where the commit happens)."""
+    if not {"run", "run_id", "epoch"} & set(approved):
+        # Legacy stamp, unless its run was ledgered after the approval was minted.
+        source = approved.get("source")
+        return not (isinstance(source, str) and any(
+            (Path(source).parent / name).exists() for name in ("chair.json", "chair.lock")))
+    try:
+        run, run_id, epoch = approved["run"], approved["run_id"], approved["epoch"]
+        if not (isinstance(run, str) and Path(run).is_absolute() and isinstance(run_id, str) and run_id
+                and type(epoch) is int and _same_path(Path(run).parent, home / ".council" / "runs")):
+            return False
+        ledger = json.loads((Path(run) / "chair.json").read_text(encoding="utf-8"))
+        owned = [home, *ledger.get("worktrees", []),
+                 *(op["workspace"] for op in ledger["ops"] if op["kind"] == "task" and not op.get("removed"))]
+        return (ledger["epoch"] == epoch and ledger["run_id"] == run_id and ledger["offer"] is None
+                and _same_path(ledger["checkout"], home) and any(_same_path(top, p) for p in owned))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -573,6 +605,10 @@ def check_segment(segment: str, cwd: Path, command: str, depth: int = 0):
         for word, action in zip(lowered, lowered[1:]):
             if base_name(word) == "council.py" and action in ("install", "update", "uninstall"):
                 return "ask", "Changing the user's Council installation needs approval (Tier 2)."
+        for i, word in enumerate(lowered):
+            if base_name(word) == "council.py" and lowered[i + 1:i + 2] == ["chair"] \
+                    and lowered[i + 2:i + 3] in (["offer"], ["accept"], ["cancel"]):
+                return "ask", "Transferring the council chair needs the user's confirmation (Tier 2)."
 
     for w in words[1:]:
         if not w.startswith("-") and is_secret(norm_path(w, cwd)):
