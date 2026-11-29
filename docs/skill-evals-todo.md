@@ -118,3 +118,36 @@ Distilled from Philipp Schmid's talk *"Don't Ship Skills Without Evals"* (AI Eng
     - `gate` records `quorum: "reduced"`, the unavailable member, and its status in `gate.json`, and the merge commit message notes it.
     - Repos with `.council/enforce-commit-gate` still need the user's explicit OK for a reduced-quorum pass.
   - **Touch points:** `scripts/council.py` reviewer exclusion in `review` / `gate` (`cmd_gate` `excluded`, and the chairman-member refusal); `SKILL.md` §3.6 and §4; `evals/validators.py` `_check_cross_review_integrity` (so reduced-quorum runs grade correctly); tests in `tests/test_council.py` and `tests/test_skill_eval_validators.py`.
+
+---
+
+## 8. Member Resilience & Delegates
+
+- [ ] **Recover cleanly when a member's OAuth login expires**
+  - **Problem:** an expired subscription login currently surfaces as `AUTH` partway through a run. The fix is manual (`agy` interactive, `codex login`, `claude auth login`), and the user may only find out from a failed review or task.
+  - **Direction:**
+    - Add a pre-flight probe (for example `check --deep`) that makes one cheap headless call per member before a long run, so an expiring login shows up before dispatch rather than mid-run.
+    - On `AUTH`: mark an auth cooldown, which is separate from the `QUOTA` cooldown. Re-route the work to an available member. Stop and tell the user the exact login command for that member, using a push notification when the user follows remotely.
+    - Resume the blocked step once `check` shows the member ready again.
+  - **Constraints:** never read, copy, or refresh credential files ourselves (`~/.codex/auth.json`, `oauth_creds.json`, `.credentials.json` are under **Never**). Only trigger each CLI's own login/refresh path, and keep interactive logins with the user.
+
+- [ ] **Automatic chair change when the current chair loses quota or availability**
+  - **Problem:** §5 chair failover is opt-in and user-confirmed at each step. On 2026-11-29 the Gemini chair hit its session limit mid-run with no ledger. Takeover meant manually rebuilding state from the run folder and worktrees.
+  - **Direction:**
+    - Ledger every run by default.
+    - Let `chair init` record a **pre-authorized** successor order (for example `--auto-transfer claude,codex`), so the user consents once up front instead of at each transfer.
+    - On chair `QUOTA` / `AUTH` / low headroom: auto-checkpoint, then auto-`offer` to the first ready successor. The successor `accept`s on its next start in the same checkout and resumes from `chair status` and `--next`.
+    - Pair this with §7 reduced quorum, since a lost chair often leaves only chair + 1.
+  - **Open questions:** whether the outgoing chair may launch the successor CLI headlessly (§5 currently says nothing launches another CLI); how to detect "low headroom" without measuring quota; how to keep merges, pushes, and other Tier 2 actions requiring a fresh user yes after an automatic transfer.
+
+- [ ] **OpenRouter-backed delegates/workers (like `ollama`)**
+  - **Direction:**
+    - Add a non-voting `openrouter` delegate. It reuses the `ollama` confined tool loop (`list_files`, `read_file`, `write_file`, `edit_file`, `run_tests`) over the OpenAI-compatible API, with models chosen per tier in `council.config.json`.
+    - Route to it after `ollama` for bounded tasks when local VRAM or model quality is insufficient, and before spending cloud subscription quota.
+  - **Constraints:**
+    - Pay-per-token, so it is off by default. Opt in per repo, with a per-run and per-day spend cap and the cost recorded in `~/.council/state.json`.
+    - API key from the `OPENROUTER_API_KEY` env var only, never written to config or run folders.
+    - Never a voting member or reviewer.
+    - Repo code goes to third-party providers: respect `Allowed paths`, never send `.env` or secrets, and support restricting to zero-data-retention providers.
+    - Enabling it is a Tier 2 config change.
+  - **Touch points:** new adapter beside `run_ollama_task` in `scripts/council.py`; `check` status line; routing rules in `SKILL.md` §2; tests with a mocked HTTP endpoint.
