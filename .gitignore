@@ -1,3 +1,4 @@
 # Council runs, worktrees and gate stamps (local only)
 .council/
 __pycache__/
+tmp/
