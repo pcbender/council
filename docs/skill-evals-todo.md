@@ -157,5 +157,19 @@ Distilled from Philipp Schmid's talk *"Don't Ship Skills Without Evals"* (AI Eng
   - `scripts/policy_gate.py` `commit_gate`: a commit preceded by a Git-Bash `cd /d/...` is denied with "cannot locate repository state", because the POSIX path is resolved as a Windows path. It fails closed, but it blocks legitimate commits; normalize MSYS paths. (chair, round 3)
   - `scripts/policy_gate.py` also cannot expand shell variables (`W=...; git -C $W commit`) and denies those commits the same way.
   - `evals/validators.py` self-review fallback: when a cloud author's task ran in a worktree and the same member later reviews from the main checkout with a run dir nested in the task's, a single-task trace falls back to run-dir matching and can report a false self-review. (claude, round 7)
-  - `council.py cleanup` cannot target a worktree created under a non-standard unit name (for example `step1-chairman` after a chair takeover); `--workspace` silently does nothing. Accept any `.council/worktrees/<run>-*` path.
+  - `council.py cleanup` cannot target a worktree created under a non-standard unit name; see the chair task takeover item below.
   - Gate-review loop cost: open-ended re-reviews of `evals/validators.py` kept finding new trace-shape edge cases across 5 rounds. Consider scoping review briefs by default for test-harness code (blocker/major only for bundled-case misgrades).
+
+- [ ] **Supported chair takeover of a worker task**
+  - **Problem:** `SKILL.md` §2 says the chair takes over a task after a worker fails two rounds, but no `council.py` command supports it. On 2026-11-29 the Gemini chair took over step1 from `ollama` by hand-creating `.council/worktrees/20261129-0805-skill-evals-step1-chairman`, with no `step1-chairman.task.json`. Consequences:
+    - `cleanup` could not remove it. Its unit names come only from `<task-id>-<member>`, `WRITE_MEMBERS`, and `*.task.json`; `--member` rejects `chairman`; and `--workspace` only picks the repo, so it silently did nothing. Removal needed manual `git worktree remove` / `branch -d`.
+    - No task record: author, allowed paths, `start_sha`, and the staged-fingerprint baseline were never recorded. The disallowed-path (`VIOLATION`) and main-checkout-unchanged checks never ran on the chair's edits.
+    - Gate author inference (`_infer_task_authors`) found nothing. This happened to be safe, since gate fell back to requiring both reviewers. Chair-failover `reconcile` and the eval validators (`_derive_task_worktree_suffix`) cannot see the unit.
+    - The original `step1-ollama.task.json` was left pointing at a worktree that no longer exists.
+  - **Direction:**
+    - Add `council.py task --takeover --task-id <step> --chairman CHAIR [--from <member>]`. It creates `<run>-<step>-<chair>` from the original unit's branch, so the worker's partial work is kept and can be inspected, and writes a normal `<step>-<chair>.task.json` with `author = CHAIR`, the original brief's allowed paths, and `takeover_of: <step>-<member>`.
+    - Mark the original record `superseded_by`, so `cleanup`, gate, and `reconcile` treat the pair as one unit. `cleanup` removes both.
+    - Run the usual post-task checks (`VIOLATION`, main-checkout diff, staged fingerprint) on the chair's edits when it hands back with `task --finish`, or on the next gate.
+    - The chair is the author, so the gate excludes it. With the chair absent from the reviewer pool, this needs both remaining voting members, or §7 reduced quorum.
+    - Fallback: `cleanup --workspace <path>` accepts any worktree under `.council/worktrees/<run>-*` with a `council/<same-name>` branch, and errors instead of silently doing nothing when nothing matches.
+  - **Touch points:** `cmd_task` / `cmd_cleanup` / `_infer_task_authors` in `scripts/council.py`; `chair reconcile`; `SKILL.md` §2 (chair row) and §3.4; `evals/validators.py` unit keys (`_task_unit_key`, `_derive_task_worktree_suffix`); tests in `tests/test_council.py`.
