@@ -185,6 +185,8 @@ def fixture_command(args, kind, handler, argv, started, load_config, live):
                 raise ValueError("Invalid fixture operation ID.")
             for name in ("workspace", "brief"):
                 contained(Path(item[name]), root)
+            if "backlog" in item:
+                contained(Path(item["backlog"]), root)
             for artifact in item.get("artifacts", []):
                 contained(Path(artifact), root)
         for worktree in record["worktrees"]:
@@ -253,6 +255,8 @@ def fixture_command(args, kind, handler, argv, started, load_config, live):
         if run_dir is not None:
             for entry in run_dir.iterdir():
                 contained(entry, root)
+        if getattr(args, "backlog", None) is not None:
+            args.backlog = str(contained(Path(args.backlog), root))
 
         raw_workspace = getattr(args, "workspace", None)
         if raw_workspace or Path.cwd().resolve().is_relative_to(root):

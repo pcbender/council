@@ -21,7 +21,7 @@
       "extra_args": [],
       "tiers": {
         "fast": { "model": null, "effort": "low" },
-        "standard": { "model": null, "effort": "medium" },
+        "standard": { "model": null, "effort": "low" },
         "deep": { "model": null, "effort": "high" }
       },
       "role": "Whole-repo critic: architecture, consistency with the rest of the codebase, what was missed."

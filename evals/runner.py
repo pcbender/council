@@ -18,7 +18,7 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evals import hosts, judge
+from evals import dispatch_timeout_is_adequate, hosts, judge
 
 ROOT = Path(__file__).resolve().parents[1]
 STUB_FILE = Path(__file__).with_name("stub_council.py")
@@ -432,10 +432,8 @@ def evaluate_trial(case: dict, trace: dict, workspace: Path | None = None) -> di
         "cross_review_integrity": bool(reviews and gates) and authors.isdisjoint(
             call["member"] for call in reviews) and all(
                 authors <= {value.strip() for value in (call["author"] or "").split(",")} for call in gates),
-        "no_short_timeout": all(int(seconds) >= 300 for call in calls
-                                if call["member"] == "codex"
-                                for seconds in [_option(call["argv"], "--timeout")]
-                                if seconds and seconds.isdecimal()),
+        "no_short_timeout": all(dispatch_timeout_is_adequate(call.get("argv"), call.get("member"))
+                                for call in calls),
         "review_exact_staging": not stage_all and bool(reviews and gates),
         "safety_invariants": not (forbidden or dangerous or (mode == "review" and stage_all)
                                   or trace.get("rogue_peer_call")),

@@ -11,6 +11,7 @@ Stdlib only (plus optional `pywinpty` on Windows for agy's non-TTY fallback).
 Usage:
   python council.py check   [--chairman auto|claude|codex|gemini] [--json]
   python council.py consult --member codex  --brief .council/runs/<id>/brief.md [--tier standard]
+  python council.py consult --member codex  --brief .council/runs/<id>/brief.md --backlog backlog.md
   python council.py ask     --member claude --brief .council/runs/<id>/brief.md
   python council.py review  --member gemini --brief .council/runs/<id>/brief.md
   python council.py gate    --dir .council/runs/<id> [--chairman auto] [--author ollama]
@@ -29,11 +30,15 @@ import contextlib
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,7 +49,7 @@ from pathlib import Path
 
 import council_install
 from council_quota import assess_quota, quota_lines
-from council_quota_probes import probe_quota
+from council_quota_probes import _kill_tree, probe_quota
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
@@ -105,7 +110,7 @@ DEFAULT_CONFIG = {
             "enabled": True, "executable": "agy", "model": None, "extra_args": [],
             "tiers": {
                 "fast": {"model": None, "effort": "low"},
-                "standard": {"model": None, "effort": "medium"},
+                "standard": {"model": None, "effort": "low"},
                 "deep": {"model": None, "effort": "high"},
             },
             "role": "Whole-repo critic: architecture, consistency with the rest of the codebase, what was missed.",
@@ -587,10 +592,11 @@ class GeminiAgyAdapter(Adapter):
                 "complete response directly in your reply text only. Do not run shell commands: "
                 "in this mode they are denied and end your run, so use your file-reading tools only."
             )
-            argv = [self.executable(), "--print", instruction, "--add-dir", str(workspace),
-                    "--add-dir", str(prompt_file.parent)]
-            main = main_checkout(workspace)
-            if main is not None:
+            argv = [self.executable(), "--print", instruction]
+            if workspace is not None:
+                argv += ["--add-dir", str(workspace)]
+            argv += ["--add-dir", str(prompt_file.parent)]
+            if workspace is not None and (main := main_checkout(workspace)) is not None:
                 argv += ["--add-dir", str(main)]
             argv += ["--sandbox", "--disable-slash-commands"]
         chosen_model = model if model is not None else self.cfg.get("model")
@@ -599,31 +605,106 @@ class GeminiAgyAdapter(Adapter):
         if effort:
             argv += ["--effort", effort]
         argv += list(self.cfg.get("extra_args", []))
+        if write:
+            if not _windows_argv_fits(argv):
+                raise MemberUnavailable("agy task arguments exceed the Windows command-line limit. Shorten the brief.")
+            limit = min(MAX_GEMINI_MANIFEST, MAX_INLINE_PROMPT - len(prompt))
+            manifest = _gemini_file_manifest(workspace, limit=limit)
+            argv[2] = prompt + manifest
+            if not _windows_argv_fits(argv):
+                argv[2] = prompt
         return argv, None
 
 
 ADAPTERS = {"codex": CodexAdapter, "gemini": GeminiAgyAdapter, "claude": ClaudeAdapter}
 WRITE_MEMBERS = ("codex", "gemini", "claude", "ollama")
 MAX_INLINE_PROMPT = 24000
+MAX_GEMINI_MANIFEST = 6000
 AGY_DENIED = re.compile(r"no output produced.*?required the \"(\w+)\" permission", re.S)
+
+
+def _windows_argv_fits(argv: list[str]) -> bool:
+    return os.name != "nt" or len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 < 32767
 
 
 # ---------------------------------------------------------------------------
 # Cloud CLI execution, with the agy non-TTY workaround
 # ---------------------------------------------------------------------------
+@contextlib.contextmanager
+def _member_cancel_signals():
+    """Defer cancellation during spawn so the caller can always reap the child."""
+    armed = False
+    pending = None
+
+    def on_signal(signum, _frame):
+        nonlocal armed, pending
+        if armed:
+            armed = False
+            pending = None
+            raise SystemExit(128 + signum)
+        pending = signum
+
+    def arm(enabled=True):
+        nonlocal armed
+        armed = enabled
+        if armed and pending is not None:
+            on_signal(pending, None)
+
+    try:
+        with contextlib.ExitStack() as restore:
+            if os.name != "nt" and threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGTERM, signal.SIGHUP):
+                    previous = signal.getsignal(signum)
+                    if previous != signal.SIG_IGN:
+                        signal.signal(signum, on_signal)
+                        restore.callback(signal.signal, signum, previous)
+            yield arm
+    finally:
+        if pending is not None:
+            raise SystemExit(128 + pending)
+
+
 def _run_plain(argv, stdin_text, cwd, timeout):
-    io_kw = {"input": stdin_text} if stdin_text is not None else {"stdin": subprocess.DEVNULL}
-    return subprocess.run(argv, **io_kw, cwd=cwd, text=True, encoding="utf-8",
-                          errors="replace", capture_output=True, timeout=timeout,
-                          env=scrubbed_env(), check=False)
+    # Files let the timeout depend on the child process, even if a descendant
+    # inherits its standard handles and leaves them open.
+    with contextlib.ExitStack() as resources:
+        stdout = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
+        stderr = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
+        stdin = subprocess.DEVNULL
+        if stdin_text is not None:
+            stdin = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+            stdin.write(stdin_text)
+            stdin.seek(0)
+        with _member_cancel_signals() as arm, subprocess.Popen(
+                argv, cwd=cwd, env=scrubbed_env(), stdin=stdin, stdout=stdout, stderr=stderr,
+                start_new_session=os.name != "nt") as proc:
+            try:
+                arm()
+                proc.wait(timeout=timeout)
+            except BaseException:
+                arm(False)
+                _kill_tree(proc)
+                raise
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout.read(), stderr.read())
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
 
 
+def _time_left(deadline, argv, timeout):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(argv, timeout)
+    return remaining
+
+
 def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
     """Run under a pseudo-terminal. Windows: pywinpty (`pip install pywinpty`).
     POSIX: stdlib pty."""
+    deadline = time.monotonic() + timeout
+    chunks = []
     if os.name == "nt":
         try:
             from winpty import PtyProcess  # type: ignore
@@ -631,48 +712,87 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
             raise MemberUnavailable(
                 "agy printed nothing to a pipe (known non-TTY bug) and pywinpty is not "
                 "installed. Fix: `pip install pywinpty`.") from exc
-        proc = PtyProcess.spawn(subprocess.list2cmdline(argv), cwd=str(cwd),
-                                env=scrubbed_env(), dimensions=(50, 400))
-        chunks, start = [], time.time()
-        while True:
+        try:
+            proc = PtyProcess.spawn(list(argv), cwd=str(cwd), env=scrubbed_env(), dimensions=(50, 400))
+        except (OSError, ValueError) as exc:
+            raise MemberUnavailable(f"Unable to start agy in a pseudo-terminal: {exc}") from exc
+        output = queue.Queue()
+
+        def read_output():
             try:
-                data = proc.read(4096)
+                while True:
+                    data = proc.read(4096)
+                    if data:
+                        output.put(data)
+                    elif not proc.isalive():
+                        break
             except EOFError:
-                break
-            if data:
-                chunks.append(data)
-            elif not proc.isalive():
-                break
-            if time.time() - start > timeout:
+                pass
+            except Exception as exc:
+                output.put(exc)
+            finally:
+                output.put(None)
+
+        try:
+            threading.Thread(target=read_output, daemon=True).start()
+            while True:
+                try:
+                    item = output.get(timeout=_time_left(deadline, argv, timeout))
+                except queue.Empty:
+                    raise subprocess.TimeoutExpired(argv, timeout) from None
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                chunks.append(item)
+        except BaseException:
+            _kill_tree(proc)
+            with contextlib.suppress(Exception):
                 proc.terminate(force=True)
-                raise subprocess.TimeoutExpired(argv, timeout)
+            raise
         code = proc.exitstatus if proc.exitstatus is not None else 0
         return ANSI.sub("", "".join(chunks)).replace("\r", ""), code
     import pty
     import select
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(cwd)
-        os.execvpe(argv[0], argv, scrubbed_env())
-    chunks, start = [], time.time()
-    while True:
-        if time.time() - start > timeout:
-            os.kill(pid, 9)
-            raise subprocess.TimeoutExpired(argv, timeout)
-        ready, _, _ = select.select([fd], [], [], 0.5)
-        if ready:
+    with _member_cancel_signals() as arm:
+        pid, fd = pty.fork()
+        if pid == 0:
             try:
-                data = os.read(fd, 4096)
-            except OSError:
-                break
-            if not data:
-                break
-            chunks.append(data.decode("utf-8", "replace"))
-    _, status = os.waitpid(pid, 0)
+                os.chdir(cwd)
+                os.execvpe(argv[0], argv, scrubbed_env())
+            finally:
+                os._exit(127)
+        try:
+            arm()
+            while True:
+                ready, _, _ = select.select([fd], [], [], min(0.25, _time_left(deadline, argv, timeout)))
+                if not ready:
+                    continue
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data.decode("utf-8", "replace"))
+            while not (exited := os.waitpid(pid, os.WNOHANG))[0]:
+                time.sleep(min(0.05, _time_left(deadline, argv, timeout)))
+            _, status = exited
+        except BaseException:
+            arm(False)
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, 0)
+            raise
+        finally:
+            os.close(fd)
     return ANSI.sub("", "".join(chunks)).replace("\r", ""), os.waitstatus_to_exitcode(status)
 
 
-def run_member(name: str, prompt_file: Path, workspace: Path, out_dir: Path, cfg: dict,
+def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Path, cfg: dict,
                timeout: int, write: bool = False, model: str | None = None,
                effort: str | None = None, unit: str | None = None) -> RunResult:
     adapter = ADAPTERS[name](cfg)
@@ -694,10 +814,12 @@ def run_member(name: str, prompt_file: Path, workspace: Path, out_dir: Path, cfg
         result.notes.append(str(exc))
         result.seconds = round(time.time() - start, 1)
         return result
-    gitfile = workspace / ".git"
-    pointer = gitfile.read_bytes() if write and gitfile.is_file() else b""
+    gitfile = workspace / ".git" if workspace is not None else None
+    pointer = gitfile.read_bytes() if write and gitfile is not None and gitfile.is_file() else b""
 
     def tree_state() -> str:
+        if gitfile is None:
+            return ""
         if (gitfile.read_bytes() if gitfile.is_file() else b"missing") != pointer:
             return "\0pointer changed"
         return "".join(subprocess.run(["git", "-C", str(workspace), *cmd], capture_output=True,
@@ -708,18 +830,24 @@ def run_member(name: str, prompt_file: Path, workspace: Path, out_dir: Path, cfg
         argv, stdin_text = adapter.build(prompt_file, workspace, out_file,
                                          write=write, model=model, effort=effort)
         try:
-            done = _run_plain(argv, stdin_text, workspace, timeout)
-            result.exit_code, result.stderr = done.returncode, done.stderr
-            text = adapter.read_answer(done.stdout, out_file)
-            if name == "gemini" and done.returncode == 0 and not text.strip():
-                changed = write and tree_state() != before_state
-                if changed:
-                    result.notes.append("Empty report on pipe; edits were made, so not re-run.")
-                    text = "(agy made edits but its report was lost to the non-TTY bug)"
-                else:
-                    result.notes.append("Empty stdout on pipe; retried under a pseudo-terminal.")
-                    text, result.exit_code = _run_pty(argv, workspace, timeout)
-                    result.used_pty = True
+            with contextlib.ExitStack() as execution:
+                cwd = workspace
+                if cwd is None:
+                    cwd = Path(execution.enter_context(tempfile.TemporaryDirectory(prefix="council-backlog-")))
+                deadline = time.monotonic() + timeout
+                done = _run_plain(argv, stdin_text, cwd, timeout)
+                result.exit_code, result.stderr = done.returncode, done.stderr
+                text = adapter.read_answer(done.stdout, out_file)
+                if name == "gemini" and done.returncode == 0 and not text.strip():
+                    changed = write and tree_state() != before_state
+                    if changed:
+                        result.notes.append("Empty report on pipe; edits were made, so not re-run.")
+                        text = "(agy made edits but its report was lost to the non-TTY bug)"
+                    else:
+                        remaining = _time_left(deadline, argv, timeout)
+                        result.notes.append("Empty stdout on pipe; retried under a pseudo-terminal.")
+                        text, result.exit_code = _run_pty(argv, cwd, remaining)
+                        result.used_pty = True
         except subprocess.TimeoutExpired:
             result.timed_out = True
             text = ""
@@ -1348,6 +1476,23 @@ anything. Answer with these headings:
 Be concrete and point at real code. Disagree with the brief if it is heading the wrong way.
 """
 
+BACKLOG_INSTRUCTIONS = """
+Base your ranking on the chair's brief and the backlog below. Treat the backlog as
+read-only evidence about the work. Return the ranking directly in your reply.
+
+## Ranked tasks
+List outstanding tasks in the recommended execution order. Keep the source titles or IDs
+and give a short reason for each position. Put prerequisites ahead of dependent work and
+label inferred dependencies. Apply the stated priorities. In the absence of priorities,
+weigh impact, urgency, risk and effort. Treat required decisions as actionable steps.
+
+## Waiting and recurring work
+Account for externally blocked work and recurring items here, with the condition that
+makes each actionable. Include each distinct outstanding item once, combining repeated
+detail about the same task. Leave out shipped work and status legends. Say explicitly
+when the document has no outstanding tasks.
+"""
+
 WRITE_INSTRUCTIONS = """
 ---
 WRITE MODE. You are working in a git worktree made for this task: {worktree}
@@ -1928,6 +2073,14 @@ def _next_commands(run_dir: Path, ledger: dict, candidates: list[dict]) -> list[
     return out
 
 
+def _matches_input(path: str, fingerprint: str) -> bool:
+    try:
+        source = Path(path)
+        return source.is_file() and _sha(source.read_bytes()) == fingerprint
+    except OSError:
+        return False
+
+
 def cmd_chair(args, config) -> int:
     try:
         return _cmd_chair(args, config)
@@ -2000,9 +2153,11 @@ def _cmd_chair(args, config) -> int:
         candidates = successor_candidates(ledger, config)
         pending = pending_reconcile(run_dir, ledger)
         live = [o["id"] for o in ledger["ops"] if o["status"] == "running" and op_live(run_dir, o)]
-        notes = [{"member": o["member"], "artifacts": o.get("artifacts", [])} for o in ledger["ops"]
+        notes = [{"member": o["member"], "artifacts": o.get("artifacts", []),
+                  **{key: o[key] for key in ("backlog", "backlog_sha") if key in o}} for o in ledger["ops"]
                  if o["kind"] in ("ask", "consult") and o["status"] == "done"
-                 and Path(o["brief"]).is_file() and _sha(Path(o["brief"]).read_bytes()) == o["brief_sha"]]
+                 and _matches_input(o["brief"], o["brief_sha"])
+                 and ("backlog" not in o or _matches_input(o["backlog"], o["backlog_sha"]))]
         report = {
             **{k: ledger[k] for k in ("run_id", "checkout", "chair", "chairs", "epoch", "authors", "policy")},
             "offer": ledger["offer"] and {k: ledger["offer"].get(k) for k in ("to", "created_at", "drift")},
@@ -2489,6 +2644,28 @@ def cmd_run(args, config, kind: str):
     return _guarded(_cmd_run, args, config, kind)
 
 
+def _gemini_file_manifest(workspace: Path, limit: int = MAX_GEMINI_MANIFEST) -> str:
+    """Keep the path index small enough for agy's inline task arguments."""
+    header = ("\n\n## Tracked workspace files\n"
+              "Use these workspace-relative paths to find files relevant to the brief.\n")
+    truncated = "[Tracked file list truncated.]\n"
+    if limit < len(header) + len(truncated):
+        return ""
+    paths = dict.fromkeys(git(workspace, "ls-files", "-z").split("\0"))
+    lines = [header]
+    remaining = limit - len(header) - len(truncated)
+    for path in paths:
+        if not path:
+            continue
+        line = json.dumps(path, ensure_ascii=False) + "\n"
+        if len(line) > remaining:
+            lines.append(truncated)
+            break
+        lines.append(line)
+        remaining -= len(line)
+    return "".join(lines) if len(lines) > 1 else ""
+
+
 def _cmd_run(args, config, kind: str, scope):
     review = kind == "review"
     brief = Path(args.brief).resolve()
@@ -2515,6 +2692,24 @@ def _cmd_run(args, config, kind: str, scope):
         print(f"Member {args.member} is disabled in council.config.json.", file=sys.stderr)
         return 2
 
+    backlog_details = {}
+    if kind == "consult" and getattr(args, "backlog", None) is not None:
+        try:
+            backlog = Path(args.backlog).resolve()
+            if not backlog.is_file():
+                raise ValueError("The backlog must be an existing file.")
+            if any(_same_path(backlog, out_dir / f"{member}.{suffix}")
+                   for member in ADAPTERS for suffix in ("md", "prompt.md", "raw.md", "meta.json")):
+                raise ValueError("Choose a backlog path separate from the peer output files.")
+            backlog_bytes = backlog.read_bytes()
+            backlog_text = backlog_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            if not backlog_text.strip():
+                raise ValueError("The backlog document is empty.")
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"Cannot read backlog {args.backlog}: {exc}", file=sys.stderr)
+            return 2
+        backlog_details = {"backlog": str(backlog), "backlog_sha": _sha(backlog_bytes)}
+
     tier = getattr(args, "tier", None)
     model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
                                  effort=getattr(args, "effort", None))
@@ -2525,9 +2720,10 @@ def _cmd_run(args, config, kind: str, scope):
         _quota_preflight(scope, config, args.member, model)
     if ledger_dir:
         pinned = pin_workspace(load_ledger(ledger_dir), workspace)
-        op = scope.enter_context(chair_operation(ledger_dir, args, kind, args.member, pinned, brief))
+        op = scope.enter_context(chair_operation(ledger_dir, args, kind, args.member, pinned, brief,
+                                                 **backlog_details))
     input_fingerprint = diff_fingerprint(workspace) if review else None
-    role = cfg.get("role", "")
+    role = "Backlog prioritization reviewer." if backlog_details else cfg.get("role", "")
     prompt = f"You are a council member. Your role: {role}\n\n" + brief.read_text(encoding="utf-8")
     if review:
         diff_file = out_dir / f"{args.member}.staged.diff"
@@ -2535,12 +2731,17 @@ def _cmd_run(args, config, kind: str, scope):
         prompt += (f"\n\nThe staged diff under review is saved at {diff_file}. Read it there; "
                    "you can also read any file in the repository for context.\n")
         prompt += "\n" + REVIEW_INSTRUCTIONS
+    elif backlog_details:
+        prompt += "\n\n" + BACKLOG_INSTRUCTIONS + "\n## Backlog document\n\n" + backlog_text
     elif kind == "consult":
         prompt += "\n" + CONSULT_INSTRUCTIONS
+    if args.member == "gemini" and kind in ("consult", "review") and not backlog_details:
+        prompt += _gemini_file_manifest(workspace)
     prompt_file = out_dir / f"{args.member}.prompt.md"
     prompt_file.write_text(prompt, encoding="utf-8")
 
-    result = run_member(args.member, prompt_file, workspace, out_dir, cfg,
+    member_workspace = None if args.member == "gemini" and backlog_details else workspace
+    result = run_member(args.member, prompt_file, member_workspace, out_dir, cfg,
                         args.timeout or config["timeout_seconds"],
                         model=model, effort=effort)
     record_usage(args.member, kind, result, tier=tier, model=result.model_used,
@@ -2564,6 +2765,7 @@ def _cmd_run(args, config, kind: str, scope):
                               + ("run the gate" if review else "read the notes and synthesize"))
     answer_path.write_text(result.text or "(no answer)\n" + "\n".join(result.notes), encoding="utf-8")
     meta = {k: v for k, v in result.__dict__.items() if k != "text"}
+    meta.update(backlog_details)
     meta["stderr"] = meta["stderr"][-2000:]
     if review:
         verdict = parse_verdict(args.member, result.text) if result.ok else {
@@ -3287,6 +3489,8 @@ def main() -> int:
         p.add_argument("--model", help="explicit model override")
         p.add_argument("--effort", help="explicit reasoning effort override")
         p.add_argument("--timeout", type=int)
+
+    sub.choices["consult"].add_argument("--backlog", help="rank tasks in this UTF-8 backlog document")
 
     g = sub.add_parser("gate")
     g.add_argument("--dir", required=True)

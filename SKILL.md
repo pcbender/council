@@ -1,6 +1,6 @@
 ---
 name: council
-description: Convene your cloud subscription AIs (Claude, Codex, Gemini via Antigravity) as a voting council and dispatch bounded coding tasks to a local Ollama worker or council member. Use when the user says /council, asks for a council approach or review, wants a second opinion on a design, or wants tasks routed across local and cloud agents.
+description: Convene your cloud subscription AIs (Claude, Codex, Gemini via Antigravity) as a voting council and dispatch bounded coding tasks to a local Ollama worker or council member. Use when the user says /council, asks for a council approach, backlog ranking or review, wants a second opinion on a design, or wants tasks routed across local and cloud agents.
 ---
 
 # Council
@@ -13,7 +13,8 @@ All orchestration goes through `scripts/council.py`. Keep what you show the user
 
 > **Chairman sandbox & timeout rules:**
 > - **Antigravity (`agy`)**: Its default command sandbox blocks localhost (`127.0.0.1:11434` for Ollama), network access for cloud CLIs, and `.git` ref updates. Always invoke `council.py` and git branch/worktree/merge commands with `BypassSandbox: true`.
-> - **Codex (`codex`)**: Its default `workspace-write` sandbox disables network and blocks peer CLIs (`agy`, `claude`) from reading their user-profile auth tokens. Request unsandboxed/escalated execution when running `council.py`, and leave `--timeout` at the config default (`900s`, or at least `300s`) rather than passing short timeouts like `150s` on multi-file consults/reviews.
+> - **Codex (`codex`)**: Its default `workspace-write` sandbox disables network and blocks peer CLIs (`agy`, `claude`) from reading their user-profile auth tokens. Request unsandboxed/escalated execution when running `council.py`.
+> - **Peer dispatches**: Use the configured Council timeout. For Gemini, use at least 900 seconds. Set the outer command timeout above the Council timeout, or start the command in a persistent shell session and poll it until Council writes the result and metadata.
 
 Members load the repo's `AGENTS.md` natively, so don't paste repo conventions into briefs: write only what is specific to this run.
 
@@ -27,6 +28,7 @@ Trigger syntax varies slightly by CLI:
 Modes:
 - `council check` — Run `python "SKILL_DIR/scripts/council.py" check --chairman CHAIR`. Report roster readiness, provider-reported five-hour and weekly quota, and local Ollama model availability. Use `--no-quota` for a readiness-only check.
 - `council approach <problem>` — **Consult & plan**: convene the 2 voting council members, synthesize the best approach + worker/tier assignments, and **wait for the user's go-ahead**.
+- `council rank backlog <document>` — **Rank backlog**: convene the voting peers to recommend an execution order for outstanding work in a UTF-8 backlog document.
 - `council implement <problem>` (or when the user says "go ahead" after `approach`) — **End-to-end**: run consult (if not already done), execute the adaptive task plan across workers, cross-review, and merge passing branches into your work branch.
 - `council <question>` — **Ask**: open deliberation on an architectural or design question.
 - `council task <what to do>` — **Direct task**: skip deliberation when the spec is already clear and dispatch straight to a worker worktree.
@@ -49,6 +51,14 @@ Modes:
 6. Reply in **under 120 words**: the plan, the key disagreement, the proposed task/worker assignments, and the link to `synthesis.md`.
    - In `/council approach`, **stop and wait** for the user's approval before dispatching write tasks.
    - In `/council implement` (or once the user approves), proceed directly into **Task mode**.
+
+### Rank backlog
+
+1. Check peer readiness as in Consult. In a fresh run folder, copy the requested backlog to `backlog.md` so the chair and both peers review the same version. In `brief.md`, record the original path and any priorities, deadlines or constraints the user gave.
+2. Write your independent ranking in `chairman.md` before dispatching the other voting members in parallel. For each peer, run:
+   `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --member <peer> --brief <dir>/brief.md --backlog <dir>/backlog.md --tier standard`
+3. Reconcile successful peer notes against the backlog. Write `synthesis.md` with a single numbered execution order, a short rationale and dependencies for each item, and the conditions for waiting or recurring work. Account for each distinct outstanding item and explain disagreements that affect the order. Name participating peers and any failures. Label the report partial with one peer ranking and chair-only with none.
+4. Share the top items and link to `synthesis.md`. The report is the deliverable. Keep the source document and project files read-only.
 
 ## 2. Quota-Smart Task Routing & Tiers
 

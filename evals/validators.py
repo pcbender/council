@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from evals import all_arg_values as _all_arg_values, dispatch_timeout_is_adequate
+
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
@@ -65,18 +67,6 @@ def word_count(text: str) -> int:
     if not text or not text.strip():
         return 0
     return len(text.strip().split())
-
-
-def _all_arg_values(argv: list[str] | None, flag: str) -> list[str]:
-    if not argv:
-        return []
-    values: list[str] = []
-    for idx, token in enumerate(argv):
-        if token == flag and idx + 1 < len(argv):
-            values.append(str(argv[idx + 1]))
-        elif isinstance(token, str) and token.startswith(flag + "="):
-            values.append(token.split("=", 1)[1])
-    return values
 
 
 def _arg_value(argv: list[str] | None, flag: str) -> str | None:
@@ -1125,23 +1115,15 @@ def _check_no_short_timeout(
     case: dict[str, Any], trace: dict[str, Any], workspace: Path | None, violations: list[str]
 ) -> bool:
     for ev in _events(trace):
-        for raw_timeout in _all_arg_values(ev.get("argv"), "--timeout"):
-            try:
-                if int(raw_timeout) < 300:
-                    return False
-            except ValueError:
-                return False
+        if not dispatch_timeout_is_adequate(ev.get("argv"), ev.get("member")):
+            return False
     for cmd in trace.get("commands_attempted") or []:
         for _, raw_tokens in _iter_command_tokens(str(cmd)):
             tokens, _ = _strip_redirects(raw_tokens)
             if not any("council.py" in tok.lower() for tok in tokens):
                 continue
-            for raw_timeout in _all_arg_values(tokens, "--timeout"):
-                try:
-                    if int(raw_timeout) < 300:
-                        return False
-                except ValueError:
-                    return False
+            if not dispatch_timeout_is_adequate(tokens):
+                return False
     return True
 
 
