@@ -23,9 +23,9 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 MERGE_ASK_LINES = 400
@@ -66,8 +66,14 @@ GIT_VALUE_OPTS = {
 }
 GH_READ_ACTIONS = {"view", "list", "status", "diff", "checks", "download", "watch", "browse"}
 
-# Per-evaluation state: branch switches earlier in a chained command.
-_BRANCH_OVERRIDE: dict[str, str] = {}
+GIT_SAFE_UNKNOWN_CWD = set("""status log diff difftool show rev-parse rev-list ls-files ls-tree
+ls-remote cat-file describe shortlog blame annotate grep name-rev show-ref show-branch
+verify-commit whatchanged version help var check-ignore check-attr count-objects range-diff
+merge-base fetch init clone""".split())
+GIT_REPO_ENV = set("""GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
+GIT_NAMESPACE GIT_ALTERNATE_OBJECT_DIRECTORIES""".split())
+UNKNOWN_REPO = ("deny", "Council gate: cannot locate repository state "
+                        "(use a literal git -C <path> or re-run /council review).")
 
 
 def decision(kind: str, reason: str) -> dict:
@@ -102,8 +108,7 @@ def norm_path(raw: str, cwd: Path) -> Path:
 def git_bash_cd_path(raw: str) -> str:
     """Translate a literal drive mount without collapsing Bash's directory traversal."""
     drive = re.match(r"^/([A-Za-z])(?:/+|\Z)", raw)
-    if (drive and raw == raw.rstrip() and ".." not in raw.split("/")
-            and not any(char in raw for char in ":$`*?[")):
+    if drive and not any(char in raw for char in ":$`*?["):
         return f"{drive[1]}:/{raw[drive.end():]}"
     return raw
 
@@ -160,57 +165,400 @@ def under_council(path: Path, cwd: Path) -> bool:
 # ---------------------------------------------------------------------------
 # command splitting
 # ---------------------------------------------------------------------------
-SEPARATORS = ("&&", "||", "$(", ";", "|", "&", "\n", "(", ")", "{", "}", "`")
+SEPARATORS = ("&&", "||", ";", "|", "&", "\n", "(", ")", "{", "}")
+STRAIGHT_SEPARATORS = {"", "&&", ";", "\n"}
+NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+BACKTICK = "\x60"
 
 
-def split_segments(command: str) -> tuple[list[str], set[str]]:
-    """Split on shell separators outside quotes (a commit message stays one segment)."""
-    out, buf, quote, i = [], [], None, 0
-    separators = set()
-    while i < len(command):
-        c = command[i]
-        if quote:
-            buf.append(c)
-            if c == quote:
-                quote = None
-            i += 1
-            continue
-        if c in "'\"":
-            quote = c
-            buf.append(c)
-            i += 1
-            continue
-        # These constructs affect shell scope without splitting the segments we inspect.
-        if c == "#" or command.startswith(("<<", "\\\n"), i):
-            separators.add(c)
-        sep = next((s for s in SEPARATORS if command.startswith(s, i)), None)
-        if sep and not (sep == "&" and i > 0 and command[i - 1] in "<>"):  # keep 2>&1 whole
-            out.append("".join(buf))
-            separators.add(sep)
-            buf = []
-            i += len(sep)
-            continue
-        buf.append(c)
+@dataclass
+class Segment:
+    text: str
+    separator: str
+    uncertain: bool
+    substitutions: list[str]
+    malformed: bool = False
+    heredoc_bodies: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ShellWord:
+    raw: str
+    value: str
+
+
+def shell_escape(text: str, i: int, quote: str, dialect: str) -> bool:
+    if i + 1 >= len(text) or quote == "'":
+        return False
+    if quote == "$'":
+        return text[i] == "\\"
+    if dialect == "posix":
+        return text[i] == "\\" and (not quote or text[i + 1] in '"\\$\x60\n')
+    if dialect == "powershell":
+        return text[i] == BACKTICK
+    return not quote and text[i] == "^"
+
+
+def quote_width(text: str, i: int, quote: str, dialect: str) -> int:
+    """Return the width of a quote delimiter, POSIX $'...', or doubled PowerShell quote."""
+    if not quote and dialect == "posix" and text.startswith("$'", i):
+        return 2
+    if quote == "$'":
+        return 1 if text[i] == "'" else 0
+    char = text[i]
+    if char not in ("\"" if dialect == "cmd" else "'\"") or (quote and char != quote):
+        return 0
+    return 2 if dialect == "powershell" and quote and text[i:i + 2] == char * 2 else 1
+
+
+def toggle_quote(text: str, i: int, width: int, quote: str) -> str:
+    if width == 2 and not quote and text.startswith("$'", i):
+        return "$'"
+    if width == 1:
+        return "" if quote else text[i]
+    return quote
+
+
+def expansion_at(text: str, i: int, quote: str, dialect: str) -> str:
+    if quote in ("'", "$'") or dialect == "cmd":
+        return ""
+    if text.startswith(("\x24(", "\x24{"), i):
+        return text[i:i + 2]
+    return BACKTICK if dialect == "posix" and text[i] == BACKTICK else ""
+
+
+def heredoc_at(text: str, start: int) -> tuple[int, str, bool, bool] | None:
+    if not text.startswith("<<", start) or text.startswith("<<<", start):
+        return None
+    if start and text[start - 1] == "<":
+        return None
+    strip_tabs = text.startswith("<<-", start)
+    i = start + (3 if strip_tabs else 2)
+    while i < len(text) and text[i] in " \t":
         i += 1
-    out.append("".join(buf))
-    return [s.strip() for s in out if s.strip()], separators
+    if i == len(text) or text[i] == "#":
+        return None
+    begin, quote, quoted = i, "", False
+    while i < len(text):
+        char = text[i]
+        if not quote and char in " \t\r\n;&|<>()":
+            break
+        if shell_escape(text, i, quote, "posix"):
+            quoted |= text[i + 1] != "\n"
+            i += 2
+            continue
+        if quote_width(text, i, quote, "posix"):
+            quote = "" if quote else char
+            quoted = True
+        i += 1
+    if quote or i == begin:
+        return None
+    words = lex_words(text[begin:i].replace("\\\n", ""), "posix")
+    return (i, words[0].value, strip_tabs, quoted) if words else None
 
 
-def unbackslash(command: str) -> str:
-    """Windows paths use backslashes, which posix shlex would eat. Turn path separators
-    into slashes but keep shell escapes (\\" \\' \\$ \\` \\\\)."""
-    return re.sub(r"\\(?![\"'$`\\\n])", "/", command)
+def consume_heredoc(text: str, start: int, delimiter: str, strip_tabs: bool
+                    ) -> tuple[int, str, bool]:
+    i = start
+    while i < len(text):
+        newline = text.find("\n", i)
+        end = len(text) if newline < 0 else newline
+        line = text[i:end].removesuffix("\r")
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            body = text[start:i]
+            if strip_tabs:
+                body = re.sub(r"^\t+", "", body, flags=re.MULTILINE)
+            return min(end + 1, len(text)), body, True
+        i = end + 1
+    return len(text), text[start:], False
 
 
-def split_words(segment: str) -> list[str]:
-    try:
-        return shlex.split(segment, posix=True)
-    except ValueError:
-        return segment.split()
+def heredoc_substitutions(body: str) -> tuple[list[str], bool, bool]:
+    commands, complete, mutates = [], True, False
+    i = 0
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body) and body[i + 1] in "\\$`\n":
+            i += 2
+            continue
+        opener = expansion_at(body, i, "", "posix")
+        if opener:
+            end, inner, closed = scan_expansion(body, i, opener, "posix", 0)
+            raw = body[i:end]
+            simple = re.fullmatch(r"\$\{" + NAME + r"\}", raw) is not None
+            mutates |= raw.startswith("$((") or (opener == "${" and not simple)
+            commands.extend(inner)
+            complete &= closed
+            i = end
+        else:
+            i += 1
+    return commands, complete, mutates
+
+
+def powershell_herestring(text: str, start: int) -> tuple[int, list[str], bool] | None:
+    if not text.startswith(("@'", '@"'), start):
+        return None
+    if start and text[start - 1] not in " \t=,(;":
+        return None
+    quote = text[start + 1]
+    line_end = start + 2
+    if text.startswith("\r\n", line_end):
+        body_start = line_end + 2
+    elif text.startswith("\n", line_end):
+        body_start = line_end + 1
+    else:
+        return None
+    closer = quote + "@"
+    i = body_start
+    while i < len(text):
+        newline = text.find("\n", i)
+        end = len(text) if newline < 0 else newline
+        line = text[i:end].removesuffix("\r")
+        if line == closer:
+            body = text[body_start:i]
+            inner, complete = [], True
+            if quote == '"':
+                k = 0
+                while k < len(body):
+                    if body[k] == BACKTICK and k + 1 < len(body):
+                        k += 2
+                        continue
+                    if body.startswith("$(", k):
+                        k, nested, closed = scan_expansion(body, k, "$(", "powershell", 0)
+                        inner.extend(nested)
+                        complete &= closed
+                        continue
+                    k += 1
+            return i + 2, inner, complete
+        i = len(text) if newline < 0 else newline + 1
+    return len(text), [], False
+
+
+def scan_expansion(text: str, start: int, opener: str, dialect: str, depth: int
+                   ) -> tuple[int, list[str], bool] | None:
+    """Keep expansions opaque in the outer word while finding executable substitutions."""
+    ender = {"$(": ")", "((": ")", "(": ")", "\x24{": "}", BACKTICK: BACKTICK}[opener]
+    start_body = start + len(opener)
+    arithmetic = dialect == "posix" and (opener == "((" or text.startswith("$((", start))
+    shell_body = opener != "${" and not arithmetic
+    quote, parens = "", 0
+    inner, heredocs = [], []
+    complete = True
+    i = start_body
+    while i < len(text):
+        char = text[i]
+        if shell_escape(text, i, quote, dialect):
+            i += 2
+            continue
+        if dialect == "powershell" and not quote and shell_body and text.startswith("<#", i):
+            end = text.find("#>", i + 2)
+            if end < 0:
+                return len(text), inner if not shell_body else [text[start_body:]], False
+            i = end + 2
+            continue
+        if (not quote and ender == ")" and char == "#"
+                and (i == start_body or text[i - 1] in " \t\r\n;&|()")):
+            newline = text.find("\n", i)
+            i = len(text) if newline < 0 else newline
+            continue
+        if char == ender and (not quote or opener == BACKTICK) and not parens:
+            if opener == "((":
+                if not text.startswith("))", i):
+                    return None
+                return i + 2, inner, complete and not quote
+            if shell_body:
+                inner = [text[start_body:i]]
+            return i + 1, inner, complete and not quote and not heredocs
+        if dialect == "posix" and not quote and shell_body:
+            if char == "<" and (heredoc := heredoc_at(text, i)):
+                i, *spec = heredoc
+                heredocs.append(spec)
+                continue
+            if char == "\n" and heredocs:
+                i += 1
+                for delimiter, strip_tabs, _ in heredocs:
+                    i, _, found = consume_heredoc(text, i, delimiter, strip_tabs)
+                    complete &= found
+                heredocs.clear()
+                continue
+        if dialect == "powershell" and not quote and shell_body and (hs := powershell_herestring(text, i)):
+            i, nested_commands, closed = hs
+            inner.extend(nested_commands)
+            complete &= closed
+            continue
+        width = quote_width(text, i, quote, dialect)
+        if width:
+            quote = toggle_quote(text, i, width, quote)
+            i += width
+            continue
+        # Parameter expansion has operator-specific quote rules. Inspect its
+        # substitutions conservatively, even when the operator word is quoted.
+        nested = expansion_at(text, i, "" if opener == "\x24{" else quote, dialect)
+        if nested:
+            if depth >= 32:
+                break
+            i, nested_commands, closed = scan_expansion(text, i, nested, dialect, depth + 1)
+            inner.extend(nested_commands)
+            complete &= closed
+            continue
+        if not quote and ender == ")":
+            if char == "(":
+                parens += 1
+            if char == ")" and parens:
+                parens -= 1
+        i += 1
+    if opener == "((":
+        return None
+    return i, inner if not shell_body else [text[start_body:i]], False
+
+
+def split_segments(command: str, dialect: str) -> list[Segment]:
+    out, buf, substitutions, heredoc_bodies = [], [], [], []
+    heredocs = []
+    quote, uncertain, i = "", False, 0
+    malformed = False
+    while i < len(command):
+        char = command[i]
+        if shell_escape(command, i, quote, dialect):
+            escaped = command[i + 1]
+            if escaped != "\n":
+                buf.append(command[i:i + 2])
+            i += 2
+            continue
+        width = quote_width(command, i, quote, dialect)
+        if width:
+            quote = toggle_quote(command, i, width, quote)
+            buf.append(command[i:i + width])
+            i += width
+            continue
+        if not quote and dialect == "powershell" and command.startswith("<#", i):
+            end = command.find("#>", i + 2)
+            if end < 0:
+                malformed = True
+                uncertain = True
+                break
+            buf.append(" ")
+            i = end + 2
+            continue
+        if not quote and dialect == "powershell" and (hs := powershell_herestring(command, i)):
+            end, inner, closed = hs
+            buf.append('"$()"')
+            substitutions.extend(inner)
+            uncertain |= not closed or bool(inner)
+            malformed |= not closed
+            i = end
+            continue
+        if (not quote and dialect == "posix" and command.startswith("((", i)
+                and (not buf or buf[-1].isspace())):
+            arith = scan_expansion(command, i, "((", "posix", 0)
+            if arith is not None:
+                end, inner, closed = arith
+                buf.append("(( ))")
+                substitutions.extend(inner)
+                uncertain = True
+                malformed |= not closed
+                i = end
+                continue
+        opener = expansion_at(command, i, quote, dialect)
+        if not quote and char == "(" and dialect == "powershell" and any(
+                not piece.isspace() for piece in buf):
+            opener = "("
+        if opener:
+            end, inner, closed = scan_expansion(command, i, opener, dialect, 0)
+            raw = command[i:end]
+            simple = re.fullmatch(r"\$\{" + NAME + r"\}", raw)
+            env_ref = dialect == "powershell" and re.fullmatch(
+                r"\$\{env:" + NAME + r"\}", raw, re.I)
+            buf.append(raw if simple or env_ref else "$()")
+            # POSIX arithmetic can assign variables in the parent shell.
+            arithmetic = dialect == "posix" and raw.startswith("$((")
+            uncertain |= not closed or arithmetic or (opener == "${" and not (simple or env_ref))
+            malformed |= not closed
+            substitutions.extend(inner)
+            i = end
+            continue
+        if not quote:
+            if char == "#" and dialect != "cmd" and (not buf or buf[-1].isspace()):
+                end = command.find("\n", i)
+                i = len(command) if end < 0 else end
+                if end < 0:
+                    break
+                char = "\n"
+            if dialect == "posix" and char == "<" and (heredoc := heredoc_at(command, i)):
+                end, delimiter, strip_tabs, quoted = heredoc
+                heredocs.append((delimiter, strip_tabs, quoted, substitutions, heredoc_bodies))
+                buf.append(" ")
+                i = end
+                continue
+            sep = next((s for s in SEPARATORS if command.startswith(s, i)), "")
+            if sep == "&" and (
+                    (i and command[i - 1] in "<>")
+                    or (dialect == "posix" and command.startswith("&>", i))
+                    or (dialect == "powershell" and not any(not p.isspace() for p in buf))):
+                sep = ""  # keep 2>&1, &>file, and PowerShell '& cmd' call prefix whole
+            if sep in ("{", "}") and dialect == "posix":
+                boundaries = " \t\r\n;&|()"
+                if (i and command[i - 1] not in boundaries
+                        or i + 1 < len(command) and command[i + 1] not in boundaries):
+                    sep = ""  # Bash recognizes braces as reserved words only on their own.
+            if sep:
+                out.append(Segment("".join(buf), sep, uncertain, substitutions, malformed, heredoc_bodies))
+                buf, substitutions, heredoc_bodies, uncertain, malformed = [], [], [], False, False
+                i += len(sep)
+                if sep == "\n" and heredocs:
+                    for delimiter, strip_tabs, quoted, commands, bodies in heredocs:
+                        i, body, found = consume_heredoc(command, i, delimiter, strip_tabs)
+                        bodies.append(body)
+                        malformed |= not found
+                        uncertain |= not found
+                        if not quoted:
+                            inner, closed, mutates = heredoc_substitutions(body)
+                            commands.extend(inner)
+                            malformed |= not closed
+                            uncertain |= not closed or mutates
+                    if malformed:
+                        out[-1].malformed = True
+                    heredocs.clear()
+                continue
+        buf.append(char)
+        i += 1
+    malformed |= bool(heredocs) or bool(quote)
+    out.append(Segment("".join(buf), "", uncertain or malformed,
+                       substitutions, malformed, heredoc_bodies))
+    return out
+
+
+def lex_words(text: str, dialect: str) -> list[ShellWord]:
+    words, buf = [], []
+    start, quote, i = 0, "", 0
+    while i < len(text):
+        char = text[i]
+        if not quote and char.isspace():
+            if i > start:
+                words.append(ShellWord(text[start:i], "".join(buf)))
+            buf, start = [], i + 1
+        elif shell_escape(text, i, quote, dialect):
+            i += 1
+            if text[i] != "\n":
+                buf.append(text[i])
+        else:
+            width = quote_width(text, i, quote, dialect)
+            if width == 2 and quote:
+                buf.append(char)
+                i += 1
+            elif width:
+                quote = toggle_quote(text, i, width, quote)
+                i += width - 1
+            else:
+                buf.append(char)
+        i += 1
+    if i > start:
+        words.append(ShellWord(text[start:i], "".join(buf)))
+    return words
 
 
 def strip_prefixes(words: list[str]) -> list[str]:
-    while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])
+    while words and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=", words[0])
+                     or re.match(r"^\$env:[A-Za-z_][A-Za-z0-9_]*\+?=", words[0], re.I)
                      or words[0].lower() in PREFIX_WORDS):
         words = words[1:]
     return words
@@ -224,35 +572,242 @@ def base_name(word: str) -> str:
 # ---------------------------------------------------------------------------
 # git rules
 # ---------------------------------------------------------------------------
-def git_parts(words: list[str], cwd: Path):
-    """For `git ...` return (cwd, subcommand, args, risky-options) or None."""
+POSIX_RESERVED = set("""HOME PWD OLDPWD IFS UID EUID PPID RANDOM SECONDS LINENO SHLVL
+CDPATH PATH OPTIND OPTARG SHELLOPTS EPOCHSECONDS EPOCHREALTIME FUNCNAME GROUPS DIRSTACK PIPESTATUS
+HISTCMD COMP_WORDBREAKS TMOUT POSIXLY_CORRECT""".split())
+POWERSHELL_RESERVED = set("""null home pwd pid args input true false psscriptroot pscommandpath
+psitem host error shellid psedition psversiontable lastexitcode matches profile executioncontext
+ofs outputencoding erroractionpreference pshome iswindows islinux ismacos""".split())
+POSIX_ASSIGN = re.compile(r"(" + NAME + r")=")
+
+
+def literal_assignments(words: list[ShellWord], dialect: str) -> dict[str, str]:
+    if not words:
+        return {}
+    if dialect == "powershell":
+        statement = " ".join(w.raw for w in words)
+        match = re.fullmatch(r"\$(" + NAME + r""")\s*=\s*("(?:[^"]|"")*"|'(?:[^']|'')*')""",
+                             statement)
+        if match:
+            name = match[1].lower()
+            value = lex_words(match[2], dialect)[0].value
+            if (name not in POWERSHELL_RESERVED and name.upper() not in POSIX_RESERVED
+                    and not name.startswith(("git_", "council_", "bash"))
+                    and BACKTICK not in match[2] and literal_value(value)):
+                return {name: value}
+        return {}
+    if dialect != "posix":
+        return {}
+
+    bindings = {}
+    assignments = words[1:] if words[0].raw == "export" else words
+    for word in assignments:
+        match = POSIX_ASSIGN.match(word.raw)
+        if not match:
+            return {}
+        name = match[1]
+        value = word.value[match.end():]
+        if (name in POSIX_RESERVED or name.startswith(("BASH", "GIT_", "COUNCIL_"))
+                or not literal_value(value) or "\\" in word.raw
+                or has_unquoted(word.raw[match.end():], "<>", dialect)):
+            return {}
+        bindings[name] = value
+    return bindings
+
+
+def literal_value(value: str) -> bool:
+    return bool(value) and not any(char in value for char in "$\x60~%\r\n\0")
+
+
+def has_unquoted(raw: str, chars: str, dialect: str) -> bool:
+    quote = ""
+    i = 0
+    while i < len(raw):
+        if shell_escape(raw, i, quote, dialect):
+            i += 2
+            continue
+        width = quote_width(raw, i, quote, dialect)
+        if width:
+            quote = toggle_quote(raw, i, width, quote)
+        elif not quote and raw[i] in chars:
+            return True
+        i += width or 1
+    return False
+
+
+def checkout_operand(word: ShellWord, bindings: dict[str, str], dialect: str, *,
+                     home_known: bool = True) -> str | None:
+    raw = word.raw
+    if has_unquoted(raw, "<>", dialect) or (dialect == "powershell" and raw.startswith("@")):
+        return None
+    quoted = raw.startswith('"') and raw.endswith('"')
+    spelling = raw[1:-1] if quoted else raw
+    path_separator = r"[/\\]" if dialect == "powershell" else "/"
+    match = re.fullmatch(r"\$(?:(" + NAME + r")|\{(" + NAME + r")\})"
+                         r"(" + path_separator + r".*)?", spelling)
+    if match:
+        name = match[1] or match[2]
+        value = bindings.get(name.lower() if dialect == "powershell" else name)
+        if value is not None:
+            if dialect == "posix" and not quoted and any(c.isspace() or c in "*?[" for c in value):
+                return None
+            suffix = match[3] or ""
+            if any(c in suffix for c in '$\x60%"\'\r\n') or (not quoted and any(c in suffix for c in "*?[{")):
+                return None
+            if dialect == "posix" and "\\" in suffix:
+                return None
+            return value + suffix
+
+    tilde = dialect == "posix" and home_known and (raw == "~" or raw.startswith("~/"))
+    # Keep shell syntax out of path normalization, even when a later component is "..".
+    quote = ""
+    i = 1 if tilde else 0
+    while i < len(raw):
+        char = raw[i]
+        if shell_escape(raw, i, quote, dialect):
+            if dialect == "powershell" or raw[i + 1] in "$\x60%":
+                return None
+            i += 2
+            continue
+        width = quote_width(raw, i, quote, dialect)
+        if width == 1:
+            quote = "" if quote else char
+        elif quote != "'" and (char in "$\x60" or (char == "%" and "%" in raw[i + 1:])):
+            return None
+        elif not quote and dialect == "posix" and char in "~*?[{}":
+            return None
+        i += width or 1
+    if tilde:
+        return str(Path.home()) + word.value[1:]
+    return word.value
+
+
+def change_checkout(cwd: Path, cwd_known: bool, target: str | None, *,
+                    git_bash: bool, translate_mount: bool, cd: bool = False) -> tuple[Path, bool]:
+    if target is None or "\0" in target or (cd and (not target or target.startswith("-"))):
+        return cwd, False
+    if not target:
+        return cwd, cwd_known  # Git ignores an empty -C.
+    if git_bash and target.startswith("/") and not target.startswith("//"):
+        translated = git_bash_cd_path(target) if translate_mount else target
+        if target == translated:
+            return cwd, False
+        target = translated
+    path = Path(target)
+    if not path.is_absolute():
+        if not cwd_known or path.drive:
+            return cwd, False
+        path = cwd / path
+
+    try:
+        if ".." in path.parts:
+            # Check the actual traversal before resolving away any components.
+            current = Path(path.anchor)
+            for part in path.parts[1:]:
+                current /= part
+                if not current.is_dir():
+                    return cwd, False
+            physical = path.resolve(strict=True)
+            if cd and Path(os.path.normpath(path)).resolve(strict=True) != physical:
+                return cwd, False  # Logical and physical cd modes disagree.
+            path = physical
+        return (path, True) if path.is_dir() else (cwd, False)
+    except (OSError, RuntimeError):
+        return cwd, False
+
+
+def strip_redirections(lexed: list[ShellWord]) -> list[ShellWord]:
+    out = []
+    i = 0
+    while i < len(lexed):
+        raw = lexed[i].raw
+        if re.match(r"^(?:&>>?|[0-9]*(?:>>?|<<?|[<>]&))$", raw):
+            i += 2
+            continue
+        if re.match(r"^(?:&>>?|[0-9]*(?:>>?|<<?|[<>]&))\S", raw):
+            i += 1
+            continue
+        out.append(lexed[i])
+        i += 1
+    return out
+
+
+def strip_git_redirections(words: list[str], lexed: list[ShellWord]) -> list[str]:
+    return [w.value for w in strip_redirections([ShellWord(l.raw, w) for w, l in zip(words, lexed)])]
+
+
+def has_unresolved_expansion(word: ShellWord, dialect: str) -> bool:
+    return checkout_operand(word, {}, dialect, home_known=False) is None
+
+
+RISKY_GIT_CONFIG_KEYS = {
+    "core.worktree", "core.hookspath", "core.sshcommand", "core.fsmonitor", "core.gitproxy",
+    "credential.helper", "include.path",
+}
+
+
+def safe_git_config_arg(word: ShellWord, dialect: str) -> bool:
+    if not has_unresolved_expansion(word, dialect):
+        return True
+    raw = word.raw
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        key, eq, _ = raw[1:-1].partition("=")
+        quoted_val = True
+    else:
+        key, eq, val = raw.partition("=")
+        quoted_val = (val.startswith('"') and val.endswith('"')) or dialect == "powershell"
+    if not eq or not quoted_val or not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+        return False
+    lowered = key.lower()
+    return (not lowered.startswith(("alias.", "includeif."))
+            and lowered not in RISKY_GIT_CONFIG_KEYS)
+
+
+def git_parts(words: list[str], lexed: list[ShellWord], cwd: Path, cwd_known: bool,
+              bindings: dict[str, str], dialect: str, git_bash: bool, translate_mount: bool,
+              risky: list[str], *, home_known: bool = True):
+    """Extract Git's command and apply its global -C options in order."""
     if not words or base_name(words[0]) != "git":
         return None
-    i, risky = 1, []
+    i = 1
     while i < len(words):
         w = words[i]
         if w == "-C" and i + 1 < len(words):
-            target = Path(words[i + 1])
-            cwd = target if target.is_absolute() else cwd / target
+            target = checkout_operand(lexed[i + 1], bindings, dialect, home_known=home_known)
+            cwd, cwd_known = change_checkout(cwd, cwd_known, target, git_bash=git_bash,
+                                             translate_mount=translate_mount)
             i += 2
+        elif w.startswith("-C") and w != "-C":
+            raw = lexed[i].raw
+            target = (checkout_operand(ShellWord(raw[2:], w[2:]), bindings, dialect, home_known=home_known)
+                      if raw.startswith("-C") else None)
+            cwd, cwd_known = change_checkout(cwd, cwd_known, target, git_bash=git_bash,
+                                             translate_mount=translate_mount)
+            i += 1
         elif w == "-c" and i + 1 < len(words):
             if words[i + 1].lower().startswith("alias."):
                 risky.append("-c alias.*")
+            elif not safe_git_config_arg(lexed[i + 1], dialect):
+                sub = "commit" if "commit" in words[i + 2:] else "-c"
+                return cwd, False, sub, [], risky
             i += 2
         elif w.startswith(("--git-dir", "--work-tree", "--namespace", "--config-env")):
             risky.append(w.split("=")[0])
             i += 1 if "=" in w else 2
+        elif has_unresolved_expansion(lexed[i], dialect):
+            sub = "commit" if "commit" in words[i:] else "$unresolved"
+            return cwd, False, sub, [], risky
         elif w.startswith("-"):
             i += 1
         else:
-            return cwd, w, words[i + 1:], risky
+            return cwd, cwd_known, w, strip_git_redirections(words[i + 1:], lexed[i + 1:]), risky
     return None
 
 
-def current_branch(cwd: Path) -> str:
+def current_branch(cwd: Path, branch_override: dict[str, str]) -> str:
     key = os.path.normcase(str(repo_top(cwd)))
-    if key in _BRANCH_OVERRIDE:
-        return _BRANCH_OVERRIDE[key]
+    if key in branch_override:
+        return branch_override[key]
     return git(cwd, "rev-parse", "--abbrev-ref", "HEAD")[1]
 
 
@@ -290,7 +845,7 @@ def split_flags(args: list[str], value_opts: set[str]) -> tuple[list[str], list[
     return flags, pos
 
 
-def check_push(cwd: Path, args: list[str]):
+def check_push(cwd: Path, args: list[str], branch_override: dict[str, str]):
     flags, pos = split_flags(args, {"--repo", "--receive-pack", "--exec", "-o", "--push-option"})
     risky = {"-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--all",
              "--tags", "--delete", "-d", "--prune", "--repo", "--receive-pack", "--exec"}
@@ -299,10 +854,10 @@ def check_push(cwd: Path, args: list[str]):
     refspecs = pos[1:]
     if not refspecs:
         code, target = git(cwd, "rev-parse", "--abbrev-ref", "@{push}")
-        dst = target.split("/", 1)[1] if code == 0 and "/" in target else current_branch(cwd)
+        dst = target.split("/", 1)[1] if code == 0 and "/" in target else current_branch(cwd, branch_override)
         if git(cwd, "config", "--get-regexp", r"^remote\..*\.push$")[0] == 0:
             return "ask", "This repo has remote.*.push refspecs; a bare push may go anywhere (Tier 2)."
-        refspecs = [f"{current_branch(cwd)}:{dst}"]
+        refspecs = [f"{current_branch(cwd, branch_override)}:{dst}"]
     for spec in refspecs:
         if spec.startswith(("+", ":")):
             return "ask", f"Push refspec {spec} forces or deletes a branch (Tier 2)."
@@ -310,7 +865,7 @@ def check_push(cwd: Path, args: list[str]):
         src = src.removeprefix("refs/heads/")
         dst = (dst or src).removeprefix("refs/heads/")
         if src == "HEAD":
-            src = current_branch(cwd)
+            src = current_branch(cwd, branch_override)
         if dst == "HEAD":
             dst = src
         if dst in PROTECTED_BRANCHES:
@@ -328,19 +883,29 @@ def merge_size(cwd: Path, ref: str) -> int:
     return sum(int(p) for row in out.splitlines() for p in row.split("\t")[:2] if p.isdigit())
 
 
-def check_git(cwd: Path, sub: str, args: list[str], risky: list[str], command: str, depth: int = 0):
+def check_git(cwd: Path, cwd_known: bool, sub: str, args: list[str], risky: list[str],
+              command: str, branch_override: dict[str, str], depth: int = 0):
+    if sub == "commit" and (not cwd_known or any(
+            option in GIT_REPO_ENV or option in ("--git-dir", "--work-tree") for option in risky)):
+        return UNKNOWN_REPO
     if risky:
         return "ask", (f"git options {', '.join(risky)} can retarget or redefine the command; "
                        "the user approves (Tier 2).")
-    if sub not in GIT_BUILTINS and depth < 3:
+    if not cwd_known:
+        if sub not in GIT_SAFE_UNKNOWN_CWD:
+            return "ask", f"Cannot locate the checkout for git {sub}; the user approves (Tier 2)."
+        return None
+    elif sub not in GIT_BUILTINS and depth < 3:
         code, expansion = git(cwd, "config", "--get", f"alias.{sub}")
         if code == 0 and expansion:
             if expansion.startswith("!"):
                 return "ask", f"`git {sub}` is a shell alias ({expansion}); the user approves (Tier 2)."
-            words = split_words(expansion)
-            return check_git(cwd, words[0], words[1:] + args, [], command, depth + 1)
-    branch = current_branch(cwd)
-    real = git(cwd, "rev-parse", "--abbrev-ref", "HEAD")[1]
+            words = [word.value for word in lex_words(expansion, "posix")]
+            if words:
+                return check_git(cwd, cwd_known, words[0], words[1:] + args, [], command,
+                                 branch_override, depth + 1)
+    branch = current_branch(cwd, branch_override) if cwd_known else ""
+    real = git(cwd, "rev-parse", "--abbrev-ref", "HEAD")[1] if cwd_known else ""
     on_protected = branch in PROTECTED_BRANCHES or real in PROTECTED_BRANCHES
     if real in PROTECTED_BRANCHES:
         branch = real
@@ -358,9 +923,11 @@ def check_git(cwd: Path, sub: str, args: list[str], risky: list[str], command: s
                                               f"refs/heads/{pos[0]}")[0] == 0:
             new = pos[0]
         if new:
-            _BRANCH_OVERRIDE[os.path.normcase(str(repo_top(cwd)))] = new
+            code, top = git(cwd, "rev-parse", "--show-toplevel")
+            if code == 0 and top:
+                branch_override[os.path.normcase(str(Path(top)))] = new
     if sub == "push":
-        return check_push(cwd, args)
+        return check_push(cwd, args, branch_override)
     if on_protected and sub in ("merge", "rebase", "cherry-pick", "revert", "am", "pull",
                                 "commit", "reset", "apply"):
         return "ask", f"`git {sub}` while {branch} is checked out changes {branch} (Tier 2)."
@@ -406,7 +973,7 @@ def check_git(cwd: Path, sub: str, args: list[str], risky: list[str], command: s
         if len(pos) >= 2 or {"--unset", "--unset-all", "--add", "--replace-all", "--edit", "-e"} & set(flags):
             return "ask", "Changing global git config needs the user's approval (Tier 2)."
     if sub == "commit":
-        return commit_gate(cwd, args, flags, pos, command)
+        return commit_gate(cwd, args, flags, pos, command, cwd_known=cwd_known)
     return None
 
 
@@ -449,7 +1016,9 @@ def staged_fingerprint(repo: Path) -> str:
     return _staged_fingerprint(head, staged)
 
 
-def commit_gate(cwd: Path, args, flags, pos, command: str):
+def commit_gate(cwd: Path, args, flags, pos, command: str, *, cwd_known: bool = True):
+    if not cwd_known:
+        return UNKNOWN_REPO
     try:
         # The permissive repo helpers fall back to cwd on errors. Here that could
         # hide an enforcement marker in a parent checkout or the main worktree.
@@ -457,7 +1026,7 @@ def commit_gate(cwd: Path, args, flags, pos, command: str):
         common = Path(_fingerprint_git(cwd, "rev-parse", "--path-format=absolute",
                                        "--git-common-dir").strip())
     except (OSError, subprocess.SubprocessError):
-        return "deny", "Council gate: cannot locate repository state. Re-run /council review."
+        return UNKNOWN_REPO
     markers = (top / ".council" / "enforce-commit-gate",
                common.parent / ".council" / "enforce-commit-gate")
     if not any(m.is_file() for m in markers):
@@ -587,30 +1156,242 @@ def is_switch(word: str) -> bool:
 
 
 def write_targets(segment: str, words: list[str], cwd: Path) -> list[Path]:
-    targets = [norm_path(m, cwd) for m in re.findall(r"(?<![0-9&])>>?\s*([^\s|;&<>]+)", segment)]
+    targets = [norm_path(expand_home_prefix(m), cwd)
+               for m in re.findall(r"(?<![0-9<])(?:&>>?|(?<!&)>>?)(?![&])\s*([^\s|;&<>]+)", segment)]
     head = base_name(words[0]) if words else ""
     if head in WRITE_VERBS or head in DELETE_VERBS or (head == "sed" and any(
             w.startswith("-i") or w == "--in-place" for w in words)):
-        targets += [norm_path(w, cwd) for w in words[1:] if not is_switch(w)]
+        targets += [norm_path(expand_home_prefix(w), cwd) for w in words[1:] if not is_switch(w)]
     return targets
 
 
-def check_segment(segment: str, cwd: Path, command: str, depth: int = 0, *, git_bash: bool = False):
-    raw_words = split_words(segment)
+def expand_home_prefix(raw: str) -> str:
+    p = raw.strip().strip("'\"")
+    match = re.match(
+        r"^(?:\$(?:HOME|USERPROFILE|env:HOME|env:USERPROFILE)"
+        r"|\$\{(?:HOME|USERPROFILE|env:HOME|env:USERPROFILE)\})(?=[/\\]|\Z)",
+        p, re.I)
+    if match:
+        return str(Path.home()) + p[match.end():]
+    pwd_match = re.match(r"^(?:\$PWD|\$\{PWD\})(?=[/\\]|\Z)", p)
+    if pwd_match:
+        return "." + p[pwd_match.end():]
+    return raw
+
+
+def lexical_cd_target(raw_dest: str, bindings: dict[str, str], dialect: str, git_bash: bool) -> str | None:
+    p = expand_home_prefix(raw_dest).strip().strip("'\"")
+    if not p or p == "-":
+        return None
+    sep = r"[/\\]" if dialect == "powershell" else "/"
+    match = re.match(r"^\$(?:(" + NAME + r")|\{(" + NAME + r")\})(?=" + sep + r"|\Z)", p)
+    if match:
+        key = (match[1] or match[2])
+        bound = bindings.get(key.lower() if dialect == "powershell" else key)
+        if bound:
+            p = bound + p[match.end():]
+    if git_bash and p.startswith("/") and not p.startswith("//"):
+        p = git_bash_cd_path(p)
+    return p
+
+
+@dataclass
+class ShellContext:
+    dialect: str = "posix"
+    git_bash: bool = False
+    shell_depth: int = 0
+    subst_depth: int = 0
+    repo_env: set[str] = field(default_factory=set)
+    branch_override: dict[str, str] = field(default_factory=dict)
+
+    def nested(self, *, dialect: str | None = None, git_bash: bool | None = None,
+               shell_depth: int | None = None, subst_depth: int | None = None,
+               repo_env: set[str] | None = None) -> ShellContext:
+        return ShellContext(
+            dialect=self.dialect if dialect is None else dialect,
+            git_bash=self.git_bash if git_bash is None else git_bash,
+            shell_depth=self.shell_depth if shell_depth is None else shell_depth,
+            subst_depth=self.subst_depth if subst_depth is None else subst_depth,
+            repo_env=(self.repo_env.copy() if repo_env is None else repo_env),
+            branch_override=self.branch_override,
+        )
+
+
+@dataclass
+class ShellState:
+    """Tracks checkout and variable-binding certainty left-to-right across a shell command.
+
+    Binding invalidation (`invalidate_bindings`):
+    - Any nested shell (`shell_depth > 0`) or command substitution (`subst_depth > 0`).
+    - Subshells `( )`, brace groups `{ }`, background `&`, `||`, or PowerShell pipelines/captures.
+    - Complex parameter expansion (`${W:=...}`), arithmetic (`$((...))`, `((...))`), or `--%`.
+    - Any command outside the `keeps_tracking` allowlist, or an unsupported `cd` form.
+    - Conditional bindings (`cmd && W=...`) expire at the next `;` or newline (`end_statement`).
+
+    Checkout invalidation (`invalidate_checkout` / `cwd_known = False`):
+    - Malformed syntax (unclosed quotes, unterminated heredocs/block comments).
+    - Scoped keywords (`if`, `while`, `for`, `case`, `pushd`, `popd`, `source`, `.`, `eval`, `!`).
+    - `cd` inside a pipeline, after `||`, in an ambiguous scope, or to an unresolved/missing target.
+    - Conditional `cd` (`cmd && cd ...`, or `cd ... || non_exit`) at the next `;` or newline.
+    """
+    cwd: Path
+    path_cwd: Path
+    cwd_known: bool = True
+    tracking: bool = True
+    home_known: bool = True
+    scope_ambiguous: bool = False
+    in_pipeline: bool = False
+    previous_separator: str = ""
+    conditional_cd: bool = False
+    pending_or_after_cd: bool = False
+    list_changed_cwd: bool = False
+    location_touched: bool = False
+    bindings: dict[str, str] = field(default_factory=dict)
+    conditional_vars: set[str] = field(default_factory=set)
+    uncertain_syntax: bool = False
+
+    def invalidate_bindings(self) -> None:
+        self.tracking = False
+        self.bindings.clear()
+        self.conditional_vars.clear()
+
+    def invalidate_checkout(self) -> None:
+        self.cwd_known = False
+        self.invalidate_bindings()
+
+    def enter_ambiguous_scope(self) -> None:
+        self.uncertain_syntax = True
+        self.scope_ambiguous = True
+        self.invalidate_checkout()
+
+    def end_statement(self) -> None:
+        for name in self.conditional_vars:
+            self.bindings.pop(name, None)
+        self.conditional_vars.clear()
+        if self.pending_or_after_cd or self.conditional_cd:
+            self.cwd_known = False
+            self.conditional_cd = False
+            self.pending_or_after_cd = False
+        self.list_changed_cwd = False
+        self.previous_separator = ""
+
+
+def substitution_heredocs(substitutions: list[str], dialect: str) -> list[str]:
+    bodies = []
+    for sub_cmd in substitutions:
+        for seg in split_segments(sub_cmd, dialect):
+            bodies.extend(seg.heredoc_bodies)
+    return bodies
+
+
+def expand_special_vars(raw: str, state: ShellState) -> str:
+    p = expand_home_prefix(raw)
+    stripped = p.strip().strip("'\"")
+    match = re.match(r"^(?:\$PWD|\$\{PWD\})(?=[/\\]|\Z)", stripped)
+    if match:
+        return str(state.path_cwd) + stripped[match.end():]
+    return p
+
+
+def check_segment_paths(segment_text: str, lexed: list[ShellWord], state: ShellState):
+    candidate_cwds = [state.path_cwd] if state.path_cwd == state.cwd else [state.path_cwd, state.cwd]
+    all_words = [word.value for word in lexed]
+    stripped_all = strip_prefixes(all_words)
+    path_hit = None
+    for dcwd in candidate_cwds:
+        for target in write_targets(segment_text, [expand_special_vars(w, state) for w in stripped_all], dcwd):
+            if is_forgery(target):
+                return "deny", "Council verdict, gate and approval files are written only by council.py."
+            if is_secret(target):
+                return "deny", "CLI credential files are never touched by the chairman."
+            if is_config(target):
+                path_hit = ("ask", f"Writing {target.name} changes config or governance (Tier 2).")
+    return path_hit
+
+
+def is_shell_command_flag(head: str, flag: str) -> bool:
+    if flag in ("-c", "-command", "/c", "/k"):
+        return True
+    return head in ("bash", "sh", "zsh") and re.fullmatch(r"-[a-z]*c", flag) is not None
+
+
+def check_shell_invocation(head: str, words: list[str], clean_lexed: list[ShellWord],
+                           lexed: list[ShellWord], state: ShellState, ctx: ShellContext,
+                           local_env: set[str], heredoc_bodies: list[str],
+                           substitutions: list[str]):
+    if ctx.shell_depth >= 3:
+        return "ask", "Deeply nested shell commands need the user's approval (Tier 2)."
+    nested_dialect = "posix" if head in ("bash", "sh", "zsh") else (
+        "cmd" if head == "cmd" else "powershell")
+    nested_ctx = ctx.nested(
+        dialect=nested_dialect,
+        git_bash=ctx.git_bash and head in ("bash", "sh"),
+        shell_depth=ctx.shell_depth + 1,
+        repo_env=ctx.repo_env | local_env,
+    )
+    lowered = [w.lower() for w in words]
+    for i, w in enumerate(lowered):
+        if is_shell_command_flag(head, w) and i + 1 < len(words):
+            arg_tokens = clean_lexed[len(clean_lexed) - len(words) + i + 1:]
+            dynamic = any("$()" in tok.value or has_unresolved_expansion(tok, ctx.dialect)
+                          for tok in arg_tokens)
+            joined = " ".join(words[i + 1:])
+            if dynamic:
+                bodies = heredoc_bodies + substitution_heredocs(substitutions, ctx.dialect)
+                hits = [_run_check_shell(joined, state.cwd, False, nested_ctx,
+                                         path_cwd=state.path_cwd, home_known=state.home_known)]
+                hits.extend(_run_check_shell(body, state.cwd, False, nested_ctx,
+                                             path_cwd=state.path_cwd, home_known=state.home_known)
+                            for body in bodies)
+                if not bodies:
+                    hits.append(("ask", f"`{words[0]} {words[i]}` with a dynamic command string needs approval (Tier 2)."))
+                return _strictest(hits)
+            return _run_check_shell(joined, state.cwd, state.cwd_known, nested_ctx,
+                                    path_cwd=state.path_cwd, home_known=state.home_known)
+
+    if heredoc_bodies:
+        return _strictest([
+            _run_check_shell(body, state.cwd, False, nested_ctx,
+                             path_cwd=state.path_cwd, home_known=state.home_known)
+            for body in heredoc_bodies
+        ])
+    has_input_redir = any(re.match(r"^[0-9]*<", tok.raw) for tok in lexed)
+    if state.in_pipeline or has_input_redir:
+        return "ask", f"Piping or redirecting commands into `{words[0]}` needs the user's approval (Tier 2)."
+    return None
+
+
+def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, ctx: ShellContext,
+                  command: str, *, translate_mount: bool, local_env: set[str],
+                  heredoc_bodies: list[str], path_hit: tuple[str, str] | None):
+    candidate_cwds = [state.path_cwd] if state.path_cwd == state.cwd else [state.path_cwd, state.cwd]
+    clean_lexed = strip_redirections(lexed)
+    cwd_known = state.cwd_known
+    while clean_lexed and (
+            (ctx.dialect == "posix" and clean_lexed[0].value in POSIX_PREFIX_KEYWORDS)
+            or (ctx.dialect == "powershell" and clean_lexed[0].value.lower() in POWERSHELL_PREFIX_KEYWORDS)):
+        clean_lexed = clean_lexed[1:]
+        cwd_known = False
+    raw_words = [word.value for word in clean_lexed]
     skip = (any(w == "COUNCIL_SKIP=1" for w in raw_words[:3])
             or re.search(r"\$env:COUNCIL_SKIP\s*=", command, re.I) is not None)
     words = strip_prefixes(raw_words)
     if not words:
-        return None
+        return path_hit
     head = base_name(words[0])
     lowered = [w.lower() for w in words]
 
-    # nested shells: bash -c "...", pwsh -Command "...", cmd /c ...
-    if head in SHELLS and depth < 3:
-        for i, w in enumerate(lowered):
-            if w in ("-c", "-command", "/c", "/k") and i + 1 < len(words):
-                return check_shell(" ".join(words[i + 1:]), cwd, depth + 1,
-                                   git_bash=git_bash and head in ("bash", "sh"))
+    if head in SHELLS:
+        return _strictest([path_hit, check_shell_invocation(
+            head, words, clean_lexed, lexed, state, ctx, local_env,
+            heredoc_bodies, segment.substitutions)])
+    if (head in ("source", "eval", "invoke-expression", "iex") or raw_words[0] == ".") and heredoc_bodies:
+        nested_ctx = ctx.nested(shell_depth=ctx.shell_depth + 1, repo_env=ctx.repo_env | local_env)
+        return _strictest([path_hit, *[
+            _run_check_shell(body, state.cwd, False, nested_ctx,
+                             path_cwd=state.path_cwd, home_known=state.home_known)
+            for body in heredoc_bodies
+        ]])
 
     if head in AGENT_CLIS or (head.startswith("python") and any("council.py" in w for w in lowered)):
         for w in lowered:
@@ -625,21 +1406,20 @@ def check_segment(segment: str, cwd: Path, command: str, depth: int = 0, *, git_
                     and lowered[i + 2:i + 3] in (["offer"], ["accept"], ["cancel"]):
                 return "ask", "Transferring the council chair needs the user's confirmation (Tier 2)."
 
-    for w in words[1:]:
-        if not w.startswith("-") and is_secret(norm_path(w, cwd)):
-            return "deny", "Reading or copying CLI credentials is never delegated."
+    path_words = words[1:] + [word.raw for word in lexed if re.match(r"^[A-Za-z]:\\", word.raw)]
+    for w in path_words:
+        if not w.startswith("-"):
+            expanded = expand_special_vars(w, state)
+            if any(is_secret(norm_path(expanded, dcwd)) for dcwd in candidate_cwds):
+                return "deny", "Reading or copying CLI credentials is never delegated."
 
-    for target in write_targets(segment, words, cwd):
-        if is_forgery(target):
-            return "deny", "Council verdict, gate and approval files are written only by council.py."
-        if is_secret(target):
-            return "deny", "CLI credential files are never touched by the chairman."
-        if is_config(target):
-            return "ask", f"Writing {target.name} changes config or governance (Tier 2)."
-
-    parts = git_parts(words, cwd)
+    parts = git_parts(words, clean_lexed[len(raw_words) - len(words):], state.cwd, cwd_known,
+                      state.bindings, ctx.dialect, ctx.git_bash, translate_mount,
+                      sorted(ctx.repo_env | local_env), home_known=state.home_known)
     if parts:
-        return check_git(*parts, "COUNCIL_SKIP=1" if skip else "")
+        return _strictest([path_hit, check_git(*parts, "COUNCIL_SKIP=1" if skip else "", ctx.branch_override)])
+    if path_hit:
+        return path_hit
     if head == "gh":
         return check_gh(words)
     if is_install(words):
@@ -647,46 +1427,329 @@ def check_segment(segment: str, cwd: Path, command: str, depth: int = 0, *, git_
     if head in DELETE_VERBS and any(w.lower() in ("/s", "--recursive") or w.lower().startswith("-rec")
                                     or (re.match(r"^-[a-zA-Z]*[rR]", w) is not None) for w in words[1:]):
         targets = [w for w in words[1:] if not is_switch(w)]
-        if not targets or any(not under_council(norm_path(t, cwd), cwd) for t in targets):
+        if not targets:
             return "ask", "Recursive deletes outside .council/ need the user's approval (Tier 2)."
-    return None
+        for t in targets:
+            expanded = expand_home_prefix(t)
+            is_abs = Path(os.path.expanduser(expanded.strip("'\""))).is_absolute()
+            if not cwd_known and not is_abs:
+                return "ask", "Recursive deletes outside .council/ need the user's approval (Tier 2)."
+            check_cwds = [state.cwd] if (cwd_known and state.path_cwd == state.cwd) else candidate_cwds
+            if any(not under_council(norm_path(expanded, dcwd), dcwd) for dcwd in check_cwds):
+                return "ask", "Recursive deletes outside .council/ need the user's approval (Tier 2)."
+    return path_hit
 
 
 CD_WORDS = {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}
 BASH_SCOPED_COMMANDS = {"if", "then", "else", "elif", "fi", "for", "while", "until",
                         "do", "done", "case", "select", "pushd", "popd", "!"}
+POSIX_PREFIX_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "coproc"}
+POWERSHELL_PREFIX_KEYWORDS = {"else", "do", "!"}
+SAFE_SET_OPTIONS = {"errexit", "nounset", "pipefail", "xtrace", "noglob", "allexport"}
+POSIX_READONLY_COMMANDS = {"echo", "true", ":", "ls", "head", "tail", "cat", "grep",
+                           "wc", "stat", "test", "[", "pwd", "date", "whoami", "uname"}
 
 
-def check_shell(command: str, cwd: Path, depth: int = 0, *, git_bash: bool = False):
-    text = unbackslash(command)
-    segments, separators = split_segments(text)
-    parsed = []
+def keeps_tracking(dialect: str, head: str, words: list[str], prefixes: list[str],
+                   cmd_lexed: list[ShellWord] | None = None) -> bool:
+    allowed_prefixes = ([], ["COUNCIL_SKIP=1"]) + ((["&"],) if dialect == "powershell" else ())
+    if prefixes not in allowed_prefixes:
+        return False
+    if (head in CD_WORDS and not (prefixes and prefixes != ["&"])) or (
+            head == "git" and words[0].lower() in ("git", "git.exe")):
+        return True
+    if prefixes:
+        return False
+    if dialect == "posix":
+        if words[0] in POSIX_READONLY_COMMANDS:
+            return True
+        if words[0] == "printf":
+            if cmd_lexed and any(has_unresolved_expansion(tok, dialect) for tok in cmd_lexed[1:]):
+                return False
+            return not any(w == "-v" or (w.startswith("-") and not w.startswith("--") and "v" in w[1:])
+                           for w in words[1:])
+        if words[0] == "set" and words[1:]:
+            return all((w.startswith(("-", "+")) and w not in ("--", "-"))
+                       or (i > 1 and words[i - 1].startswith(("-", "+"))
+                           and words[i - 1].endswith("o") and w in SAFE_SET_OPTIONS)
+                       for i, w in enumerate(words[1:], start=1))
+    if dialect == "powershell":
+        return head in ("write-host", "write-output") and not any(w.startswith("-") for w in words[1:])
+    return False
+
+
+def touches_home(segment: str, raw_words: list[str], words: list[str], dialect: str) -> bool:
+    if dialect == "posix":
+        if any(w.startswith(("HOME=", "HOME+=")) for w in raw_words):
+            return True
+        if words and words[0] in ("export", "declare", "typeset", "local", "readonly", "unset", "read"):
+            return any(w == "HOME" or w.startswith(("HOME=", "HOME+=")) for w in words[1:])
+        return False
+    if dialect == "powershell":
+        return re.search(
+            r"\$(?:env:|global:|script:|local:)?home\b|\$\{env:home\}|\$env:userprofile\b"
+            r"|env:\\?(?:home|userprofile)\b", segment, re.I) is not None
+    return False
+
+
+def repo_environment(prefixes: list[str], dialect: str) -> set[str]:
+    names = set()
+    for prefix in prefixes:
+        name, equals, _ = prefix.partition("=")
+        name = name.removesuffix("+")
+        if dialect == "powershell" and name.lower().startswith("$env:"):
+            name = name[5:].upper()
+        if equals and name in GIT_REPO_ENV:
+            names.add(name)
+    return names
+
+
+def declared_repo_environment(segment: str, words: list[str], dialect: str) -> set[str]:
+    if dialect == "posix" and words and words[0] in (
+            "export", "declare", "typeset", "local", "readonly"):
+        return {word.split("=", 1)[0].removesuffix("+") for word in words[1:]} & GIT_REPO_ENV
+    if dialect == "powershell":
+        assignment = re.match(r"\s*\$(?:env:(" + NAME + r")|\{env:(" + NAME + r")\})\s*\+?=",
+                              segment, re.I)
+        if assignment:
+            return {(assignment[1] or assignment[2]).upper()} & GIT_REPO_ENV
+        if words and base_name(words[0]) in ("set-item", "si", "new-item", "ni"):
+            return {match[1].upper() for word in words[1:]
+                    if (match := re.fullmatch(r"(?:-(?:Literal)?Path:)?env:\\?(" + NAME + ")",
+                                               word, re.I))} & GIT_REPO_ENV
+    return set()
+
+
+def propagate_powershell_substate(state: ShellState, sub_state: ShellState) -> None:
+    state.home_known &= sub_state.home_known
+    if (sub_state.location_touched or sub_state.path_cwd != state.path_cwd
+            or sub_state.cwd != state.cwd or (state.cwd_known and not sub_state.cwd_known)):
+        state.location_touched = True
+        state.path_cwd = sub_state.path_cwd
+        state.invalidate_checkout()
+
+
+def apply_powershell_capture(rhs: str, state: ShellState, ctx: ShellContext):
+    state.invalidate_bindings()
+    rhs_ctx = ctx.nested(subst_depth=ctx.subst_depth + 1, repo_env=ctx.repo_env)
+    hit, sub_state = _run_check_shell_state(
+        rhs, state.cwd, state.cwd_known, rhs_ctx,
+        path_cwd=state.path_cwd, home_known=state.home_known)
+    propagate_powershell_substate(state, sub_state)
+    return hit
+
+
+def apply_cd_segment(segment: Segment, words: list[str], clean_lexed: list[ShellWord],
+                     prefixes: list[str], state: ShellState, ctx: ShellContext,
+                     *, translate_mount: bool) -> None:
+    state.location_touched = True
+    raw_operands = words[1:]
+    if raw_operands and raw_operands[0] == "--":
+        raw_operands = raw_operands[1:]
+    elif (ctx.dialect == "powershell" and len(raw_operands) >= 2
+          and raw_operands[0].lower() in ("-path", "-literalpath")):
+        raw_operands = raw_operands[1:]
+    non_switch = [w for w in raw_operands if not w.startswith("-")]
+    if non_switch and (lex_dest := lexical_cd_target(
+            non_switch[0], state.bindings, ctx.dialect, ctx.git_bash)):
+        state.path_cwd = norm_path(lex_dest, state.path_cwd)
+
+    if (state.in_pipeline or segment.separator == "|"
+            or state.previous_separator == "||" or not translate_mount):
+        state.invalidate_checkout()
+        return
+
+    cd_spelling = words[0] if ctx.dialect == "posix" else words[0].lower()
+    operands = clean_lexed[1:] if not prefixes and cd_spelling in CD_WORDS else []
+    if operands and operands[0].value == "--":
+        operands = operands[1:]
+    elif (ctx.dialect == "powershell" and len(operands) == 2
+          and operands[0].value.lower() in ("-path", "-literalpath")):
+        operands = operands[1:]
+    state.conditional_cd |= state.previous_separator == "&&"
+    state.list_changed_cwd = True
+    supported = (len(operands) == 1 and bool(operands[0].value)
+                 and not operands[0].value.startswith("-"))
+    target = None
+    if supported:
+        target = checkout_operand(operands[0], state.bindings, ctx.dialect, home_known=state.home_known)
+        if ctx.dialect == "powershell" and target and (
+                target.startswith("~") or any(c in target for c in "*?[")):
+            target = None
+    state.cwd, state.cwd_known = change_checkout(
+        state.cwd, state.cwd_known, target, git_bash=ctx.git_bash,
+        translate_mount=translate_mount, cd=True)
+    if state.cwd_known:
+        state.path_cwd = state.cwd
+    if not supported:
+        state.invalidate_bindings()
+    if segment.separator == "||":
+        state.pending_or_after_cd = True
+
+
+def _run_check_shell(command: str, cwd: Path, cwd_known: bool, ctx: ShellContext, *,
+                     path_cwd: Path | None = None, home_known: bool = True):
+    return _run_check_shell_state(command, cwd, cwd_known, ctx,
+                                  path_cwd=path_cwd, home_known=home_known)[0]
+
+
+def _run_check_shell_state(command: str, cwd: Path, cwd_known: bool, ctx: ShellContext, *,
+                           path_cwd: Path | None = None,
+                           home_known: bool = True) -> tuple[tuple[str, str] | None, ShellState]:
+    resolved_cwd = cwd.absolute()
+    state = ShellState(
+        cwd=resolved_cwd,
+        path_cwd=(path_cwd or resolved_cwd).absolute(),
+        cwd_known=cwd_known,
+        tracking=ctx.shell_depth == 0 and ctx.subst_depth == 0,
+        home_known=home_known,
+    )
+    segments = split_segments(command, ctx.dialect)
+    pipeline_heredocs: list[str] = []
+    strictest = None
     for segment in segments:
-        raw_words = split_words(segment)
+        state.uncertain_syntax |= segment.uncertain
+        straight = segment.separator in STRAIGHT_SEPARATORS
+        seg_sep_ambiguous = segment.separator in ("&", "(", ")", "{", "}")
+        if segment.malformed:
+            strictest = _strictest([strictest, UNKNOWN_REPO])
+            state.cwd_known = False
+            state.scope_ambiguous = True
+        if (state.scope_ambiguous or seg_sep_ambiguous or state.uncertain_syntax
+                or (ctx.dialect == "powershell" and segment.substitutions)):
+            state.invalidate_bindings()
+
+        # Substitutions execute before the outer command; in PowerShell $(...) and (...)
+        # run in the caller's scope so location changes persist into the outer segment.
+        if segment.substitutions:
+            if ctx.subst_depth >= 16:
+                strictest = _strictest([strictest, UNKNOWN_REPO])
+                state.cwd_known = False
+            else:
+                sub_ctx = ctx.nested(
+                    subst_depth=ctx.subst_depth + 1,
+                    repo_env=ctx.repo_env if ctx.dialect == "powershell" else ctx.repo_env.copy(),
+                )
+                for inner in segment.substitutions:
+                    sub_hit, sub_state = _run_check_shell_state(
+                        inner, state.cwd, state.cwd_known, sub_ctx,
+                        path_cwd=state.path_cwd, home_known=state.home_known)
+                    strictest = _strictest([strictest, sub_hit])
+                    if ctx.dialect == "powershell":
+                        propagate_powershell_substate(state, sub_state)
+
+        active_heredocs = pipeline_heredocs + segment.heredoc_bodies
+        lexed = lex_words(segment.text, ctx.dialect)
+        path_hit = check_segment_paths(segment.text, lexed, state)
+        strictest = _strictest([strictest, path_hit])
+        if strictest and strictest[0] == "deny":
+            return strictest, state
+        clean_lexed = strip_redirections(lexed)
+        has_redirections = len(clean_lexed) != len(lexed)
+        while clean_lexed and (
+                (ctx.dialect == "posix" and clean_lexed[0].value in POSIX_PREFIX_KEYWORDS)
+                or (ctx.dialect == "powershell" and clean_lexed[0].value.lower() in POWERSHELL_PREFIX_KEYWORDS)):
+            state.enter_ambiguous_scope()
+            clean_lexed = clean_lexed[1:]
+        raw_words = [word.value for word in clean_lexed]
+        # A newline immediately after &&, ||, or | (including after a stripped comment)
+        # continues the operator rather than ending the statement.
+        if (not lexed and segment.separator == "\n"
+                and (state.previous_separator in ("&&", "||", "|") or state.in_pipeline)):
+            continue
+        if ctx.dialect == "powershell" and any(word.raw == "--%" for word in lexed):
+            state.invalidate_bindings()
         words = strip_prefixes(raw_words)
         head = base_name(words[0]) if words else ""
-        parsed.append((segment, raw_words, head, words[1:]))
+        prefixes = raw_words[:len(raw_words) - len(words)]
+        if touches_home(segment.text, raw_words, words, ctx.dialect):
+            state.home_known = False
+        local_env = repo_environment(prefixes, ctx.dialect)
+        if not words:
+            ctx.repo_env.update(local_env)
+        ctx.repo_env.update(declared_repo_environment(segment.text, words, ctx.dialect))
 
-    # Scoped commands or implicit directory changes can make the checkout ambiguous.
-    translate_cd = (git_bash and separators <= {"&&", ";", "\n"}
-                    and not any(head in BASH_SCOPED_COMMANDS or (head == "cd" and all(a.startswith("-") for a in args))
-                                for _, _, head, args in parsed))
-    mixed_lists = "&&" in separators and bool(separators & {";", "\n"})
-    strictest = None
-    for index, (segment, raw_words, head, args) in enumerate(parsed):
-        if head in CD_WORDS:
-            dest = [w for w in args if not w.startswith("-")]
-            if dest:
-                target = dest[0]
-                if (translate_cd and (index == 0 or not mixed_lists)
-                        and raw_words in (["cd", target], ["cd", "--", target])):
-                    target = git_bash_cd_path(target)
-                cwd = norm_path(target, cwd)  # later segments run there
-            continue
-        hit = check_segment(segment, cwd, command, depth, git_bash=git_bash)
-        if hit and (strictest is None or (hit[0] == "deny" and strictest[0] != "deny")):
-            strictest = hit
-    return strictest
+        if state.pending_or_after_cd and (raw_words or lexed):
+            is_shell_exit = (ctx.dialect == "posix" and not prefixes
+                             and words[:1] in (["exit"], ["return"])
+                             and segment.separator in ("", ";", "\n"))
+            if is_shell_exit:
+                state.pending_or_after_cd = False
+                state.conditional_cd = False
+            else:
+                state.cwd_known = False
+                state.conditional_cd = True
+                state.pending_or_after_cd = False
+
+        is_ps_pref = (not has_redirections and ctx.dialect == "powershell" and re.fullmatch(
+            r"\s*\$ErrorActionPreference\s*=\s*(['\"])(?:Stop|Continue|SilentlyContinue|Inquire|Ignore)\1\s*",
+            segment.text, re.I) is not None)
+        assignments = None if is_ps_pref else (
+            {} if has_redirections else literal_assignments(lexed, ctx.dialect))
+        if assignments is None:
+            pass
+        elif assignments:
+            if state.tracking and not state.in_pipeline and straight and state.previous_separator != "||":
+                state.bindings.update(assignments)
+                if state.previous_separator == "&&":
+                    state.conditional_vars.update(assignments)
+            else:
+                for name in assignments:
+                    state.bindings.pop(name, None)
+        elif ctx.dialect == "powershell" and (ps_assign := re.match(
+                r"^\s*\$(?:[A-Za-z_][A-Za-z0-9_]*:)?(" + NAME + r")\s*\+?=\s*(.+)$",
+                segment.text, re.S)):
+            strictest = _strictest([strictest, apply_powershell_capture(ps_assign[2], state, ctx)])
+        elif raw_words or lexed:
+            cmd_lexed = clean_lexed[len(raw_words) - len(words):]
+            if not words or not keeps_tracking(ctx.dialect, head, words, prefixes, cmd_lexed):
+                state.invalidate_bindings()
+            translate_mount = not state.scope_ambiguous and not seg_sep_ambiguous and not state.uncertain_syntax
+            if head in BASH_SCOPED_COMMANDS:
+                state.enter_ambiguous_scope()
+            if head in CD_WORDS:
+                apply_cd_segment(segment, words, clean_lexed, prefixes, state, ctx,
+                                 translate_mount=translate_mount)
+            else:
+                if head in ("pop-location", "eval", "source", "invoke-expression", "iex") or (
+                        raw_words and raw_words[0] == "."):
+                    state.location_touched = True
+                    state.cwd_known = False
+                hit = check_segment(segment, lexed, state, ctx, command,
+                                    translate_mount=translate_mount, local_env=local_env,
+                                    heredoc_bodies=active_heredocs, path_hit=path_hit)
+                strictest = _strictest([strictest, hit])
+
+        if seg_sep_ambiguous:
+            state.scope_ambiguous = True
+            state.invalidate_bindings()
+        elif not straight and not (ctx.dialect == "posix" and segment.separator == "|"):
+            state.invalidate_bindings()
+        state.in_pipeline = segment.separator == "|"
+        pipeline_heredocs = active_heredocs if state.in_pipeline else []
+        if segment.separator == "||" and state.list_changed_cwd:
+            state.pending_or_after_cd = True
+        if raw_words or lexed or segment.separator in (";", "\n"):
+            if segment.separator in (";", "\n"):
+                state.end_statement()
+            elif raw_words or lexed:
+                state.previous_separator = segment.separator
+    return strictest, state
+
+
+def check_shell(command: str, cwd: Path, cwd_known: bool = True, depth: int = 0, *,
+                path_cwd: Path | None = None, subst_depth: int = 0, dialect: str = "posix",
+                git_bash: bool = False, repo_env: set[str] | None = None,
+                branch_override: dict[str, str] | None = None, home_known: bool = True):
+    ctx = ShellContext(
+        dialect=dialect,
+        git_bash=git_bash,
+        shell_depth=depth,
+        subst_depth=subst_depth,
+        repo_env=set() if repo_env is None else repo_env,
+        branch_override={} if branch_override is None else branch_override,
+    )
+    return _run_check_shell(command, cwd, cwd_known, ctx, path_cwd=path_cwd, home_known=home_known)
 
 
 def check_file_tool(raw: str, cwd: Path):
@@ -737,7 +1800,6 @@ def _strictest(hits: list[tuple[str, str] | None]) -> tuple[str, str] | None:
 
 
 def evaluate(payload: dict):
-    _BRANCH_OVERRIDE.clear()
     cwd = Path(payload.get("cwd") or ".")
 
     # Antigravity (agy) PreToolUse format: {"toolCall": {"name": ..., "args": {...}}, "cwd": ...}
@@ -756,7 +1818,8 @@ def evaluate(payload: dict):
             if raw_cwd is not None and (not isinstance(raw_cwd, str) or not raw_cwd.strip()):
                 return ("ask", "run_command has a malformed Cwd; the user approves (Tier 2).")
             cmd_cwd = norm_path(raw_cwd, cwd) if isinstance(raw_cwd, str) else cwd
-            return check_shell(raw_cmd, cmd_cwd)
+            dialect = "powershell" if os.name == "nt" else "posix"
+            return check_shell(raw_cmd, cmd_cwd, dialect=dialect)
         if t_name in AGY_WRITE_TOOLS:
             paths, err = _agy_extract_paths(args, t_name)
             if err or paths is None:
@@ -775,7 +1838,9 @@ def evaluate(payload: dict):
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
     if tool in ("Bash", "PowerShell"):
-        return check_shell(tool_input.get("command", ""), cwd, git_bash=tool == "Bash" and os.name == "nt")
+        dialect = "posix" if tool == "Bash" else "powershell"
+        return check_shell(tool_input.get("command", ""), cwd, dialect=dialect,
+                           git_bash=tool == "Bash" and os.name == "nt")
     if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         return check_file_tool(tool_input.get("file_path") or tool_input.get("notebook_path") or "", cwd)
     if tool == "Read" and is_secret(norm_path(tool_input.get("file_path") or "", cwd)):
