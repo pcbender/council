@@ -181,6 +181,63 @@ class PolicyGateTest(unittest.TestCase):
         self.assertEqual(self.bash(f'cd "{other}" && git commit -m x'), "ask")
         self.assertEqual(self.bash("git commit -m x"), "allow")
 
+    def test_git_bash_drive_mount_spelling(self):
+        for raw, expected in (
+            ("/d", "d:/"), ("/D/", "D:/"), ("/d//work tree", "d:/work tree"),
+            ("/d/work/../repo", "/d/work/../repo"), ("/d/$repo", "/d/$repo"),
+            ("//d/share", "//d/share"), ("/tmp/work", "/tmp/work"), ("D:/work", "D:/work"),
+        ):
+            with self.subTest(path=raw):
+                self.assertEqual(policy_gate.git_bash_cd_path(raw), expected)
+
+    @unittest.skipUnless(os.name == "nt", "Git Bash drive mounts are specific to Windows")
+    def test_commit_gate_after_git_bash_cd(self):
+        subdir = self.repo / "subdir with spaces"
+        subdir.mkdir()
+        mount = f"/{subdir.drive[0].lower()}{subdir.as_posix()[2:]}"
+        payload = {"tool_name": "Bash", "cwd": str(Path(self.tmp.name)),
+                   "tool_input": {"command": f'cd "{mount}" && git commit -m x'}}
+        self.assertIsNone(policy_gate.evaluate(payload))
+        for command in (f'cd -- "{mount}"; git commit -m x',
+                        f"""bash -c 'cd "{mount}" && git commit -m x'"""):
+            with self.subTest(command=command):
+                self.assertIsNone(policy_gate.evaluate({**payload, "tool_input": {"command": command}}))
+
+        for command in (f'(cd "{mount}"); git commit -m x',
+                        f'false && cd "{mount}"; git commit -m x',
+                        f'if false; then\ncd "{mount}"\nfi; git commit -m x',
+                        f'cd "{mount}" && cd - && git commit -m x',
+                        f'cat <<EOF\ncd "{mount}"\nEOF\ngit commit -m x',
+                        f'# comment; cd "{mount}"\ngit commit -m x',
+                        f'cd "{mount}/missing/.." && git commit -m x'):
+            with self.subTest(command=command):
+                kind, reason = policy_gate.evaluate({**payload, "tool_input": {"command": command}})
+                self.assertEqual(kind, "deny")
+                self.assertIn("cannot locate repository state", reason)
+
+        gate = self.repo / ".council"
+        gate.mkdir()
+        (gate / "enforce-commit-gate").touch()
+        kind, reason = policy_gate.evaluate(payload)
+        self.assertEqual(kind, "deny")
+        self.assertIn("no passing council review", reason)
+
+        (gate / "approved.json").write_text(json.dumps({
+            "staged_fingerprint": council.staged_fingerprint(self.repo),
+        }), encoding="utf-8")
+        self.assertIsNone(policy_gate.evaluate(payload))
+
+        (self.repo / "a.txt").write_text("updated\n")
+        sh(self.repo, "git", "add", "a.txt")
+        kind, reason = policy_gate.evaluate(payload)
+        self.assertEqual(kind, "deny")
+        self.assertIn("staged change differs", reason)
+
+        native_payload = {**payload, "tool_name": "PowerShell"}
+        kind, reason = policy_gate.evaluate(native_payload)
+        self.assertEqual(kind, "deny")
+        self.assertIn("cannot locate repository state", reason)
+
     def test_council_skip_in_message_is_not_a_bypass(self):
         (self.repo / ".council").mkdir()
         (self.repo / ".council" / "enforce-commit-gate").write_text("")

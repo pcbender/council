@@ -48,7 +48,6 @@ The skill already directs the chair to take over after a worker fails two rounds
 
 | Work item | Status | Remaining work |
 | --- | --- | --- |
-| Resolve Git Bash checkout paths in the Windows commit hook | Open | Normalize paths such as `/d/...` after a shell `cd` so the hook can find the correct repository and enforce its commit gate. |
 | Resolve shell variables used to select a commit checkout | Open | Handle forms such as `W=...; git -C $W commit` when the hook can determine the checkout. Keep the hook fail-closed when it cannot resolve the repository. |
 | Reject a linked `references/` directory at release build time | Open | Make the installer report an error for a symlink or junction at `references/`. It currently skips the directory and builds an incomplete release. |
 | Recheck Codex and Antigravity adapter flags | Recurring | After a major host release, verify `codex exec --output-last-message` and the Antigravity flags from `agy --help`. Update the adapters or `extra_args` when needed. |
@@ -77,3 +76,4 @@ The skill already directs the chair to take over after a worker fails two rounds
 - [PR #6](https://github.com/pcbender/council/pull/6) shipped user-confirmed chair handoff and reconciliation.
 - [PR #7](https://github.com/pcbender/council/pull/7) shipped the initial case suite, deterministic validators, installers for safe Markdown references, isolated stub and live runner modes, host trace parsers, and an optional subscription-backed rubric judge.
 - [PR #9](https://github.com/pcbender/council/pull/9) shipped provider quota reporting, assignment ranking, and dispatch preflight for confirmed quota exhaustion.
+- The Windows commit hook resolves literal Git Bash drive paths such as `/d/...` after `cd` so it can apply the target repository's commit gate.
