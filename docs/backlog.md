@@ -48,8 +48,8 @@ The skill already directs the chair to take over after a worker fails two rounds
 
 | Work item | Status | Remaining work |
 | --- | --- | --- |
-| Resolve shell variables used to select a commit checkout | Open | Handle forms such as `W=...; git -C $W commit` when the hook can determine the checkout. Keep the hook fail-closed when it cannot resolve the repository. |
 | Reject a linked `references/` directory at release build time | Open | Make the installer report an error for a symlink or junction at `references/`. It currently skips the directory and builds an incomplete release. |
+| Simplify and harden policy-gate shell parsing | Open | Follow-up from shell-variable checkout resolution: split shell lexing and splitting into a helper module (updating installer packaging), keep known checkouts across non-location-changing control flow such as `if ($?)`, fail closed on expanded command words (`$f /dir`), `trap`, and `[Environment]::SetEnvironmentVariable`, cap parser work on pathological inputs, and wrap `evaluate()` in `main()` so unexpected errors ask rather than allow. |
 | Recheck Codex and Antigravity adapter flags | Recurring | After a major host release, verify `codex exec --output-last-message` and the Antigravity flags from `agy --help`. Update the adapters or `extra_args` when needed. |
 | Enable confined test execution for Gemini workers | Waiting on host support | Recheck whether Antigravity's per-session allow rules via `agy --settings` take effect. If they do, verify confinement before enabling test commands in Gemini task mode. |
 
@@ -71,9 +71,38 @@ The skill already directs the chair to take over after a worker fails two rounds
 | Fix false self-review reports | Open | Add a regression case for a cloud author's task in a worktree followed by the same member reviewing from the main checkout with a nested review run directory. Use checkout or task-unit evidence to avoid the run-directory-only match. |
 | Define the review rule for skill changes | Partly done | The runner already supports full-skill and section comparisons and reports trigger errors and outcome lift. Add line and token counts for the skill and references. Document the local pre-PR command and expected report. Evaluate the proposed acceptance criteria of better scores, fewer tokens at the same pass rate, or added regression coverage. Retain regression cases when retiring host workarounds. |
 
+## Recommended execution order
+
+Updated from the Council backlog ranking after shipping the two Windows/shell commit-hook checkout items:
+
+| Rank | Work item | Rationale and dependencies |
+| ---: | --- | --- |
+| 1 | Recover from expired subscription logins | Detect auth failures before long runs, route around unavailable members, and resume blocked work after reauthentication. Strengthens outage evidence for #10 and #11. |
+| 2 | Fix false self-review reports | Correct worktree vs. main-checkout attribution and add its regression case before recording the eval baseline or changing task authorship. |
+| 3 | Capture the baseline for the current skill | Run the stub suite and a budgeted live subset using #2 for reliable attribution and #1 where available. Record invalid or unavailable trials. |
+| 4 | Scope eval-harness re-reviews | Make the narrow policy decision before the next follow-up review of harness changes; can proceed in parallel with #2 and #3. |
+| 5 | Reject a linked `references/` directory at release build time | Prevent silently incomplete release bundles before moving more instructions into packaged references in #14. |
+| 6 | Simplify and harden policy-gate shell parsing | Modularize the shell lexer/splitter (updating installer packaging alongside #5), preserve known checkouts across benign `if ($?)` blocks, close remaining indirect command/env edge cases, and guard `main()`. |
+| 7 | Extend the cases from real Council runs | Add sanitized regression cases for known dogfood failures and compare against the #3 baseline. |
+| 8 | Define the review rule for skill changes | Use #3 and #7 to evaluate acceptance criteria, document the pre-PR check, and add line and token counts before tuning `SKILL.md`. |
+| 9 | Let the chair take over a worker task | Close the provenance, gate author inference, and paired-cleanup gap, building on #2 while preserving review requirements. |
+| 10 | Automatically hand off an unavailable chair | Build on the manual ledger and verified readiness from #1; define headroom threshold and successor launch policy before automating transfer. |
+| 11 | Allow reduced review quorum during a member outage | Requires current outage evidence (#1) and settled takeover authorship (#9) before introducing a recorded reduced-quorum exception. |
+| 12 | Choose an invocation policy per host | Resolve model-invoked vs. user-invoked-only policy before tuning discovery cues in #13. |
+| 13 | Improve skill discovery cues | Use #3, #7, and #8 to verify discovery cues support the policy from #12 while excluding unrelated requests. |
+| 14 | Move optional skill instructions into references | Follow the packaging fix in #5, the baseline in #3, and the handoff design in #10 to avoid rework. |
+| 15 | Shorten the skill and automate repeatable steps | Use the expanded eval cases and review rule (#7, #8) to check for regressions after #13 and #14. |
+| 16 | Add an OpenRouter worker | Optional non-voting capacity after core continuity and eval work; requires per-repo Tier 2 approval, spend caps, secret exclusion, and zero-data-retention controls. |
+
+Waiting and recurring items:
+- **Enable confined test execution for Gemini workers** once Antigravity's per-session allow rules via `agy --settings` are verified and confinement is proven.
+- **Recheck Codex and Antigravity adapter flags** after each major host release before the next live run for that host.
+
 ## Shipped work relevant to this backlog
 
 - [PR #6](https://github.com/pcbender/council/pull/6) shipped user-confirmed chair handoff and reconciliation.
 - [PR #7](https://github.com/pcbender/council/pull/7) shipped the initial case suite, deterministic validators, installers for safe Markdown references, isolated stub and live runner modes, host trace parsers, and an optional subscription-backed rubric judge.
 - [PR #9](https://github.com/pcbender/council/pull/9) shipped provider quota reporting, assignment ranking, and dispatch preflight for confirmed quota exhaustion.
-- The Windows commit hook resolves literal Git Bash drive paths such as `/d/...` after `cd` so it can apply the target repository's commit gate.
+- [PR #10](https://github.com/pcbender/council/pull/10) shipped `rank backlog` consultation mode and hardened Gemini headless dispatch.
+- [PR #11](https://github.com/pcbender/council/pull/11) resolved literal Git Bash drive paths such as `/d/...` after `cd` in the Windows commit hook.
+- The hook resolves simple Bash and PowerShell assignments in checkout paths for `cd` and `git -C` (including Git Bash `/d/...` mounts on `-C`) and fails closed when the target repository cannot be determined.

@@ -36,9 +36,12 @@ class PolicyGateTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def bash(self, command):
-        hit = policy_gate.evaluate({"tool_name": "Bash", "cwd": str(self.repo),
-                                    "tool_input": {"command": command}})
+        hit = self.shell(command)
         return hit[0] if hit else "allow"
+
+    def shell(self, command, tool="Bash"):
+        return policy_gate.evaluate({"tool_name": tool, "cwd": str(self.repo),
+                                     "tool_input": {"command": command}})
 
     def edit(self, path):
         hit = policy_gate.evaluate({"tool_name": "Edit", "cwd": str(self.repo),
@@ -184,7 +187,7 @@ class PolicyGateTest(unittest.TestCase):
     def test_git_bash_drive_mount_spelling(self):
         for raw, expected in (
             ("/d", "d:/"), ("/D/", "D:/"), ("/d//work tree", "d:/work tree"),
-            ("/d/work/../repo", "/d/work/../repo"), ("/d/$repo", "/d/$repo"),
+            ("/d/work/../repo", "d:/work/../repo"), ("/d/$repo", "/d/$repo"),
             ("//d/share", "//d/share"), ("/tmp/work", "/tmp/work"), ("D:/work", "D:/work"),
         ):
             with self.subTest(path=raw):
@@ -251,9 +254,432 @@ class PolicyGateTest(unittest.TestCase):
         self.assertEqual(self.bash(f'git -C "{wt}" checkout -- .'), "allow")
 
     def test_windows_paths(self):
+        if os.name != "nt":
+            self.skipTest("Native Windows paths require a drive")
         sh(self.repo, "git", "checkout", "-q", "main")
-        win = str(self.repo).replace("/", "\\")
-        self.assertEqual(self.bash(f"git -C {win} commit -m x"), "ask")
+        hit = self.shell(f'git -C "{self.repo}\\" commit -m x', "PowerShell")
+        self.assertEqual(hit[0], "ask")
+
+    def test_shell_variables_select_the_protected_checkout(self):
+        main = Path(self.tmp.name) / "main checkout"
+        sh(self.repo, "git", "worktree", "add", "-q", str(main), "main")
+        (main / "sub").mkdir()
+        path = main.as_posix()
+        for tool, command in (
+            ("Bash", f'W="{path}"; git -C "$W" commit -m x'),
+            ("Bash", f'export W="{path}" && cd "$W" && git commit -m x'),
+            ("Bash", f'W="{path}"\ncd -- "$W" && git commit -m x'),
+            ("Bash", f'W="{path}"; cd "$W" && git commit -m x'),
+            ("Bash", f'W="{path}"; git -C "${{W}}" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W/sub" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" -C sub commit -m x'),
+            ("Bash", f'W="{path}" SUB=sub; git -C "$W" -C $SUB -C .. commit -m x'),
+            ("Bash", f'W="{path}"; git -C"$W" commit -m x'),
+            ("Bash", f'git -C"{path}" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m "<< EOF"'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m "$(date)"'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m x 2>&1 | tail -3'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m x || echo failed'),
+            ("Bash", f'cd "{path}" && git log | head && git commit -m x'),
+            ("Bash", f'cd "{path}" && git commit -m x || echo failed'),
+            ("Bash", f'cd "{path}" 2>/dev/null && git commit -m x'),
+            ("Bash", f'set -euo pipefail; W="{path}"; echo start; git -C "$W" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" diff --stat | tail -3; git -C "$W" commit -m x'),
+            ("Bash", f'W="{path}"; ls; git -C "$W" commit -m x'),
+            ("Bash", f'W="{path}"; git -C \\\n"$W" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m a \\\n -m b'),
+            ("Bash", f'cd "{path}" &>/dev/null && git commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" -c user.email="$EMAIL" commit -m x'),
+            ("PowerShell", f'$W="{path}"; & git -C $W commit -m x'),
+            ("Bash", f'cd "{path}" || exit 1; git commit -m x'),
+            ("Bash", f'cd "{path}" || return 1; git commit -m x'),
+            ("Bash", f'# commit the fix\ncd "{path}" && git commit -m x'),
+            ("Bash", f'W="{path}"; # comment\n git -C "$W" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -F - <<\'EOF\'\nmsg\nEOF'),
+            ("Bash", f'git diff --quiet && W="{path}" && git -C "$W" commit -m x'),
+            ("PowerShell", f'git status && $W="{path}" && git -C $W commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m x # trailing comment'),
+            ("Bash", rf'git status -- \"; W="{path}"; git -C "$W" commit -m x'),
+            ("PowerShell", f'$W = "{path}"; git -C $W commit -m x'),
+            ("PowerShell", f'$ErrorActionPreference = "Stop"; $W = "{path}"; Write-Host go; git -C $W commit -m x'),
+            ("PowerShell", f'Set-Location -Path "{path}"; git commit -m x'),
+            ("PowerShell", f'Set-Location -LiteralPath "{path}"; git commit -m x'),
+            ("PowerShell", f"$W='{path}'; git -C $w/sub commit -m x"),
+            ("PowerShell", f'$W = "{path}"; git -C $W commit -m x || Write-Host failed'),
+            ("PowerShell", f"$W = \"{path}\"; git -C $W commit -m @'\nit's (a fix; echo ok\n'@"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                kind, reason = self.shell(command, tool)
+                self.assertEqual(kind, "ask")
+                self.assertIn("while main is checked out", reason)
+        with patch.object(Path, "home", return_value=Path(self.tmp.name)):
+            for command in ('cd ~/"main checkout" && git commit -m x',
+                            'cd ~/main\\ checkout && git commit -m x',
+                            'git -C ~/"main checkout" commit -m x'):
+                with self.subTest(command=command):
+                    kind, reason = self.shell(command, "Bash")
+                    self.assertEqual(kind, "ask")
+                    self.assertIn("while main is checked out", reason)
+            for command in ('HOME=/elsewhere; cd ~/"main checkout" && git commit -m x',
+                            'cd "~/main checkout" && git commit -m x'):
+                with self.subTest(command=command):
+                    kind, reason = self.shell(command, "Bash")
+                    self.assertEqual(kind, "deny")
+                    self.assertIn("cannot locate repository state", reason)
+        agy_command = f'$W = "{path}"; git -C $W commit' if os.name == "nt" else (
+            f'W="{path}"; git -C "$W" commit')
+        hit = policy_gate.evaluate({"cwd": str(self.repo), "toolCall": {
+            "name": "run_command", "args": {"CommandLine": agy_command}}})
+        self.assertEqual(hit[0], "ask")
+
+    def test_shell_variables_select_and_enforce_the_reviewed_worktree(self):
+        worktree = self.repo / ".council" / "worktrees" / "variable checkout"
+        worktree.parent.mkdir(parents=True)
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "council/variable", str(worktree))
+        gate = worktree / ".council"
+        gate.mkdir()
+        (gate / "enforce-commit-gate").touch()
+        path = worktree.as_posix()
+        commands = [
+            ("Bash", f'W="{path}"; git -C "$W" commit -m x'),
+            ("Bash", f'W="{path}"; git -C "$W" commit -m "$(date)"'),
+            ("Bash", f'''W="{path}"; git -C "$W" commit -m "$(cat <<'EOF'
+don't break :( and "unmatched quotes
+EOF
+)"'''),
+            ("Bash", f"W=\"{path}\"; git -C \"$W\" commit -F - <<'EOF'\nmsg\nEOF"),
+            ("Bash", f'cd "{path}" && git diff --cached | head && git commit -m x'),
+            ("Bash", f'cd "{path}" && echo msg | git commit -F -'),
+            ("PowerShell", f'$W="{path}"; git -C $w commit -m x'),
+            ("PowerShell", f'cd "{path}"; git diff --cached | Select-Object -First 5; git commit -m x'),
+        ]
+        if os.name == "nt":
+            mount = f"/{worktree.drive[0].lower()}{path[2:]}"
+            commands.extend([
+                ("Bash", f'W="{mount}"; git -C "$W" -C . commit -m x'),
+                ("Bash", f'W="{mount}"; cd "$W" && git commit -m x'),
+                ("Bash", f'cd "{mount}" && git commit -m x 2>&1 | tail -3'),
+                ("Bash", f'git -C "{mount}" commit -m x'),
+                ("Bash", f'git -C "{mount}" commit \\\n -m x'),
+                ("Bash", f"git -C \"{mount}\" commit -F - <<'EOF'\nmsg\nEOF"),
+            ])
+
+        def assert_denied(expected):
+            for tool, command in commands:
+                with self.subTest(tool=tool, command=command, reason=expected):
+                    kind, reason = self.shell(command, tool)
+                    self.assertEqual(kind, "deny")
+                    self.assertIn(expected, reason)
+
+        assert_denied("no passing council review")
+        (gate / "approved.json").write_text(json.dumps({
+            "staged_fingerprint": council.staged_fingerprint(worktree),
+        }), encoding="utf-8")
+        for tool, command in commands:
+            with self.subTest(tool=tool, command=command):
+                self.assertIsNone(self.shell(command, tool))
+        (worktree / "a.txt").write_text("restaged\n", encoding="utf-8")
+        sh(worktree, "git", "add", "a.txt")
+        assert_denied("staged change differs")
+
+    def test_heredocs_keep_later_commands_visible_and_check_only_expanded_bodies(self):
+        message = """$(cat <<'EOF'
+don't break :(
+"unmatched double quote
+EOF
+)"""
+        hit = self.shell(f'git commit -m "{message}" && git push origin main')
+        self.assertEqual(hit[0], "ask")
+        self.assertIn("Pushing to main", hit[1])
+
+        gate = self.repo / ".council"
+        gate.mkdir()
+        (gate / "enforce-commit-gate").touch()
+        hit = self.shell(f'git status -- "{message}" && git commit -m x')
+        self.assertEqual(hit[0], "deny")
+        self.assertIn("no passing council review", hit[1])
+
+        for delimiter in ("'EOF'", '"EOF"', r"\EOF", "EOF"):
+            with self.subTest(delimiter=delimiter):
+                command = (f"cat <<-{delimiter} <<'SECOND' # comment\n"
+                           "\tdon't break :(\n\t$(git push origin main)\n\tEOF\n"
+                           '"another unmatched quote\nSECOND\n')
+                hit = self.shell(command)
+                self.assertEqual(hit[0] if hit else "allow", "ask" if delimiter == "EOF" else "allow")
+        command = """git status -- "$(cat <<EOF
+don't break :( ${W:-$(git push origin main)}
+EOF
+)" """
+        self.assertEqual(self.bash(command), "ask")
+        for command in ("git status <<EOF\nunterminated\n",
+                        'git commit -m "$(cat \'unterminated) && git push origin main'):
+            with self.subTest(command=command):
+                hit = self.shell(command)
+                self.assertEqual(hit[0], "deny")
+                self.assertIn("cannot locate repository state", hit[1])
+
+    def test_conditional_assignments_expire_after_the_and_chain(self):
+        main = Path(self.tmp.name) / "conditional main"
+        sh(self.repo, "git", "worktree", "add", "-q", str(main), "main")
+        for tool, initial, conditional, commit in (
+                ("Bash", f'W="{main.as_posix()}"', f'W="{self.repo.as_posix()}"', 'git -C "$W" commit'),
+                ("PowerShell", f'$W="{main.as_posix()}"', f'$w="{self.repo.as_posix()}"', 'git -C $W commit')):
+            for separator in (";", "\n"):
+                for op in ("&&", "&&\n", "&& # comment\n", "||", "||\n"):
+                    command = f"{initial}; git status {op}{conditional}{separator}{commit}"
+                    with self.subTest(tool=tool, command=command):
+                        hit = self.shell(command, tool)
+                        self.assertEqual(hit[0], "deny")
+                        self.assertIn("cannot locate repository state", hit[1])
+            self.assertIsNone(self.shell(f"{initial}; git status && {conditional} && {commit}", tool))
+
+    def test_unknown_checkouts_fail_closed_across_dialects(self):
+        path = self.repo.as_posix()
+        # A known cwd would permit the commit. Each unknown checkout must deny.
+        posix = [
+            "git -C ${UNSET} commit",
+            "git -C $(pwd) commit",
+            "git -C $(printf .) commit",
+            "git -C \x60pwd\x60 commit",
+            'git -C "$W/.." commit',
+            'cd "$W/.." && git commit',
+            f"W='{path}'; git -C '$W' commit",
+            rf'W="{path}"; git -C \$W commit',
+            f'W="{path}" git -C "$W" commit',
+            f'W="{path}"; W=/bad git -C "$W" commit',
+            f'W="{path}"; bash -c \'git -C "$W" commit\'',
+            f'bash -c \'W="{path}"; git -C "$W" commit\'',
+            'W="/a b"; git -C $W commit',
+            'W="/a*"; git -C $W commit',
+            f'W="{path}" | git -C "$W" commit',
+            f'W="{path}"; git -C "$W" commit &',
+            f'W="{path}"; unset W; git -C "$W" commit',
+            f'W="{path}"; false && cd "$W"; git commit',
+            f'false && cd "{path}"; git commit',
+            f'false &&\ncd "{path}"\ngit commit',
+            f'false && # comment\ncd "{path}"\ngit commit',
+            f'true || cd "{path}"; git commit',
+            f'true ||\ncd "{path}"\ngit commit',
+            f'true |\ncd "{path}"\ngit commit',
+            f'cd "{path}" && false || git commit',
+            f'cd "{path}" || echo failed; git commit',
+            f'cd "{path}" | git commit',
+            f'echo x | cd "{path}"; git commit',
+            f'((cd "{path}"); git commit)',
+            f'if false; then cd "{path}"; cd "{path}"; git commit; fi',
+            'if true; then git -C nope commit -m x; fi',
+            'while true; do git -C nope commit -m x; done',
+            '! git -C nope commit -m x',
+            'coproc git -C nope commit -m x',
+            '>log git -C nope commit -m x',
+            f'W="{path}"; cat <<EOF\n$((W=1))\nEOF\ngit -C "$W" commit',
+            f'W="{path}"; F=-v; printf $F W /other; git -C "$W" commit',
+            f'W="-C {path}"; git $W commit',
+            'git -c "$UNSET" commit',
+            'cd ~otheruser/repo && git commit',
+            f'W="{path}"; git -C "${{W:-.}}" commit',
+            f'W="{path}"; git -C "$W" commit -m "${{OTHER:=x}}"',
+            f'W="{path}"; git -C "$W" commit -m "$((W=1))"',
+            f'HOME="{path}"; git -C "$HOME" commit',
+            'git -C"$UNSET" commit',
+            'git -C "$UNSET" commit > .gitignore',
+            'git -C missing/.. commit',
+            'cd missing/.. && git commit',
+            'cd -; git commit',
+            'cd --unknown .; git commit',
+            'cd some other; git commit',
+            'cd; git commit',
+            'cd "$UNSET"; cd .; git -C . commit',
+            'git -C "$UNSET" -C . commit',
+            'cmd /c "git -C %UNSET% commit"',
+        ]
+        powershell = [
+            'git -C ${UNSET} commit',
+            'git -C $(Get-Location) commit',
+            'git -C (Get-Location) commit',
+            'git -C "$W/.." commit',
+            'cd "$W/.."; git commit',
+            f'$W="{path}"; git -C "$W.foo" commit',
+            f'$W="{path}"; git -C \x60$W commit',
+            f'$W="{path}"; git -C \'$W\' commit',
+            f'$global:W="{path}"; git -C $W commit',
+            f'$W="{path}"; pwsh -Command \'git -C "$W" commit\'',
+            f'$W="{path}"; git -C $W commit -m "$($W = \'other\')"',
+            f'$W="{path}"; git -C $W commit -m @"\n$($W = \'other\')\n"@',
+            f'$W="-C {path}"; git $W commit',
+            f'true || cd "{path}"; git commit',
+            f'true ||\ncd "{path}"\ngit commit',
+            f'false &&\ncd "{path}"\ngit commit',
+            f'Write-Output x |\ncd "{path}"\ngit commit',
+            '$r = git -C nope commit -m x',
+            f'$null = Set-Location "{path}"; git commit -m x',
+            f'$W="{path}"; Write-Output other -OutVariable W; git -C $W commit -m x',
+            f"$W = @'\n{path}\n'@; git -C $W commit -m x",
+            f'$W="{path}"; git -C"$UNSET" commit',
+        ]
+        for tool, commands in (("Bash", posix), ("PowerShell", powershell)):
+            for command in commands:
+                with self.subTest(tool=tool, command=command):
+                    kind, reason = self.shell(command, tool)
+                    self.assertEqual(kind, "deny")
+                    self.assertIn("cannot locate repository state", reason)
+        for command in (f'cd "$UNSET"; cd "{path}"; git commit',
+                        f'git -C "$UNSET" -C "{path}" commit',
+                        f'W="{path}"; cd "$UNSET"; git -C "$W" commit'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.shell(command))
+        with patch.dict(os.environ, {"UNSET": path}):
+            self.assertEqual(self.bash('git -C "$UNSET" commit'), "deny")
+
+    def test_unknown_checkout_git_decisions_and_substitution_commands(self):
+        for sub in ("reset --hard", "merge x", "push origin claude/work", "checkout main",
+                    "read-tree --reset -u HEAD", "checkout-index -a", "update-index --refresh",
+                    "sparse-checkout init", "submodule update", "bisect start", "add a.txt", "mv a.txt b.txt"):
+            hit = self.shell(f'git -C "$UNSET" {sub}')
+            self.assertEqual(hit[0], "ask")
+            self.assertIn("Cannot locate the checkout", hit[1])
+        for sub in ("status", "log", "diff", "show", "rev-parse", "fetch", "init", "clone"):
+            self.assertIsNone(self.shell(f'git -C "$UNSET" {sub}'))
+        for tool, command in (
+                ("Bash", "git diff --cached | head && git commit -m x"),
+                ("Bash", "echo msg | git commit -F -"),
+                ("Bash", "git log | head; git commit -m x"),
+                ("Bash", "echo $((1<<3))"),
+                ("Bash", "(( x = 1 << 3 ))"),
+                ("Bash", "(( (1 + 2) << 3 )) && git commit -m x"),
+                ("PowerShell", "git diff --cached | Select-Object -First 5; git commit -m x"),
+                ("PowerShell", '"msg" | git commit -F -'),
+                ("PowerShell", "Set-Content a.txt @'\nit's (a fix; git push origin main\n'@"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assertIsNone(self.shell(command, tool))
+        for tool, command in (
+                ("Bash", 'W="status"; git $W'),
+                ("Bash", 'W="commit"; git "$W" -m x'),
+                ("Bash", "if true; then git push origin main; fi"),
+                ("Bash", "(( $(git push origin main) << 1 ))"),
+                ("PowerShell", '$r = git push origin main'),
+                ("PowerShell", "Set-Content a.txt @\"\n$(git push origin main)\n\"@"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assertEqual(self.shell(command, tool)[0], "ask")
+        for command in ('git -C $(git push origin main) status',
+                        'git -C \x60git push origin main\x60 status',
+                        'git -C "${W:-$(git push origin main)}" status',
+                        'git commit -m "$(git push origin main)"',
+                        'echo $($($(bash -c "git push origin main")))',
+                        'bash -c "bash -c \'bash -c \\"bash -c echo\\" \'"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command), "ask")
+        self.assertEqual(self.bash("git checkout main && git commit"), "ask")
+        self.assertEqual(self.bash("git commit"), "allow")
+        sh(self.repo, "git", "checkout", "-q", "main")
+        self.assertEqual(self.bash("git -C. commit"), "ask")
+
+    def test_git_repository_environment_overrides_ask(self):
+        for name in policy_gate.GIT_REPO_ENV:
+            for tool, prefix in (
+                ("Bash", f'{name}=elsewhere git'),
+                ("Bash", f'export {name}=elsewhere; git'),
+                ("PowerShell", f'$env:{name.lower()} = "elsewhere"; git'),
+            ):
+                with self.subTest(tool=tool, prefix=prefix):
+                    kind, reason = self.shell(f"{prefix} commit", tool)
+                    self.assertEqual(kind, "deny")
+                    self.assertIn("cannot locate repository state", reason)
+                    kind, reason = self.shell(f"{prefix} push origin claude/work", tool)
+                    self.assertEqual(kind, "ask")
+                    self.assertIn(name, reason)
+        for tool, prefix in (
+                ("Bash", "declare -x GIT_DIR=/x; git"),
+                ("Bash", "GIT_DIR+=x git"),
+                ("Bash", "export GIT_DIR+=/x; git"),
+                ("Bash", "typeset -x GIT_WORK_TREE=/x; git"),
+                ("Bash", "local -x GIT_DIR=/x; git"),
+                ("Bash", "readonly GIT_DIR=/x; git"),
+                ("Bash", "export -p GIT_DIR=/x; git"),
+                ("Bash", "env GIT_DIR=/x git"),
+                ("Bash", "git --git-dir=/x"),
+                ("Bash", "git --work-tree /x"),
+                ("PowerShell", '${env:GIT_DIR}="/x"; git'),
+                ("PowerShell", '$env:GIT_DIR += "/x"; git'),
+                ("PowerShell", '${env:GIT_DIR} += "/x"; git'),
+                ("PowerShell", "Set-Item Env:GIT_DIR /x; git"),
+                ("PowerShell", r"si -LiteralPath Env:\GIT_DIR -Value /x; git"),
+                ("PowerShell", "New-Item Env:GIT_DIR -Value /x; git"),
+                ("PowerShell", r"ni Env:\GIT_DIR -Value /x; git"),
+        ):
+            with self.subTest(tool=tool, prefix=prefix):
+                kind, reason = self.shell(f"{prefix} commit", tool)
+                self.assertEqual(kind, "deny")
+                self.assertIn("cannot locate repository state", reason)
+                self.assertEqual(self.shell(f"{prefix} push origin claude/work", tool)[0], "ask")
+        kind, reason = self.shell('GIT_DIR=elsewhere git -C "$UNSET" commit')
+        self.assertEqual(kind, "deny")
+        self.assertIn("cannot locate repository state", reason)
+
+    def test_lexical_path_cwd_and_powershell_captures(self):
+        for tool, command in (
+                ("Bash", "(cd .council && echo '{}' > approved.json)"),
+                ("Bash", "mkdir -p .council/runs/x && cd .council/runs/x && echo '{}' > gate.json"),
+                ("Bash", 'cd "$HOME/.codex" && cat auth.json'),
+                ("PowerShell", r"cd $env:USERPROFILE\.codex; Get-Content auth.json"),
+                ("PowerShell", "mkdir .council/runs/x; cd .council/runs/x; Set-Content gate.json '{}'"),
+                ("PowerShell", "$(cd .council); Set-Content approved.json '{}'"),
+                ("PowerShell", f'$(Set-Location "{self.repo.as_posix()}"); git commit -m x'),
+                ("PowerShell", f'Write-Output (cd "{self.repo.as_posix()}"); git commit -m x'),
+                ("PowerShell", f'$x = $(cd "{self.repo.as_posix()}"); git commit -m x'),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assertEqual(self.shell(command, tool)[0], "deny")
+        self.assertEqual(self.bash('cd "$UNSET" && rm -rf .council/x'), "ask")
+
+        self.assertIsNone(self.shell("$b = git branch --show-current", "PowerShell"))
+        self.assertIsNone(self.shell("$out = git commit -m x", "PowerShell"))
+        self.assertIsNone(self.shell("bash scripts/install.sh", "Bash"))
+        self.assertIsNone(self.shell("bash scripts/pre-commit.sh && git commit -m x", "Bash"))
+        self.assertIsNone(self.shell("pwsh -File scripts/run.ps1", "PowerShell"))
+        self.assertIsNone(self.shell('git -c user.email="$EMAIL" commit -m x', "Bash"))
+        self.assertEqual(self.shell('cd "$UNSET"; $out = git commit -m x', "PowerShell")[0], "deny")
+        sh(self.repo, "git", "checkout", "-q", "main")
+        self.assertEqual(self.shell("$out = git commit -m x", "PowerShell")[0], "ask")
+        sh(self.repo, "git", "checkout", "-q", "claude/work")
+        (self.repo / ".council").mkdir()
+        (self.repo / ".council" / "enforce-commit-gate").touch()
+        kind, reason = self.shell("$out = git commit -m x", "PowerShell")
+        self.assertEqual(kind, "deny")
+        self.assertIn("no passing council review", reason)
+
+        for tool, command in (
+                ("Bash", "bash <<'EOF'\ngit commit -m x\nEOF"),
+                ("Bash", "cat <<'EOF' | bash\ngit commit -m x\nEOF"),
+                ("Bash", "bash -c \"$(cat <<'EOF'\ngit commit -m x\nEOF\n)\""),
+                ("Bash", "bash -lc 'git commit -m x'"),
+                ("Bash", "echo $'it\\'s'; git -C \"$U\" commit -m x"),
+                ("Bash", 'bash -c "echo x > $PWD/.council/approved.json"'),
+                ("Bash", 'bash -c "cat $HOME/.codex/auth.json"'),
+                ("Bash", "export X=1 > .council/approved.json"),
+                ("PowerShell", "$x = '{\"staged_fingerprint\":\"f\"}' > .council/approved.json"),
+                ("PowerShell", "<# note #>; git commit -m x"),
+                ("PowerShell", "<#\nmulti\n#>; git commit -m x"),
+                ("PowerShell", "<# unterminated; git commit -m x"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assertEqual(self.shell(command, tool)[0], "deny")
+
+        for tool, command in (
+                ("Bash", "sh -s <<EOF\ngit push --force origin main\nEOF"),
+                ("Bash", "cat <<'EOF' | bash\ngit push --force origin main\nEOF"),
+                ("Bash", "bash -c \"$(cat <<'EOF'\ngit push --force origin main\nEOF\n)\""),
+                ("Bash", "bash -lc 'git push --force origin main'"),
+                ("Bash", "export X=1 > .claude/settings.json"),
+                ("Bash", "W=a >.gitignore"),
+                ("PowerShell", "$x = '1' > .claude/settings.json"),
+                ("PowerShell", "<# note #>; git push --force origin main"),
+                ("PowerShell", "<#\nmulti\n#>; git push --force origin main"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assertEqual(self.shell(command, tool)[0], "ask")
 
     def test_commit_gate_blocks_unreviewed_variants(self):
         (self.repo / ".council").mkdir()
