@@ -57,9 +57,6 @@ and confined to a git worktree when given a task.
 - **Delegation of authority.** A tiered policy for what the chairman may do alone, what it
   must report, and what needs the user's approval, enforced by `policy_gate.py`.
 
-## Open items
+## Current backlog
 
-- Re-check `codex exec --output-last-message` and the `agy` flags (`agy --help`) when either
-  CLI has a major release; adjust `extra_args` or the adapters if they change.
-- Per-session allow rules for `agy` (`agy --settings`) did not take effect in testing. If
-  they start working, Gemini could run tests in task mode.
+Host compatibility follow-ups and other outstanding work are tracked in the [project backlog](backlog.md).

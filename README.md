@@ -1,9 +1,24 @@
-# Council — Multi-Agent Subscription Council + Local Ollama Worker
+# Council
 
-Council turns **whichever coding CLI you open** — **Antigravity (`agy`)**, **Claude Code (`claude`)**, or **Codex (`codex`)** — into the **Chairman** of a three-vendor agent council, backed by a **local Ollama worker delegate**:
+Council is a coding skill that helps you put unused subscription quota to work and get independent input on design decisions and code changes. It works inside Claude Code, Codex, or Antigravity. The agent you’re already using chairs the run and brings in the other two through their own signed-in CLIs.
 
-- **Voting Council (Cloud Subscriptions)**: The active CLI acts as Chairman and convenes the **other two** headless (`codex`, `claude`, `gemini` via `agy`) to deliberate on approaches (`consult` / `ask`) and verify changes (`review` / `gate`). Everything runs on your existing consumer subscriptions — never metered API keys.
-- **Worker Delegate (Local Ollama)**: Once the council converges on an approach, the Chairman routes well-scoped implementation tasks to a confined local **Ollama** worker (`ollama`) at zero quota cost, saving cloud dispatches for complex tasks and code review.
+## What Council adds
+
+If most of your work goes through one coding agent, its subscription can run low while your other subscriptions still have quota available. Subagents and model switches within one account draw on that account’s allowances. Council can dispatch a suitable task through a different signed-in provider. It ranks candidate assignments using reported quota for the worker and any required reviewers, so the chair can choose a route with capacity to spare.
+
+Council also brings separate judgments from Claude, Codex, and Gemini into the same decision. When you ask for a plan, the chair writes down its own proposal before reading the others, then explains where they disagree and which tradeoffs drive its recommendation. A patch passes Council’s review gate when the required reviewers approve the exact staged diff. If the diff changes, the reviewers need to look again.
+
+For implementation, workers make changes in isolated Git worktrees. Council can give well-scoped edits and unit tests to a local Ollama worker, saving subscription quota for harder changes and review.
+
+## When to use Council
+
+- **Choose an approach.** Use `council approach` for an architecture decision, migration, or wide-reaching refactor. The chair recommends a plan and waits for your approval before making changes.
+- **Get an independent review.** Use `council review` on a staged patch where a missed regression would be costly. You get findings and a recorded pass, revise, or reject verdict.
+- **Delegate implementation.** Use `council task` for a clearly scoped job, such as adding tests to an existing module. Use `council implement` when the work calls for planning, implementation, and cross-review.
+
+For routine edits and quick questions, a single-agent session is usually enough. Bringing in peers adds calls and can take longer.
+
+See the [project backlog](docs/backlog.md) for outstanding issues, feature proposals, and their status.
 
 ## Modes & How to Invoke in Each CLI
 
@@ -15,6 +30,7 @@ Each CLI uses its own skill-trigger prefix in chat:
 | Mode | Prompt (`/` in Claude, `$` in Codex, plain in `agy`) | What happens |
 | --- | --- | --- |
 | **Consult** | `council approach <problem>` | Voting council proposes plans in parallel; Chairman synthesizes an adaptive task plan + worker assignments and waits for your go-ahead |
+| **Rank backlog** | `council rank backlog <document>` | Council recommends a dependency-aware execution order and explains what can start, what is waiting, and why |
 | **Implement** | `council implement <task>` | Runs deliberation straight into worktree task execution, cross-review, gate check, and branch merge |
 | **Ask** | `council <question>` | Open design/architecture deliberation across the council |
 | **Task** | `council task <what to do>` | Dispatches a worker (`ollama`, `codex`, `claude`, or `gemini`) inside an isolated `.council/worktrees/` branch |
@@ -22,6 +38,8 @@ Each CLI uses its own skill-trigger prefix in chat:
 | **Check** | `council check` | Reports member auth, provider-reported five-hour and weekly quota, Council dispatch counts and cooldowns, and installed or warm Ollama models |
 
 Run artifacts live in `.council/runs/` and isolated task worktrees in `.council/worktrees/`. Add `.council/` to each repo's `.gitignore` (`task` mode refuses to run without it).
+
+For example, use `$council rank backlog docs/backlog.md` in Codex. You can include priorities or deadlines in the request. The chair saves the ranking in the run's `synthesis.md` and records which voting peers contributed. The source document is read-only. To request a single peer's ranking directly, use `python scripts/council.py consult --chairman codex --member claude --brief <run>/brief.md --backlog docs/backlog.md`.
 
 ## Requirements
 

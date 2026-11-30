@@ -1,11 +1,17 @@
 """agy read mode: a linked worktree also gets the main checkout as a read-only dir."""
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
@@ -52,6 +58,122 @@ class AgyReadDirsTest(unittest.TestCase):
     def test_main_checkout_adds_nothing_extra(self):
         self.assertIsNone(council.main_checkout(self.repo))
         self.assertEqual(self.dirs(self.repo), [self.repo, self.prompt.parent.resolve()])
+
+    def test_backlog_grants_only_the_run_directory(self):
+        with patch.object(council, "_run_plain") as launch:
+            launch.return_value = subprocess.CompletedProcess([], 0, "1. Fix the bug", "")
+            result = council.run_member("gemini", self.prompt, None, self.prompt.parent,
+                                        {"executable": sys.executable}, 900)
+        self.assertTrue(result.ok)
+        argv, _, cwd, timeout = launch.call_args.args
+        dirs = [argv[i + 1] for i, flag in enumerate(argv) if flag == "--add-dir"]
+        self.assertEqual(dirs, [str(self.prompt.parent)])
+        self.assertFalse(cwd.is_relative_to(self.repo))
+        self.assertEqual(timeout, 900)
+
+    def test_manifest_lists_tracked_paths_and_fits_inline_budget(self):
+        (self.repo / "untracked.txt").write_text("untracked")
+        for index in range(30):
+            (self.repo / f"tracked-long-name-{index:02}.txt").write_text("tracked")
+        sh(self.repo, "git", "add", "--all", "--", ":!untracked.txt")
+        manifest = council._gemini_file_manifest(self.repo, limit=350)
+        self.assertLessEqual(len(manifest), 350)
+        self.assertIn("a.txt", manifest)
+        self.assertIn("truncated", manifest)
+        self.assertNotIn("untracked.txt", manifest)
+
+    def test_plain_timeout_invokes_process_tree_cleanup(self):
+        argv = [sys.executable, "-c", "import time; time.sleep(10)"]
+        with patch.object(council, "_kill_tree", wraps=council._kill_tree) as cleanup:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                council._run_plain(argv, None, self.repo, 0.1)
+        cleanup.assert_called_once()
+        self.assertIsNotNone(cleanup.call_args.args[0].poll())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal semantics")
+    def test_plain_cancellation_terminates_the_separate_session(self):
+        child = ("from pathlib import Path; import time; Path('ready').touch(); "
+                 "time.sleep(1.5); Path('survived').touch()")
+        runner = ("from pathlib import Path; import council, sys; "
+                  "council._run_plain([sys.executable, '-c', sys.argv[1]], None, Path.cwd(), 10)")
+        launch = ("import sys; sys.path.insert(0, sys.argv.pop(1)); " + runner)
+        with subprocess.Popen([sys.executable, "-c", launch, str(Path(council.__file__).parent), child],
+                              cwd=self.repo) as process:
+            deadline = time.monotonic() + 5
+            try:
+                while not (self.repo / "ready").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((self.repo / "ready").exists())
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        time.sleep(1.6)
+        self.assertFalse((self.repo / "survived").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows command-line limit")
+    def test_windows_task_omits_optional_manifest_when_escaped_argv_is_too_long(self):
+        base = "Task details\n" + "\U0001f41b" * 15900
+        manifest = '\n"' + "x" * 1600 + '"\n'
+        self.prompt.write_text(base, encoding="utf-8")
+        out = self.prompt.parent / "out.md"
+        with patch.object(council, "_gemini_file_manifest", return_value=manifest):
+            argv, _ = self.adapter.build(self.prompt, self.wt, out, write=True)
+        self.assertEqual(argv[2], base)
+        self.assertTrue(council._windows_argv_fits(argv))
+        argv[2] += manifest
+        self.assertFalse(council._windows_argv_fits(argv))
+        self.prompt.write_text(base + manifest, encoding="utf-8")
+        with self.assertRaisesRegex(council.MemberUnavailable, "Windows command-line limit"):
+            self.adapter.build(self.prompt, self.wt, out, write=True)
+
+    def test_pty_retry_shares_the_plain_attempt_deadline(self):
+        plain = subprocess.CompletedProcess([], 0, "", "")
+        for finished, retry_budget in ((103.5, 6.5), (110.0, None)):
+            with self.subTest(finished=finished), patch.object(council.time, "monotonic",
+                    side_effect=(100.0, finished)), patch.object(council, "_run_plain", return_value=plain), \
+                    patch.object(council, "_run_pty", return_value=("answer", 0)) as retry:
+                result = council.run_member("gemini", self.prompt, self.repo, self.prompt.parent,
+                                            {"executable": sys.executable}, 10)
+            if retry_budget is None:
+                self.assertTrue(result.timed_out)
+                retry.assert_not_called()
+            else:
+                self.assertTrue(result.ok)
+                self.assertEqual(retry.call_args.args[-1], retry_budget)
+
+    @unittest.skipUnless(os.name == "nt", "Windows pywinpty fallback")
+    def test_windows_pty_timeout_can_interrupt_a_blocking_read(self):
+        stopped = threading.Event()
+
+        def read(_size):
+            stopped.wait(5)
+            raise EOFError
+
+        terminal = SimpleNamespace(read=read, terminate=lambda force: stopped.set())
+        argv = ["agy.exe", "--print", 'Rank this "quoted" title\nand the following item']
+        with patch.object(council, "_kill_tree") as cleanup:
+            def spawn(command, **_kwargs):
+                self.assertEqual(command, argv)
+                return terminal
+
+            winpty = SimpleNamespace(PtyProcess=SimpleNamespace(spawn=spawn))
+            with patch.dict(sys.modules, {"winpty": winpty}):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    council._run_pty(argv, self.repo, 0.1)
+        cleanup.assert_called_once_with(terminal)
+        self.assertTrue(stopped.is_set())
+
+    @unittest.skipIf(os.name == "nt", "POSIX signal semantics")
+    def test_deferred_cancellation_restores_previous_handlers(self):
+        previous = signal.getsignal(signal.SIGHUP)
+        with self.assertRaises(SystemExit) as terminated:
+            with council._member_cancel_signals():
+                signal.raise_signal(signal.SIGHUP)
+                raise OSError("spawn failed")
+        self.assertEqual(terminated.exception.code, 128 + signal.SIGHUP)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), previous)
 
     def test_write_mode_unchanged(self):
         argv, _ = self.adapter.build(self.prompt, self.wt, self.prompt.parent / "out.md", write=True)

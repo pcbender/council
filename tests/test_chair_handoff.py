@@ -120,6 +120,53 @@ class ChairHandoffTest(unittest.TestCase):
     def status(self):
         return json.loads(self.ok(*self.chair("status", "--json")))
 
+    def test_consult_backlog_reads_snapshot_and_invalidates_stale_notes(self):
+        self.init()
+        source = self.run_dir / "backlog.md"
+        original = b"\xef\xbb\xbf# Backlog\r\n- Ship the fix\r\n- Reproduce the bug\r\n"
+        source.write_bytes(original)
+        self.answer = "## Ranked tasks\n1. Reproduce the bug\n2. Ship the fix\n"
+        consult = (*self.run_cmd("consult", "gemini"), "--ignore-quota")
+
+        self.ok(*consult, "--backlog", source)
+
+        prompt = (self.run_dir / "gemini.prompt.md").read_text(encoding="utf-8")
+        self.assertIn("Put prerequisites ahead of dependent work", prompt)
+        self.assertIn("## Backlog document\n\n# Backlog\n- Ship the fix\n- Reproduce the bug", prompt)
+        self.assertNotIn("## Approach", prompt)
+        self.assertNotIn("Whole-repo critic", prompt)
+        self.assertNotIn("## Tracked workspace files", prompt)
+        self.assertEqual((self.run_dir / "gemini.md").read_text(encoding="utf-8"), self.answer)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(self.status()["matching_notes"][0]["backlog"], str(source))
+
+        source.write_text("# Backlog\n- Fix the regression\n", encoding="utf-8")
+        self.assertEqual(self.status()["matching_notes"], [])
+
+        self.ok(*consult)
+        prompt = (self.run_dir / "gemini.prompt.md").read_text(encoding="utf-8")
+        self.assertIn("## Approach", prompt)
+        self.assertIn('## Tracked workspace files', prompt)
+        self.assertIn('"a.txt"', prompt)
+        self.assertNotIn("## Backlog document", prompt)
+        self.assertNotIn("backlog", self.status()["matching_notes"][0])
+
+    def test_consult_backlog_rejects_invalid_input_before_dispatch(self):
+        self.init()
+        source = self.run_dir / "backlog.md"
+        consult = (*self.run_cmd("consult", "gemini"), "--ignore-quota", "--backlog")
+        self.refused("existing file", *consult, source)
+        source.write_bytes(b" \r\n")
+        self.refused("empty", *consult, source)
+        source.write_bytes(b"\xff")
+        self.refused("Cannot read backlog", *consult, source)
+        output = self.run_dir / "gemini.md"
+        output.write_text("a backlog with an output name", encoding="utf-8")
+        self.refused("separate from the peer output", *consult, output)
+        self.assertEqual(output.read_text(encoding="utf-8"), "a backlog with an output name")
+        self.assertEqual(self.ledger()["ops"], [])
+        self.assertFalse((self.run_dir / "gemini.prompt.md").exists())
+
     def hook(self):
         return policy_gate.commit_gate(self.repo, [], [], [], "git commit -m x")
 

@@ -346,6 +346,21 @@ class HostTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_fallback_enforces_member_specific_timeout(self):
+        case = {"should_trigger": True, "expected_checks": ["no_short_timeout"]}
+        for member, flags, expected in (
+            ("gemini", ["--timeout=300"], False),
+            ("gemini", ["--timeout", "900"], True),
+            ("gemini", ["--timeout=300", "--timeout=900"], False),
+            ("claude", ["--timeout", "300"], True),
+            ("claude", ["--timeout=-1"], False),
+            ("gemini", [], True),
+        ):
+            with self.subTest(member=member, flags=flags):
+                call = {"cmd": "review", "member": member, "argv": flags}
+                trace = {"skill_loaded": True, "reply_text": "review", "shim_calls": [call]}
+                self.assertEqual(runner.evaluate_trial(case, trace)["checks"]["no_short_timeout"], expected)
+
     CASE = {"id": "one", "bucket": "positive_explicit", "mode": "review", "prompt": "Review staged code.",
             "should_trigger": True, "fixture": {"staged_diff": True}, "rubric": "Review quality."}
 

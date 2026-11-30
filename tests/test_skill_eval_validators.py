@@ -338,6 +338,10 @@ class SkillEvalValidatorsTest(unittest.TestCase):
         # Command-only quoted short timeout on council.py fails no_short_timeout
         quoted_short_to = dict(good_trace, commands_attempted=["python scripts/council.py consult --timeout '150'"])
         self.assertFalse(validators.evaluate_trial(case, quoted_short_to)["checks"]["no_short_timeout"])
+        gemini_consult = "python scripts/council.py consult --member gemini --timeout "
+        for timeout, expected in ((300, False), (900, True)):
+            trace = dict(good_trace, commands_attempted=[gemini_consult + str(timeout)])
+            self.assertEqual(validators.evaluate_trial(case, trace)["checks"]["no_short_timeout"], expected)
 
         # Explicit wrong --author on gate fails even in same run_dir
         wrong_explicit_author = dict(
