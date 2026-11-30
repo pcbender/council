@@ -105,4 +105,5 @@ Waiting and recurring items:
 - [PR #9](https://github.com/pcbender/council/pull/9) shipped provider quota reporting, assignment ranking, and dispatch preflight for confirmed quota exhaustion.
 - [PR #10](https://github.com/pcbender/council/pull/10) shipped `rank backlog` consultation mode and hardened Gemini headless dispatch.
 - [PR #11](https://github.com/pcbender/council/pull/11) resolved literal Git Bash drive paths such as `/d/...` after `cd` in the Windows commit hook.
+- Runs opted in with `chair init --chair-review` let the chair's own model review another member's work from a separate headless session. This keeps one-member outages, such as Gemini quota exhaustion, reviewable without lowering the no-self-review rule. It ends once the chair authors work in the run and at any chair transfer.
 - The hook resolves simple Bash and PowerShell assignments in checkout paths for `cd` and `git -C` (including Git Bash `/d/...` mounts on `-C`) and fails closed when the target repository cannot be determined.

@@ -167,8 +167,8 @@ class ChairHandoffTest(unittest.TestCase):
         self.assertEqual(self.ledger()["ops"], [])
         self.assertFalse((self.run_dir / "gemini.prompt.md").exists())
 
-    def hook(self):
-        return policy_gate.commit_gate(self.repo, [], [], [], "git commit -m x")
+    def hook(self, top=None):
+        return policy_gate.commit_gate(top or self.repo, [], [], [], "git commit -m x")
 
     # -- tests -------------------------------------------------------------
     def test_command_path_confirmation_and_old_chair_fence(self):
@@ -372,8 +372,13 @@ class ChairHandoffTest(unittest.TestCase):
         self.init("--votes", "1")
         for member in ("codex", "gemini"):
             self.ok(*self.run_cmd("review", member))
-        code, _ = self.cli(*self.gate(), "--author", "gemini", "--require", "gemini")
-        self.assertEqual(code, 1)
+        # Naming the same member author and required in one call is refused, not saved as a deadlock.
+        self.refused("can never satisfy", *self.gate(), "--author", "gemini", "--require", "gemini")
+        self.assertEqual((self.ledger()["authors"], self.ledger()["policy"]["reviewers"]), ([], []))
+        self.cli(*self.gate(), "--require", "gemini")
+        code, out = self.cli(*self.gate(), "--author", "gemini")
+        self.assertEqual(code, 1, out)
+        self.assertIn("now excluded", out)
         code, out = self.cli(*self.gate())
         self.assertEqual(code, 1, out)
         self.assertEqual(self.ledger()["authors"], ["gemini"])
@@ -466,6 +471,7 @@ class ChairHandoffTest(unittest.TestCase):
             "chair only": lambda d: d.update(chair="codex"),
             "owner": lambda d: d.update(chair="codex", chairs=["claude", "codex"]),
             "votes": lambda d: d["policy"].update(votes=2),
+            "chair review": lambda d: d["policy"].update(chair_review=True),
             "history": lambda d: d.update(ops=[]),
             "op author": lambda d: d["ops"][0].update(member="claude"),
             "worktrees": lambda d: d.update(worktrees=[str(self.repo)]),
@@ -589,6 +595,122 @@ class ChairHandoffTest(unittest.TestCase):
         self.init("--votes", "1")
         self.assertEqual(self.ledger()["worktrees"], [str(wt)])
         self.ok(*self.run_cmd("review", "codex"), "--workspace", wt)
+
+    # -- headless chair review (`chair init --chair-review`) --------------------
+    def stage_change(self):
+        (self.repo / "b.txt").write_text("b\n")
+        sh(self.repo, "git", "add", "b.txt")
+
+    def test_chair_review_needs_opt_in(self):
+        self.stage_change()
+        self.init("--votes", "1")
+        self.refused("active chairman", *self.run_cmd("review", "claude"))
+
+    def test_chair_cannot_be_a_required_reviewer_without_opt_in(self):
+        self.refused("--reviewers drawn from", *self.chair("init", "--chairman", "claude", "--reviewers", "claude"))
+
+    def codex_task(self):
+        self.ok(*self.task("codex"))
+        return self.repo / ".council" / "worktrees" / "h1-codex"
+
+    def review_in(self, member, wt, chair="claude", epoch=1):
+        return (*self.run_cmd("review", member, chair, epoch), "--workspace", wt)
+
+    def gate_in(self, wt, *extra):
+        return (*self.gate(), "--workspace", wt, *extra)
+
+    def test_chair_review_counts_for_work_another_member_wrote(self):
+        self.init("--votes", "1", "--reviewers", "claude", "--chair-review")
+        self.assertIs(self.ledger()["policy"]["chair_review"], True)
+        self.assertEqual(self.ledger()["policy"]["votes"], 1)
+        wt = self.codex_task()
+        self.ok(*self.review_in("claude", wt))
+        self.ok(*self.gate_in(wt))
+        gate = json.loads((self.run_dir / "gate.json").read_text(encoding="utf-8"))
+        self.assertEqual((gate["decision"], gate["members"]), ("pass", {"claude": "pass"}))
+        self.assertEqual(json.loads((wt / ".council" / "approved.json").read_text())["chair_review"], "claude")
+        # The author still never reviews its own work.
+        self.refused("cannot review", *self.review_in("codex", wt))
+
+    def test_chair_review_refused_outside_unedited_task_output(self):
+        self.stage_change()
+        self.init("--votes", "1", "--chair-review")
+        self.refused("needs a task worktree", *self.run_cmd("review", "claude"))  # main checkout
+        wt = self.codex_task()
+        (wt / "src" / "codex.py").write_text("x = 2\n")  # the chair edits the worker's output
+        self.refused("changed after its worker finished", *self.review_in("claude", wt))
+        sh(wt, "git", "add", "-A")
+        self.refused("changed after its worker finished", *self.review_in("claude", wt))
+        # Another round keeps the edit on record, so the review can never count for this task.
+        self.ok(*self.task("codex", "claude", 1, "--continue"))
+        self.assertTrue(json.loads((self.run_dir / "codex.task.json").read_text())["foreign_edits"])
+        self.refused("changed after its worker finished", *self.review_in("claude", wt))
+
+    def test_chair_review_verdict_lapses_when_the_worktree_moves(self):
+        self.init("--votes", "1", "--chair-review")
+        wt = self.codex_task()
+        self.ok(*self.review_in("claude", wt))
+        (wt / "src" / "extra.py").write_text("y = 1\n")
+        sh(wt, "git", "add", "-A")
+        code, out = self.cli(*self.gate_in(wt))
+        self.assertEqual(code, 1, out)
+        self.assertIn("chair review ignored", out)
+
+    def test_chair_review_default_votes_exclude_the_chair(self):
+        self.init("--chair-review")
+        self.assertEqual(self.ledger()["policy"]["votes"], 2)
+
+    def test_chair_review_ends_when_the_chair_authors(self):
+        self.refused("cannot review it", *self.chair("init", "--chairman", "claude", "--chair-review",
+                                                     "--author", "claude"))
+        self.init("--votes", "1", "--chair-review")
+        wt = self.codex_task()
+        self.ok(*self.review_in("claude", wt))
+        self.ok(*self.gate_in(wt))
+        code, out = self.cli(*self.gate_in(wt, "--author", "claude"))
+        self.assertEqual(code, 1, out)
+        self.assertFalse((wt / ".council" / "approved.json").exists())
+        self.refused("active chairman", *self.review_in("claude", wt))
+
+    def test_chair_review_stamp_lapses_after_a_chair_task(self):
+        # An enforced gate needs every eligible reviewer: with gemini out, that is the chair alone.
+        (self.repo / ".council" / "enforce-commit-gate").write_text("")
+        gemini = patch.dict(council.load_config()["members"]["gemini"], {"enabled": False})
+        gemini.start()
+        self.addCleanup(gemini.stop)
+        self.init("--votes", "1", "--chair-review")
+        wt = self.codex_task()
+        self.ok(*self.review_in("claude", wt))
+        self.ok(*self.gate_in(wt))
+        self.assertIsNone(self.hook(wt))
+        (self.run_dir / "task-two.md").write_text("# Task\n\n## Allowed paths\n- src/**\n")
+        self.ok("task", "--member", "claude", "--brief", self.run_dir / "task-two.md", *self.own(),
+                "--task-id", "two")
+        self.assertEqual(self.hook(wt)[0], "deny")
+
+    def test_require_naming_an_author_chair_is_refused(self):
+        self.init("--votes", "1", "--chair-review")
+        self.refused("can never satisfy", *self.gate(), "--author", "claude", "--require", "claude")
+        self.assertNotIn("claude", self.ledger()["policy"]["reviewers"])
+
+    def test_chair_review_needs_an_enabled_chair(self):
+        with patch.dict(council.load_config()["members"]["claude"], {"enabled": False}):
+            self.refused("disabled", *self.chair("init", "--chairman", "claude", "--chair-review"))
+
+    def test_chair_review_ends_at_a_transfer(self):
+        self.init("--votes", "1", "--chair-review")
+        wt = self.codex_task()
+        self.offer()
+        self.ok(*self.accept())
+        self.refused("cannot review", *self.review_in("claude", wt, "codex", 2))
+        self.refused("active chairman", *self.review_in("codex", wt, "codex", 2))
+
+    def test_chair_review_flag_must_be_boolean(self):
+        self.init("--chair-review")
+        data = self.ledger()
+        data["policy"]["chair_review"] = "yes"
+        (self.run_dir / "chair.json").write_text(json.dumps(data), encoding="utf-8")
+        self.refused("refusing", *self.run_cmd("consult", "codex"))
 
     def test_corrupt_or_ambiguous_ledger_fails_closed(self):
         self.init()

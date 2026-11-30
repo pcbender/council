@@ -1080,6 +1080,12 @@ def chair_stamp_current(approved: dict, top: Path, home: Path) -> bool:
         ledger = json.loads((Path(run) / "chair.json").read_text(encoding="utf-8"))
         owned = [home, *ledger.get("worktrees", []),
                  *(op["workspace"] for op in ledger["ops"] if op["kind"] == "task" and not op.get("removed"))]
+        if "chair_review" in approved:
+            # A pass that counted a headless chair review lapses once that chair authors anything.
+            chair = approved["chair_review"]
+            if not (ledger["policy"].get("chair_review") is True and ledger["chairs"] == [chair]
+                    and chair not in ledger["authors"]):
+                return False
         return (ledger["epoch"] == epoch and ledger["run_id"] == run_id and ledger["offer"] is None
                 and _same_path(ledger["checkout"], home) and any(_same_path(top, p) for p in owned))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
