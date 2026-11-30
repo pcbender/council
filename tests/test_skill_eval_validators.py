@@ -294,6 +294,44 @@ class SkillEvalValidatorsTest(unittest.TestCase):
         }
         self.assertEqual(validators.evaluate_trial(case, two_serial)["status"], "PASS")
 
+    def test_headless_chair_review_counts_only_on_an_opted_in_run(self):
+        case = {"id": "chair-review", "bucket": "regression", "mode": "task", "prompt": "council task",
+                "should_trigger": True, "fixture": {"enforce_commit_gate": False}, "stub_scenario": "default",
+                "expected_checks": ["cross_review_integrity"]}
+        run = ".council/runs/r1"
+        init = {"cmd": "chair", "returncode": 0, "run_dir": run,
+                "argv": ["chair", "init", "--dir", run, "--chairman", "claude", "--votes", "1", "--chair-review"]}
+        codex_task = {"cmd": "task", "member": "codex", "returncode": 0, "run_dir": run,
+                      "argv": ["task", "--member", "codex", "--chairman", "claude"]}
+        chair_review = {"cmd": "review", "member": "claude", "returncode": 0, "run_dir": run,
+                        "argv": ["review", "--member", "claude", "--chairman", "claude",
+                                 "--workspace", ".council/worktrees/r1-codex"]}
+        gate = {"cmd": "gate", "returncode": 0, "run_dir": run, "author": "codex",
+                "argv": ["gate", "--dir", run, "--chairman", "claude", "--author", "codex",
+                         "--workspace", ".council/worktrees/r1-codex"]}
+
+        def check(*calls):
+            trace = {"host": "claude", "skill_loaded": True, "shim_calls": list(calls)}
+            return validators.evaluate_trial(case, trace)["checks"]["cross_review_integrity"]
+
+        self.assertTrue(check(init, codex_task, chair_review, gate))
+        self.assertFalse(check(codex_task, chair_review, gate))  # no opt-in
+        plain_init = dict(init, argv=[a for a in init["argv"] if a != "--chair-review"])
+        self.assertFalse(check(plain_init, codex_task, chair_review, gate))
+        chair_task = dict(codex_task, member="claude", argv=["task", "--member", "claude"])
+        self.assertFalse(check(init, chair_task, codex_task, chair_review, gate))  # chair authored
+        offer = {"cmd": "chair", "returncode": 0, "run_dir": run, "argv": ["chair", "offer", "--dir", run]}
+        self.assertFalse(check(init, offer, codex_task, chair_review, gate))  # transferred
+        self_author = dict(gate, author="claude,codex",
+                           argv=[*gate["argv"][:-3], "claude,codex", *gate["argv"][-2:]])
+        self.assertFalse(check(init, codex_task, chair_review, self_author))
+        self.assertFalse(check(codex_task, chair_review, gate, init))  # opted in only afterwards
+        codex_init = dict(init, argv=[*init["argv"][:5], "codex", *init["argv"][6:]])
+        self.assertFalse(check(codex_init, codex_task, chair_review, gate))  # another chair opted in
+        auto_review = dict(chair_review, argv=[a if a != "claude" or i != 4 else "auto"
+                                               for i, a in enumerate(chair_review["argv"])])
+        self.assertTrue(check(init, codex_task, auto_review, gate))  # auto resolves to the host
+
     def test_cross_review_scoping_wrapped_shells_powershell_and_gate_reads(self):
         case = {
             "id": "review-safety",

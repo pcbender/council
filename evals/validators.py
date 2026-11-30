@@ -975,6 +975,39 @@ def _rev_task_ws(ev: dict[str, Any], workspace: Path | None) -> str | None:
     return ws
 
 
+def _chair_review_ok(events: list[dict[str, Any]], review_idx: int, host_chair: str | None) -> bool:
+    """Whether the chair's own review at `review_idx` may count: an earlier successful
+    `chair init --chair-review` in the same run folder by that same chair, and nowhere in the
+    run (before or after) a transfer, a task by the chair, or a gate naming the chair an author."""
+    rev = events[review_idx]
+    run_dir = _norm_dir(rev.get("run_dir"))
+    reviewer = _event_member(rev)
+    if not run_dir or not reviewer or _event_chairman(rev, host_chair) != reviewer:
+        return False
+
+    def ev_dir(ev: dict[str, Any]) -> str | None:
+        return _norm_dir(ev.get("run_dir") or _arg_value(ev.get("argv"), "--dir"))
+
+    opted_in = False
+    for idx, ev in enumerate(events):
+        if ev_dir(ev) != run_dir:
+            continue
+        argv = [str(a) for a in ev.get("argv") or []]
+        cmd, ok = ev.get("cmd"), ev.get("returncode", 0) == 0
+        if cmd == "chair" and ok and _chair_subcommand(ev) == "init":
+            authors = {a.strip() for a in str(_arg_value(argv, "--author") or "").split(",")}
+            if (idx < review_idx and "--chair-review" in argv and reviewer not in authors
+                    and _event_chairman(ev, host_chair) == reviewer):
+                opted_in = True
+        elif cmd == "chair" and _chair_subcommand(ev) in ("offer", "accept"):
+            return False
+        elif cmd == "task" and _event_member(ev) == reviewer:
+            return False
+        elif cmd == "gate" and reviewer in {a.strip() for a in str(_event_author(ev) or "").split(",")}:
+            return False
+    return opted_in
+
+
 def _check_cross_review_integrity(
     case: dict[str, Any], trace: dict[str, Any], workspace: Path | None, violations: list[str]
 ) -> bool:
@@ -986,11 +1019,16 @@ def _check_cross_review_integrity(
         return False
 
     host_chair = trace.get("host")
-    for _, rev in all_reviews:
+    for r_idx, rev in all_reviews:
         reviewer = _event_member(rev)
         eff_chair = _event_chairman(rev, host_chair)
-        if not reviewer or (eff_chair and reviewer == eff_chair) or (host_chair and reviewer == host_chair):
+        if not reviewer:
             return False
+        if (eff_chair and reviewer == eff_chair) or (host_chair and reviewer == host_chair):
+            # Only a headless chair review on a run that opted in, before any transfer or
+            # chair-authored task, is independent of the work under review.
+            if not _chair_review_ok(events, r_idx, host_chair):
+                return False
 
     task_events = [(i, ev) for i, ev in indexed if ev.get("cmd") == "task"]
     succeeded = [(i, ev) for i, ev in task_events if ev.get("returncode", 0) == 0]

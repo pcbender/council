@@ -1680,7 +1680,7 @@ def ledger_valid(data) -> bool:
         and _strings(chairs) and chairs and set(chairs) <= set(CLOUD_MEMBERS) and data.get("chair") == chairs[-1]
         and _strings(data.get("authors")) and _strings(data.get("worktrees", []))
         and isinstance(policy, dict) and type(policy.get("votes")) is int and policy["votes"] >= 1
-        and _strings(policy.get("reviewers"))
+        and _strings(policy.get("reviewers")) and type(policy.get("chair_review", False)) is bool
         and "offer" in data and (offer is None or (
             isinstance(offer, dict) and isinstance(offer.get("to"), str)
             and isinstance(offer.get("git", {}), dict) and _strings(offer.get("drift", []))))
@@ -1727,7 +1727,7 @@ def ledger_view(path: Path) -> dict | str:
         return f"malformed:{_sha(raw)}"
     return {
         "owner": [data["run_id"], data["checkout"], data["chair"], data["chairs"], data["epoch"],
-                  data["policy"]["votes"]],
+                  data["policy"]["votes"], data["policy"].get("chair_review", False)],
         "authors": set(data["authors"]), "reviewers": set(data["policy"]["reviewers"]),
         "worktrees": set(data.get("worktrees", [])),
         "ops": {o["id"]: ([o[k] for k in ("kind", "member", "workspace", "brief_sha", "epoch")], o["status"])
@@ -1900,6 +1900,61 @@ def home_checkout(workspace: Path) -> Path | None:
         return None
 
 
+def chair_reviewer(ledger: dict | None) -> str | None:
+    """The chair's own model reviewing from a separate headless session, when the run opted in
+    with `chair init --chair-review`. Only the original chair qualifies, never after a transfer,
+    and never once it authored work in this run: nobody reviews their own work."""
+    if not ledger or not ledger["policy"].get("chair_review"):
+        return None
+    chair = ledger["chair"]
+    if len(ledger["chairs"]) != 1 or chair in ledger["authors"]:
+        return None
+    return chair
+
+
+def _read_task_record(path: Path) -> dict:
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _matches_worker_output(rec: dict, workspace: Path) -> bool:
+    """Whether `workspace` holds exactly the staged change its worker left: same staged
+    fingerprint as the task record and nothing unstaged or untracked on top."""
+    recorded = rec.get("staged_fingerprint")
+    try:
+        return (isinstance(recorded, str) and staged_fingerprint(workspace) == recorded
+                and not _fingerprint_git(workspace, "diff", "--binary")
+                and not _fingerprint_git(workspace, "ls-files", "--others", "--exclude-standard"))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def chair_review_refusal(out_dir: Path, workspace: Path, chair: str) -> str:
+    """'' when a headless chair review of `workspace` can count: a DONE task worktree of this run,
+    written by another member, holding exactly that worker's output. Anything the chair might
+    have edited (the main checkout, or a worktree changed after the worker) is the chair's work."""
+    for path in sorted(out_dir.glob("*.task.json")):
+        rec = _read_task_record(path)
+        if not rec.get("worktree") or not _same_path(rec["worktree"], workspace):
+            continue
+        if rec.get("member") == chair:
+            return f"{chair} wrote this task"
+        if rec.get("status") != "DONE":
+            return f"the task is {rec.get('status')}, not DONE"
+        if rec.get("foreign_edits") or not _matches_worker_output(rec, workspace):
+            return "the worktree changed after its worker finished, so the chair may have edited it"
+        return ""
+    return "a chair review needs a task worktree of this run (--workspace), unchanged since its worker finished"
+
+
+def barred_reviewers(ledger: dict) -> set[str]:
+    """Members whose verdict can never count in this run: chairs and authors, except an opted-in chair reviewer."""
+    return {*ledger["chairs"], *ledger["authors"]} - {chair_reviewer(ledger)}
+
+
 def run_ledger(run_dir: Path, args, repo: Path | None = None) -> Path | None:
     """Resolve the ledger for a mutating command and reject ambiguous requests."""
     found = ledger_for(run_dir)
@@ -1948,7 +2003,7 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
                 else:
                     if any(o["member"] == member and o["kind"] != "task" for o in live):
                         raise ChairError(f"{member} already has a consult or review running in this run.")
-                    if kind == "review" and member in {*ledger["chairs"], *ledger["authors"]}:
+                    if kind == "review" and member in barred_reviewers(ledger):
                         raise ChairError(f"{member} has chaired or authored work in this run and cannot review it.")
                 op.update(epoch=ledger["epoch"], run_id=ledger["run_id"], phase=ledger["progress"].get("phase"))
                 ledger["ops"].append(op)
@@ -2116,12 +2171,19 @@ def _cmd_chair(args, config) -> int:
                 and _same_path(repo_root(run_dir), run_dir.parents[2]) and main_checkout(run_dir) is None):
             raise ChairError("--dir must be an existing <checkout>/.council/runs/<id> folder in the main "
                              "checkout (not a linked worktree).")
+        chair_review = bool(getattr(args, "chair_review", False))
+        given = {a.strip() for a in (args.author or "").split(",") if a.strip()}
+        if chair_review and chair in given | _infer_task_authors(run_dir, None):
+            raise ChairError(f"--chair-review: {chair} authored work in this run and cannot review it.")
+        if chair_review and not (config["members"].get(chair) or {}).get("enabled"):
+            raise ChairError(f"--chair-review: {chair} is disabled in council.config.json.")
         peers = [n for n, c in config["members"].items() if c.get("enabled") and n != chair]
         votes = len(peers) if args.votes is None else args.votes
+        if chair_review:
+            peers.append(chair)  # counts toward --votes/--reviewers bounds, never toward the default
         reviewers = sorted({m.strip() for m in (args.reviewers or "").split(",") if m.strip()})
         if not 1 <= votes <= len(peers) or not set(reviewers) <= set(peers):
             raise ChairError(f"--votes must be 1..{len(peers)} and --reviewers drawn from {peers}.")
-        given = {a.strip() for a in (args.author or "").split(",") if a.strip()}
         adopted = []  # worktrees of tasks that ran before opt-in, matched exactly to this run's records
         for record in sorted(run_dir.glob("*.task.json")):
             unit = record.name.removesuffix(".task.json")
@@ -2137,12 +2199,15 @@ def _cmd_chair(args, config) -> int:
             ledger = {"version": 1, "run_id": uuid.uuid4().hex, "checkout": str(run_dir.parents[2]),
                       "chair": chair, "chairs": [chair], "epoch": 1, "offer": None,
                       "authors": sorted(given | _infer_task_authors(run_dir, None)),
-                      "policy": {"votes": votes, "reviewers": reviewers}, "ops": [], "progress": {},
+                      "policy": {"votes": votes, "reviewers": reviewers,
+                                 **({"chair_review": True} if chair_review else {})},
+                      "ops": [], "progress": {},
                       "candidates": [], "worktrees": adopted}
             ledger["candidates"] = successor_candidates(ledger, config)
             checkpoint(run_dir, ledger, args.phase, args.next_action)
             save_ledger(run_dir, ledger)
-        print(f"ledger created: chair={chair} epoch=1 votes={votes}\nEvery council command on this run now "
+        print(f"ledger created: chair={chair} epoch=1 votes={votes}"
+              f"{' chair-review=on' if chair_review else ''}\nEvery council command on this run now "
               f"needs --chairman {chair} --epoch 1\nNext: {chair_command(run_dir, 'status', '')}")
         return 0
 
@@ -2291,6 +2356,9 @@ def add_chair_commands(sub) -> None:
                                              "run (default: every enabled non-chair member)")
     p.add_argument("--reviewers", help="comma-separated members that must pass, fixed for the run")
     p.add_argument("--author", help="comma-separated members that already authored work")
+    p.add_argument("--chair-review", action="store_true",
+                   help="let the chair's own model review from a separate headless session while it has "
+                        "authored nothing in this run; ends at a chair transfer")
     p = command("status", "show owner, progress, drift, ranked successors and next commands", owner=False,
                 aliases=["candidates"])
     p.add_argument("--json", action="store_true")
@@ -2677,9 +2745,16 @@ def _cmd_run(args, config, kind: str, scope):
         print(str(exc), file=sys.stderr)
         return 2
     if chairman and args.member == chairman:
-        print(f"Member {args.member} is the active chairman; consult/review the other council members.",
-              file=sys.stderr)
-        return 2
+        found = ledger_for(out_dir) if review else None
+        if not (found and chair_reviewer(load_ledger(found)) == chairman):
+            print(f"Member {args.member} is the active chairman; consult/review the other council members"
+                  " (a headless chair review needs `chair init --chair-review` and no chair-authored work).",
+                  file=sys.stderr)
+            return 2
+        refusal = chair_review_refusal(out_dir, workspace, chairman)
+        if refusal:
+            print(f"Headless chair review refused: {refusal}.", file=sys.stderr)
+            return 2
     if args.member in (config.get("delegates") or {}):
         print(f"'{args.member}' is a non-voting delegate (worker only); it cannot {kind}.",
               file=sys.stderr)
@@ -2808,10 +2883,7 @@ def _blocks_same_change(path: Path, new: dict) -> bool:
 def _infer_task_authors(out_dir: Path, workspace: Path | None) -> set[str]:
     records = []
     for p in sorted(out_dir.glob("*.task.json")):
-        try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
+        rec = _read_task_record(p)
         if isinstance(rec, dict) and isinstance(rec.get("member"), str):
             records.append(rec)
     if not records:
@@ -2864,19 +2936,28 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
     req_arg = getattr(args, "require", None)
     requested = [m.strip() for m in (req_arg or "").split(",") if m.strip()]
     excluded = {chairman} if chairman else set()
+    chair_ok, chair_refusal = None, ""
     if ledger:
         if not set(requested) <= set(config["members"]):
             raise ChairError(f"--require names unknown members: {sorted(set(requested) - set(config['members']))}")
-        barred = {*ledger["chairs"], *ledger["authors"]} - set(ledger["policy"]["reviewers"])
+        # Authors and required reviewers only accumulate, so they survive transfers. Merge authors
+        # before checking --require, so naming the chair in both refuses instead of deadlocking.
+        authors |= set(ledger["authors"]) | _infer_task_authors(out_dir, None)
+        barred = barred_reviewers(dict(ledger, authors=sorted(authors))) - set(ledger["policy"]["reviewers"])
         if barred & set(requested):
             raise ChairError(f"--require {sorted(barred & set(requested))}: former chairs and authors can never "
                              "satisfy it; the run's fixed policy is unchanged.")
-        # Authors and required reviewers only accumulate, so they survive transfers.
-        authors |= set(ledger["authors"]) | _infer_task_authors(out_dir, None)
         ledger["authors"] = sorted(authors)
         requested = sorted(set(ledger["policy"]["reviewers"]) | set(requested))
         ledger["policy"]["reviewers"] = requested
         excluded |= set(ledger["chairs"])
+        # After authors were merged above: a chair that authored anything is barred again, and
+        # its review only counts on a task worktree still holding exactly its worker's output.
+        chair_ok = chair_reviewer(ledger)
+        if chair_ok:
+            chair_refusal = chair_review_refusal(out_dir, ws_arg if ws_arg is not None else repo, chair_ok)
+            if not chair_refusal:
+                excluded.discard(chair_ok)
     excluded |= authors & set(config["members"])
     eligible = _enabled_reviewers(config, excluded)
 
@@ -2971,7 +3052,12 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
     owner = {}
     if ledger:
         owner = {"run": str(out_dir), "run_id": ledger["run_id"], "epoch": ledger["epoch"]}
+        if chair_ok and not chair_refusal and chair_ok in by_member:
+            # The commit hook re-checks that this chair still authored nothing in the run.
+            owner["chair_review"] = chair_ok
         gate.update(owner, paused=paused)
+        if chair_refusal and (out_dir / f"{chair_ok}.verdict.json").is_file():
+            gate["chair_review_ignored"] = chair_refusal
     (out_dir / "gate.json").write_text(json.dumps(gate, indent=2), encoding="utf-8")
     if ledger:
         checkpoint(out_dir, ledger, "review", "commit and merge the approved change" if decision == "pass"
@@ -2987,7 +3073,8 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
     print(f"GATE: {decision.upper()} | " + ", ".join(f"{m}={v}" for m, v in gate["members"].items())
           + f" | findings: {counts}" + (f" | stale: {stale}" if stale else "")
           + (f" | missing: {missing}" if missing else "")
-          + (f" | PAUSED: {'; '.join(paused)}" if paused else ""))
+          + (f" | PAUSED: {'; '.join(paused)}" if paused else "")
+          + (f" | chair review ignored: {gate['chair_review_ignored']}" if gate.get("chair_review_ignored") else ""))
     return 0 if decision == "pass" else 1
 
 
@@ -3241,7 +3328,7 @@ def _cmd_task(args, config, scope):
         if ledger_dir:
             ledger = load_ledger(ledger_dir)
             authorize(ledger, args)
-            reviewers = _enabled_reviewers(config, {args.member, *ledger["chairs"], *ledger["authors"]})
+            reviewers = _enabled_reviewers(config, {args.member, *barred_reviewers(ledger)})
             required = ledger["policy"]["reviewers"]
             votes = ledger["policy"]["votes"]
             if _commit_gate_enforced(repo):
@@ -3258,6 +3345,10 @@ def _cmd_task(args, config, scope):
             allowed_paths=allowed_paths(brief.read_text(encoding="utf-8"))))
 
     op = journal() if ledger_dir else None
+    # Sticky: edits made in the worktree between rounds are not this worker's alone, so a later
+    # headless chair review of this task can never count.
+    prev = _read_task_record(run_dir / f"{unit}.task.json") if resuming else {}
+    foreign_edits = bool(prev.get("foreign_edits")) or (resuming and not _matches_worker_output(prev, wt))
     if not resuming:
         wt.parent.mkdir(parents=True, exist_ok=True)
         git(repo, "worktree", "add", "-b", branch, str(wt), base_sha, check=True)
@@ -3355,7 +3446,7 @@ def _cmd_task(args, config, scope):
         "member": args.member, "task_id": task_id, "status": status, "branch": branch,
         "worktree": str(wt), "base": base, "start_sha": start_sha, "files": files,
         "lines_changed": lines, "new_ignored_files": new_ignored, "allowed_paths": allowed,
-        "violations": violations,
+        "violations": violations, "foreign_edits": foreign_edits,
         "staged_fingerprint": staged_fingerprint(wt) if current and now_gitfile == gitfile else None,
         "tier": tier, "model": result.model_used, "effort": result.effort_used,
         "seconds": result.seconds, "notes": result.notes, "stderr": result.stderr[-2000:],
