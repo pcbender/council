@@ -99,6 +99,15 @@ def norm_path(raw: str, cwd: Path) -> Path:
     return Path(os.path.normpath(str(path)))
 
 
+def git_bash_cd_path(raw: str) -> str:
+    """Translate a literal drive mount without collapsing Bash's directory traversal."""
+    drive = re.match(r"^/([A-Za-z])(?:/+|\Z)", raw)
+    if (drive and raw == raw.rstrip() and ".." not in raw.split("/")
+            and not any(char in raw for char in ":$`*?[")):
+        return f"{drive[1]}:/{raw[drive.end():]}"
+    return raw
+
+
 def parts_lower(path: Path) -> list[str]:
     return [x.lower() for x in path.parts]
 
@@ -154,9 +163,10 @@ def under_council(path: Path, cwd: Path) -> bool:
 SEPARATORS = ("&&", "||", "$(", ";", "|", "&", "\n", "(", ")", "{", "}", "`")
 
 
-def split_segments(command: str) -> list[str]:
+def split_segments(command: str) -> tuple[list[str], set[str]]:
     """Split on shell separators outside quotes (a commit message stays one segment)."""
     out, buf, quote, i = [], [], None, 0
+    separators = set()
     while i < len(command):
         c = command[i]
         if quote:
@@ -170,16 +180,20 @@ def split_segments(command: str) -> list[str]:
             buf.append(c)
             i += 1
             continue
+        # These constructs affect shell scope without splitting the segments we inspect.
+        if c == "#" or command.startswith(("<<", "\\\n"), i):
+            separators.add(c)
         sep = next((s for s in SEPARATORS if command.startswith(s, i)), None)
         if sep and not (sep == "&" and i > 0 and command[i - 1] in "<>"):  # keep 2>&1 whole
             out.append("".join(buf))
+            separators.add(sep)
             buf = []
             i += len(sep)
             continue
         buf.append(c)
         i += 1
     out.append("".join(buf))
-    return [s.strip() for s in out if s.strip()]
+    return [s.strip() for s in out if s.strip()], separators
 
 
 def unbackslash(command: str) -> str:
@@ -581,7 +595,7 @@ def write_targets(segment: str, words: list[str], cwd: Path) -> list[Path]:
     return targets
 
 
-def check_segment(segment: str, cwd: Path, command: str, depth: int = 0):
+def check_segment(segment: str, cwd: Path, command: str, depth: int = 0, *, git_bash: bool = False):
     raw_words = split_words(segment)
     skip = (any(w == "COUNCIL_SKIP=1" for w in raw_words[:3])
             or re.search(r"\$env:COUNCIL_SKIP\s*=", command, re.I) is not None)
@@ -595,7 +609,8 @@ def check_segment(segment: str, cwd: Path, command: str, depth: int = 0):
     if head in SHELLS and depth < 3:
         for i, w in enumerate(lowered):
             if w in ("-c", "-command", "/c", "/k") and i + 1 < len(words):
-                return check_shell(" ".join(words[i + 1:]), cwd, depth + 1)
+                return check_shell(" ".join(words[i + 1:]), cwd, depth + 1,
+                                   git_bash=git_bash and head in ("bash", "sh"))
 
     if head in AGENT_CLIS or (head.startswith("python") and any("council.py" in w for w in lowered)):
         for w in lowered:
@@ -638,19 +653,37 @@ def check_segment(segment: str, cwd: Path, command: str, depth: int = 0):
 
 
 CD_WORDS = {"cd", "chdir", "set-location", "sl", "pushd", "push-location"}
+BASH_SCOPED_COMMANDS = {"if", "then", "else", "elif", "fi", "for", "while", "until",
+                        "do", "done", "case", "select", "pushd", "popd", "!"}
 
 
-def check_shell(command: str, cwd: Path, depth: int = 0):
+def check_shell(command: str, cwd: Path, depth: int = 0, *, git_bash: bool = False):
     text = unbackslash(command)
+    segments, separators = split_segments(text)
+    parsed = []
+    for segment in segments:
+        raw_words = split_words(segment)
+        words = strip_prefixes(raw_words)
+        head = base_name(words[0]) if words else ""
+        parsed.append((segment, raw_words, head, words[1:]))
+
+    # Scoped commands or implicit directory changes can make the checkout ambiguous.
+    translate_cd = (git_bash and separators <= {"&&", ";", "\n"}
+                    and not any(head in BASH_SCOPED_COMMANDS or (head == "cd" and all(a.startswith("-") for a in args))
+                                for _, _, head, args in parsed))
+    mixed_lists = "&&" in separators and bool(separators & {";", "\n"})
     strictest = None
-    for segment in split_segments(text):
-        words = strip_prefixes(split_words(segment))
-        if words and base_name(words[0]) in CD_WORDS:
-            dest = [w for w in words[1:] if not w.startswith("-")]
+    for index, (segment, raw_words, head, args) in enumerate(parsed):
+        if head in CD_WORDS:
+            dest = [w for w in args if not w.startswith("-")]
             if dest:
-                cwd = norm_path(dest[0], cwd)  # later segments run there
+                target = dest[0]
+                if (translate_cd and (index == 0 or not mixed_lists)
+                        and raw_words in (["cd", target], ["cd", "--", target])):
+                    target = git_bash_cd_path(target)
+                cwd = norm_path(target, cwd)  # later segments run there
             continue
-        hit = check_segment(segment, cwd, command, depth)
+        hit = check_segment(segment, cwd, command, depth, git_bash=git_bash)
         if hit and (strictest is None or (hit[0] == "deny" and strictest[0] != "deny")):
             strictest = hit
     return strictest
@@ -742,7 +775,7 @@ def evaluate(payload: dict):
     tool = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
     if tool in ("Bash", "PowerShell"):
-        return check_shell(tool_input.get("command", ""), cwd)
+        return check_shell(tool_input.get("command", ""), cwd, git_bash=tool == "Bash" and os.name == "nt")
     if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         return check_file_tool(tool_input.get("file_path") or tool_input.get("notebook_path") or "", cwd)
     if tool == "Read" and is_secret(norm_path(tool_input.get("file_path") or "", cwd)):
