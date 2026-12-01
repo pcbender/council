@@ -375,6 +375,7 @@ class MemberAuthTest(unittest.TestCase):
                         patch.object(council.CodexAdapter, "check_auth", return_value="ready"), \
                         patch.object(council, "_run_plain", side_effect=plain), \
                         patch.object(council, "diff_fingerprint", return_value="fixture-fingerprint"), \
+                        patch.object(council, "_diff_snapshot", return_value=("fixture-fingerprint", "fixture-staged", "")), \
                         patch.object(council, "_state_file", return_value=root / "state.json"), \
                         contextlib.redirect_stdout(out):
                     code = council.cmd_run(args, config, "review")

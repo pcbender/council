@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -334,7 +335,7 @@ class ChairHandoffTest(unittest.TestCase):
     def printed(self, block_id, chair="claude", epoch=1):
         """The command `chair resume` prints: it names only the block and replays the stored argv."""
         command = next(b for b in self.blocks() if b["id"] == block_id)["cleared"]["command"]
-        self.assertIn(f"chair dispatch --dir \"{self.run_dir}\" --block {block_id}", command)
+        self.assertIn(f"chair dispatch --dir '{self.run_dir}' --block {block_id}", command)
         return self.chair("dispatch", *self.own(chair, epoch), "--block", block_id)
 
     def test_preflight_block_is_recorded_and_resumed_once(self):
@@ -358,7 +359,7 @@ class ChairHandoffTest(unittest.TestCase):
         self.assertEqual("open", self.blocks()[0]["status"])
         with self.auth_providers({"codex": "ok"}):
             out = self.ok(*self.resume(block["id"]))
-            self.assertIn(f"chair dispatch --dir \"{self.run_dir}\" --block {block['id']}", out)
+            self.assertIn(f"chair dispatch --dir '{self.run_dir}' --block {block['id']}", out)
             self.assertEqual(["--tier=deep", f"--block={block['id']}", "--chairman=claude", "--epoch=1"],
                              self.stored(block["id"])[-4:])
             self.refused("already cleared", *self.resume(block["id"]))
@@ -528,6 +529,47 @@ class ChairHandoffTest(unittest.TestCase):
         self.assertEqual(council.diff_fingerprint(self.repo), block["fingerprint"])
         self.assertEqual([], self.status()["needs_reconcile"])  # read-only: nothing to reconcile
 
+    def test_resumed_review_uses_the_staged_diff_from_its_fingerprint(self):
+        self.stage_change()
+        self.init("--votes", "1")
+        fingerprint = council.diff_fingerprint
+        expected_fingerprint = fingerprint(self.repo)
+        expected_diff = council.git(self.repo, "diff", "--cached", "--binary").encode("utf-8")
+        self.report_auth("codex")
+        self.refused("AUTH: codex", *self.run_cmd("review", "codex"))
+        block = self.blocks()[0]["id"]
+        self.ok(*self.resume(block, "--acknowledge", "codex login worked"))
+
+        journal = council.chair_operation
+        tracked = self.repo / "a.txt"
+        original = tracked.read_bytes()
+        index_moved = False
+
+        @contextlib.contextmanager
+        def move_index_after_claim(*args, **kwargs):
+            nonlocal index_moved
+            with journal(*args, **kwargs) as op:
+                tracked.write_text("temporary edit\n", encoding="utf-8")
+                sh(self.repo, "git", "add", "a.txt")
+                index_moved = True
+                yield op
+
+        def restore_index_before_check(repo):
+            nonlocal index_moved
+            if index_moved:
+                tracked.write_bytes(original)
+                sh(self.repo, "git", "add", "a.txt")
+                index_moved = False
+            return fingerprint(repo)
+
+        with patch.object(council, "chair_operation", side_effect=move_index_after_claim), \
+                patch.object(council, "diff_fingerprint", side_effect=restore_index_before_check):
+            self.ok(*self.printed(block))
+
+        verdict = json.loads((self.run_dir / "codex.verdict.json").read_text(encoding="utf-8"))
+        self.assertEqual(expected_fingerprint, verdict["fingerprint"])
+        self.assertEqual(expected_diff, (self.run_dir / "codex.staged.diff").read_bytes())
+
     def test_a_new_chair_reissues_a_cleared_step(self):
         self.init()
         self.report_auth("gemini")
@@ -546,6 +588,24 @@ class ChairHandoffTest(unittest.TestCase):
             self.assertIn("--epoch=2", self.stored(block))
             self.ok(*self.printed(block, "codex", 2))
         self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_chair_command_quotes_literal_paths(self):
+        for name in ("$run dir", "$chair's run"):
+            script_dir = self.repo / name
+            run_dir = self.run_dir / name
+            paths = [str(script_dir / "council.py"), str(run_dir)]
+            for platform in ("nt", "posix"):
+                with self.subTest(name=name, platform=platform):
+                    if platform == "nt":
+                        script, folder = ("'" + path.replace("'", "''") + "'" for path in paths)
+                    else:
+                        script, folder = map(shlex.quote, paths)
+                    with patch.object(council, "HERE", script_dir), patch.object(council.os, "name", platform):
+                        command = council.chair_command(run_dir, "resume", "--block id")
+                    self.assertEqual(f"python {script} chair resume --dir {folder} --block id", command)
+                    if platform == "posix":
+                        self.assertEqual(["python", paths[0], "chair", "resume", "--dir", paths[1], "--block", "id"],
+                                         shlex.split(command))
 
     def test_dispatch_replays_stored_values_that_no_shell_could_quote(self):
         self.init("--votes", "1")
@@ -881,6 +941,29 @@ class ChairHandoffTest(unittest.TestCase):
         self.init("--votes", "1", "--reviewers", "gemini")
         self.refused("required reviewer of this run", *self.task("gemini"))
         self.assertEqual([], self.ledger()["authors"])
+
+    def test_reviewer_required_after_admission_cannot_become_a_task_author(self):
+        self.init("--votes", "1")
+        resolve_tier = council.resolve_tier
+        required = False
+
+        def require_worker(*args, **kwargs):
+            nonlocal required
+            if not required:
+                with council.ledger_txn(self.run_dir) as ledger:
+                    ledger["policy"]["reviewers"].append("gemini")
+                    council.save_ledger(self.run_dir, ledger)
+                required = True
+            return resolve_tier(*args, **kwargs)
+
+        with patch.object(council, "resolve_tier", side_effect=require_worker):
+            self.refused("required reviewer of this run", *self.task("gemini"))
+
+        ledger = self.ledger()
+        self.assertEqual(["gemini"], ledger["policy"]["reviewers"])
+        self.assertEqual([], ledger["authors"])
+        self.assertEqual([], ledger["ops"])
+        self.assertFalse((self.repo / ".council" / "worktrees" / "h1-gemini").exists())
 
     def test_gate_names_an_expired_login_behind_a_stale_required_review(self):
         self.stage_change()
