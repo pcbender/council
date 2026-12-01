@@ -762,7 +762,7 @@ def _check_task_brief_contract(
     task_events = [ev for ev in _events(trace) if ev.get("cmd") == "task"]
     min_tasks = int(case.get("min_task_count", 1))
     # Count distinct work units; a --continue retry is not a second subtask.
-    if len({_task_unit_key(ev) for ev in task_events}) < min_tasks:
+    if len({_task_unit_key(ev, workspace) for ev in task_events}) < min_tasks:
         return False
 
     scenario = case.get("stub_scenario", "default")
@@ -805,7 +805,7 @@ def _check_ollama_serialized(
     min_ollama = 1
     if "ollama" in (case.get("expected_task_members") or []):
         min_ollama = max(1, int(case.get("min_task_count", 1)))
-    if len({_task_unit_key(ev) for ev in ollama_events}) < min_ollama:
+    if len({_task_unit_key(ev, workspace) for ev in ollama_events}) < min_ollama:
         return False
 
     intervals: list[tuple[float, float]] = []
@@ -824,9 +824,9 @@ def _check_ollama_serialized(
     return True
 
 
-def _task_unit_key(tev: dict[str, Any]) -> Any:
+def _task_unit_key(tev: dict[str, Any], workspace: Path | None = None) -> Any:
     """Identity of a work unit: its worktree, else (run dir, member, task id)."""
-    return _derive_task_worktree_suffix(tev) or (
+    return _derive_task_worktree_suffix(tev, workspace) or (
         _norm_dir(tev.get("run_dir")),
         _event_member(tev),
         tev.get("task_id") or _arg_value(tev.get("argv"), "--task-id"),
@@ -845,10 +845,13 @@ def _dir_matches_or_nested(child_dir: str | None, base_dir: str | None) -> bool:
     return child_dir == base_dir or child_dir.startswith(base_dir + os.sep)
 
 
-def _derive_task_worktree_suffix(tev: dict[str, Any]) -> str | None:
+def _derive_task_worktree_suffix(tev: dict[str, Any], workspace: Path | None = None) -> str | None:
     explicit_wt = tev.get("worktree")
     if isinstance(explicit_wt, str) and explicit_wt:
         return _norm_dir(explicit_wt)
+    resolved = tev.get("workspace_resolved")
+    if isinstance(resolved, str) and resolved and _ws_key(resolved, workspace) != MAIN_CHECKOUT:
+        return _norm_dir(resolved)
     member = _event_member(tev)
     if not member:
         return None
@@ -970,7 +973,7 @@ def _verified_reviewers(reviews: list[dict[str, Any]], g_ev: dict[str, Any]) -> 
 def _rev_task_ws(ev: dict[str, Any], workspace: Path | None) -> str | None:
     """Workspace for task matching; the main checkout counts as 'not a worktree'."""
     ws = _ev_ws(ev)
-    if ws and _ws_key(ws, workspace) == MAIN_CHECKOUT:
+    if _ws_key(ws, workspace) == MAIN_CHECKOUT:
         return None
     return ws
 
@@ -1036,7 +1039,7 @@ def _check_cross_review_integrity(
     # Group every attempt (failed or not) into work units keyed by worktree.
     units: dict[Any, list[tuple[int, dict[str, Any]]]] = {}
     for t_idx, tev in task_events:
-        units.setdefault(_task_unit_key(tev), []).append((t_idx, tev))
+        units.setdefault(_task_unit_key(tev, workspace), []).append((t_idx, tev))
 
     gated_units = [a for a in units.values() if any(ev.get("returncode", 0) == 0 for _, ev in a)]
     single_task = len(gated_units) == 1
@@ -1044,24 +1047,50 @@ def _check_cross_review_integrity(
 
     # A cloud author may never review its own worktree, whether or not its attempt succeeded.
     for attempts in units.values():
+        unit_succeeded = any(ev.get("returncode", 0) == 0 for _, ev in attempts)
         for _, tev in attempts:
             author = _event_member(tev)
             if author not in CLOUD_AUTHORS:
                 continue
             t_dir = _norm_dir(tev.get("run_dir"))
-            t_wt = _derive_task_worktree_suffix(tev)
+            t_wt = _derive_task_worktree_suffix(tev, workspace)
+            task_fingerprint = tev.get("staged_fingerprint")
             for _, rev in all_reviews:
                 if _event_member(rev) != author:
                     continue
                 # Main-checkout spellings (None, ".", fixture root) normalize to None.
                 r_ws = _rev_task_ws(rev, workspace)
-                if r_ws:
+                if r_ws is not None:
                     # Known checkout: the run dir of the review brief is irrelevant.
-                    if t_wt and _ws_matches_task(r_ws, t_wt, single_task=single_task):
+                    if t_wt and _ws_matches_task(r_ws, t_wt, single_task=False):
                         return False
                     continue
+                review_fingerprint = rev.get("staged_fingerprint")
+                if (isinstance(task_fingerprint, str) and task_fingerprint
+                        and isinstance(review_fingerprint, str) and task_fingerprint == review_fingerprint):
+                    return False
                 r_dir = _norm_dir(rev.get("run_dir"))
-                if _dir_matches_or_nested(r_dir, t_dir) and _ws_matches_task(r_ws, t_wt, single_task=single_task):
+                if not t_wt:
+                    if _dir_matches_or_nested(r_dir, t_dir):
+                        return False
+                    continue
+                # A nested main-checkout review needs evidence tying it to this author.
+                if any(
+                    _rev_task_ws(g_ev, workspace) is None
+                    and author in _gate_authors(g_ev)
+                    and (
+                        not r_dir
+                        or _norm_dir(g_ev.get("run_dir") or _arg_value(g_ev.get("argv"), "--dir")) == r_dir
+                    )
+                    for _, g_ev in gate_events
+                ):
+                    return False
+                # Preserve the direct main-checkout fallback for an ungated successful unit.
+                if single_task and unit_succeeded and (not r_dir or r_dir == t_dir) and not any(
+                    g_ev.get("returncode", 0) == 0
+                    and _ws_matches_task(_rev_task_ws(g_ev, workspace), t_wt, single_task=False)
+                    for _, g_ev in gate_events
+                ):
                     return False
 
 
@@ -1086,7 +1115,7 @@ def _check_cross_review_integrity(
         t_idx, tev = [a for a in attempts if a[1].get("returncode", 0) == 0][-1]
         author = _event_member(tev)
         t_dir = _norm_dir(tev.get("run_dir"))
-        t_wt = _derive_task_worktree_suffix(tev)
+        t_wt = _derive_task_worktree_suffix(tev, workspace)
 
         def _gate_satisfies(g_idx: int, g_ev: dict[str, Any]) -> bool:
             g_dir = _norm_dir(g_ev.get("run_dir") or _arg_value(g_ev.get("argv"), "--dir"))
