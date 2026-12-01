@@ -83,7 +83,27 @@ python "$HOME/.council/app/scripts/council.py" uninstall
 
 ### Develop or build a release
 
-From a contributor checkout, run `python scripts/council.py install --link` to keep the skills pointed at the checkout. For a release, set `VERSION`, build the archive, and upload the ZIP and checksum as GitHub Release assets under the matching `v<version>` tag.
+From a contributor checkout, run `python scripts/council.py install --link` to keep the skills pointed at the checkout.
+
+To release:
+1. Merge a PR that sets `VERSION`.
+2. Tag the merge commit with an annotated `v<version>` tag whose message is the release notes. `--cleanup=verbatim` keeps Markdown headings, which git otherwise strips as comments.
+3. Push the tag.
+
+```powershell
+git tag -a --cleanup=verbatim -F notes.md v0.3.0 <merge-commit>
+git push origin v0.3.0
+```
+
+The `Release` workflow then:
+- runs the tests on Windows and Linux;
+- checks that `VERSION` matches the tag;
+- builds the ZIP;
+- installs the ZIP into a scratch home folder;
+- publishes the ZIP and its `.sha256` file;
+- verifies the digest GitHub reports, which is what `update` checks.
+
+On pull requests the same workflow runs as a dry run, without publishing. To build locally:
 
 ```powershell
 python scripts/council.py build-release --output dist
