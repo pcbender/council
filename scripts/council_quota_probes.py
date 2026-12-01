@@ -12,9 +12,20 @@ import subprocess
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Literal, TypedDict
 
 MAX_OUTPUT = 4 * 1024 * 1024
+
+
+def _council_version() -> str:
+    """The release in VERSION, reported as client info to provider app-servers."""
+    try:
+        return (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip() or "dev"
+    except OSError:
+        return "dev"
+
+
 PROBE_TIMEOUT = 8
 LOCAL_STATUS_TIMEOUT = 2
 SHAPE_ERROR = ("unrecognized provider response", "unsupported")
@@ -293,7 +304,7 @@ def _codex(exe: str, env: dict, deadline: float, models: list, metadata: dict) -
                 raise _ProbeError(*SHAPE_ERROR)
             return reply["result"]
 
-        request(1, "initialize", params={"clientInfo": {"name": "council", "version": "0.1.0"}})
+        request(1, "initialize", params={"clientInfo": {"name": "council", "version": _council_version()}})
         child.send({"method": "initialized"})
         result = request(2, "account/rateLimits/read")
         metadata["auth"] = auth_evidence("codex", "codex app-server account/rateLimits/read", "account_verified")
