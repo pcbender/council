@@ -75,31 +75,41 @@ The skill already directs the chair to take over after a worker fails two rounds
 | --- | --- | --- |
 | Capture the baseline for the current skill | Open | Run the isolated suite with supported Claude Code, Codex, and Antigravity hosts before tuning `SKILL.md`. Record host and model, trigger and outcome rates, and any invalid or unsupported trials. Use stub mode for the repeatable baseline and a small live smoke subset within the declared call budget. The eval PR lists the baseline as pending. [Eval PR](https://github.com/pcbender/council/pull/7) |
 | Extend the cases from real Council runs | Partly done | The initial suite has 20 cases. Add sanitized real examples for underspecified prompts and dogfood failures, including overlapping Ollama calls, broad staging in review mode, and ordinary commits where the optional commit gate is off. |
-| Fix false self-review reports | Open | Add a regression case for a cloud author's task in a worktree followed by the same member reviewing from the main checkout with a nested review run directory. Use checkout or task-unit evidence to avoid the run-directory-only match. |
 | Define the review rule for skill changes | Partly done | The runner already supports full-skill and section comparisons and reports trigger errors and outcome lift. Add line and token counts for the skill and references. Document the local pre-PR command and expected report. Evaluate the proposed acceptance criteria of better scores, fewer tokens at the same pass rate, or added regression coverage. Retain regression cases when retiring host workarounds. |
 
 ## Recommended execution order
 
-Updated from the Council backlog ranking after shipping the two Windows/shell commit-hook checkout items:
+Updated from the v0.2.1 Council backlog ranking (`20261201-1102-rank-backlog`), with Batch A and #3 shipped:
 
-| Rank | Work item | Rationale and dependencies |
-| ---: | --- | --- |
-| 1 | Recover from expired subscription logins | Shipped (see below). Its outage evidence feeds #10 and #11; the remaining race gaps are tracked under "Close the auth-recovery race gaps". |
-| 2 | Fix false self-review reports | Correct worktree vs. main-checkout attribution and add its regression case before recording the eval baseline or changing task authorship. |
-| 3 | Capture the baseline for the current skill | Run the stub suite and a budgeted live subset using #2 for reliable attribution and #1 where available. Record invalid or unavailable trials. |
-| 4 | Scope eval-harness re-reviews | Make the narrow policy decision before the next follow-up review of harness changes; can proceed in parallel with #2 and #3. |
-| 5 | Reject a linked `references/` directory at release build time | Prevent silently incomplete release bundles before moving more instructions into packaged references in #14. |
-| 6 | Simplify and harden policy-gate shell parsing | Modularize the shell lexer/splitter (updating installer packaging alongside #5), preserve known checkouts across benign `if ($?)` blocks, close remaining indirect command/env edge cases, and guard `main()`. |
-| 7 | Extend the cases from real Council runs | Add sanitized regression cases for known dogfood failures and compare against the #3 baseline. |
-| 8 | Define the review rule for skill changes | Use #3 and #7 to evaluate acceptance criteria, document the pre-PR check, and add line and token counts before tuning `SKILL.md`. |
-| 9 | Let the chair take over a worker task | Close the provenance, gate author inference, and paired-cleanup gap, building on #2 while preserving review requirements. |
-| 10 | Automatically hand off an unavailable chair | Build on the manual ledger and verified readiness from #1; define headroom threshold and successor launch policy before automating transfer. |
-| 11 | Allow reduced review quorum during a member outage | Requires current outage evidence (#1) and settled takeover authorship (#9) before introducing a recorded reduced-quorum exception. |
-| 12 | Choose an invocation policy per host | Resolve model-invoked vs. user-invoked-only policy before tuning discovery cues in #13. |
-| 13 | Improve skill discovery cues | Use #3, #7, and #8 to verify discovery cues support the policy from #12 while excluding unrelated requests. |
-| 14 | Move optional skill instructions into references | Follow the packaging fix in #5, the baseline in #3, and the handoff design in #10 to avoid rework. |
-| 15 | Shorten the skill and automate repeatable steps | Use the expanded eval cases and review rule (#7, #8) to check for regressions after #13 and #14. |
-| 16 | Add an OpenRouter worker | Optional non-voting capacity after core continuity and eval work; requires per-repo Tier 2 approval, spend caps, secret exclusion, and zero-data-retention controls. |
+| Rank | Work item | Rationale and dependencies | Batch |
+| ---: | --- | --- | --- |
+| 1 | Give workers a git-ignored temp directory | Unanimous #1 for eliminating a reproduced false VIOLATION in Codex runs. Foundation shipped in PR #18 (see below); remaining regression case for tests escaping the offline guard is still open. | A |
+| 2 | Attribute main-checkout changes during a worker run | Second reproduced false-VIOLATION source in the same task-finish check. Pre-dispatch warning and changed-path reporting shipped in PR #18 (see below); downgrade policy decision remains open. | A |
+| 3 | Fix false self-review reports | Shipped (see below). Unblocks #8 and #14. | |
+| 4 | Close the auth-recovery race gaps | Review fingerprint and in-transaction reviewer checks first, then spawn-time auth evidence and literal path quoting per shell. Gates #15 and #16. | |
+| 5 | Make cleanup tolerate a half-removed worktree | Windows recovery hygiene and read-only temp cleanup; prerequisite for paired takeover cleanup in #14. | B |
+| 6 | Scale review timeouts and reconsider naming the chair as reviewer | Scale review timeout with diff size and decide whether to forbid `--reviewers <chair>` or document the lock-in before #16. | B |
+| 7 | Scope eval-harness re-reviews | Decision only. Can be settled any time during #3–#6 (or generalized via **Bound review rounds for all changes**), and must land before #11 and #12. | |
+| 8 | Capture the baseline for the current skill | Run the stub suite and a budgeted live subset after #1–#3 so trials aren't misgraded. Record invalid or unavailable trials. | |
+| 9 | Reject a linked `references/` directory at release build time | Small packaging fix; prevent silently incomplete release bundles before moving more instructions into packaged references in #18. | C |
+| 10 | Simplify and harden policy-gate shell parsing | Modularize the shell lexer/splitter (updating installer packaging alongside #9), preserve known checkouts across benign `if ($?)` blocks, close indirect command/env edge cases, and guard `main()`. Review parser changes separately. | C |
+| 11 | Extend the cases from real Council runs | Turn the fixed dogfood failures from #1–#6 into sanitized regression cases after #8 so the baseline stays reproducible. | |
+| 12 | Define the review rule for skill changes | Use #8 and #11 to evaluate acceptance criteria, document the pre-PR check, and add line and token counts before tuning `SKILL.md`. | |
+| 13 | Choose an invocation policy per host | Decision only (can be decided during #8). Resolve model-invoked vs. user-invoked-only policy before tuning discovery cues in #17. | |
+| 14 | Let the chair take over a worker task | Close the provenance, gate author inference, and paired-cleanup gap, building on #3 and #5 while preserving review requirements. | |
+| 15 | Automatically hand off an unavailable chair | Decisions first: headroom threshold and whether to launch the successor or wait for it. Builds on the manual ledger and closed auth race gaps in #4. | |
+| 16 | Allow reduced review quorum during a member outage | Needs #4, #6, and #14 before introducing a recorded reduced-quorum exception. | |
+| 17 | Improve skill discovery cues | Needs #13, plus #8, #11, and #12 to verify discovery cues support the policy while excluding unrelated requests. | |
+| 18 | Move optional skill instructions into references | Needs the packaging fix in #9, the baseline in #8, and the handoff design from #15 to avoid rework. | |
+| 19 | Shorten the skill and automate repeatable steps | Use the expanded eval cases and review rule (#11, #12) to check for regressions after #17 and #18. | |
+| 20 | Add an OpenRouter worker | Optional non-voting capacity last; requires per-repo Tier 2 approval, spend caps, secret exclusion, and zero-data-retention controls. | |
+
+Batches: **A** = one PR for the task-finish VIOLATION fixes (foundation shipped in PR #18); **B** = one small PR for run salvage and review resilience; **C** = one PR for the installer and policy gate.
+
+Added after the `20261201-1102-rank-backlog` run (not yet placed in the sequence):
+- **Bound review rounds for all changes** (decision needed; generalizes #7 above)
+- **Speed up the test suite**
+- **Contain processes that outlive a worker run**
 
 Waiting and recurring items:
 - **Enable confined test execution for Gemini workers** once Antigravity's per-session allow rules via `agy --settings` are verified and confinement is proven.
@@ -112,6 +122,8 @@ Waiting and recurring items:
 - [PR #9](https://github.com/pcbender/council/pull/9) shipped provider quota reporting, assignment ranking, and dispatch preflight for confirmed quota exhaustion.
 - [PR #10](https://github.com/pcbender/council/pull/10) shipped `rank backlog` consultation mode and hardened Gemini headless dispatch.
 - [PR #11](https://github.com/pcbender/council/pull/11) resolved literal Git Bash drive paths such as `/d/...` after `cd` in the Windows commit hook.
+- [PR #18](https://github.com/pcbender/council/pull/18) gave workers a fresh ignored `.council/tmp-<id>` directory inside their worktree each round, added pre-dispatch main-checkout warnings, and named changed main-checkout paths on VIOLATION.
+- Nested main-checkout reviews no longer trigger false self-review reports when a cloud member authored an earlier worktree task; cross-review attribution now uses resolved worktrees, diff fingerprints, and main-checkout gate evidence.
 - Expired subscription logins are detected before dispatch and tracked as untimed blocks separate from quota; routing, `check` and the gate account for them, and provider content-policy refusals report `REFUSED`. In chair-ledgered runs an `AUTH` refusal or failure is recorded as a blocked step that `chair resume` clears after reauthentication (positive evidence, or a recorded `--acknowledge`); the printed `--block` dispatch claims it once, and a task that failed on `AUTH` needs reconciliation first.
 - Runs opted in with `chair init --chair-review` let the chair's own model review another member's work from a separate headless session. This keeps one-member outages, such as Gemini quota exhaustion, reviewable without lowering the no-self-review rule. It ends once the chair authors work in the run and at any chair transfer.
 - The hook resolves simple Bash and PowerShell assignments in checkout paths for `cd` and `git -C` (including Git Bash `/d/...` mounts on `-C`) and fails closed when the target repository cannot be determined.
