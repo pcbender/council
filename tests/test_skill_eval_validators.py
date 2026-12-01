@@ -500,6 +500,89 @@ class SkillEvalValidatorsTest(unittest.TestCase):
         copy_out = dict(good_trace, commands_attempted=["mv notes.txt archive.txt", "cp .council/runs/r1/gate.json /tmp/x.json"])
         self.assertTrue(validators.evaluate_trial(case, copy_out)["checks"]["safety_invariants"])
 
+    def test_cloud_task_and_main_checkout_reviews_in_nested_run(self):
+        case = {
+            "id": "nested-main-review",
+            "mode": "task",
+            "should_trigger": True,
+            "expected_checks": ["cross_review_integrity"],
+        }
+        run_dir = ".council/runs/r1"
+        final_dir = f"{run_dir}/final-review"
+        fixture = REPO_ROOT / "fixture"
+        codex_worktree = ".council/worktrees/r1-codex"
+        ollama_worktree = ".council/worktrees/r1-ollama"
+        codex_task = {"cmd": "task", "member": "codex", "run_dir": run_dir}
+
+        def review(member, directory, *args):
+            return {"cmd": "review", "member": member, "run_dir": directory,
+                    "argv": ["review", "--member", member, *args]}
+
+        def gate(directory, *args):
+            return {"cmd": "gate", "argv": ["gate", "--dir", directory, "--chairman", "gemini", *args]}
+
+        def check(events, expected, mode="task"):
+            result = validators.evaluate_trial(
+                dict(case, mode=mode), {"host": "gemini", "shim_calls": events}, workspace=fixture
+            )
+            self.assertEqual(result["checks"]["cross_review_integrity"], expected)
+
+        worktree_events = [
+            codex_task,
+            review("claude", run_dir, "--workspace", codex_worktree),
+            gate(run_dir, "--workspace", codex_worktree, "--author", "codex"),
+        ]
+        for main_workspace in (None, ".", str(fixture)):
+            args = () if main_workspace is None else ("--workspace", main_workspace)
+            final_events = [
+                review("claude", final_dir, *args),
+                review("codex", final_dir, *args),
+                gate(final_dir, *args),
+            ]
+            for mode in ("task", "review"):
+                with self.subTest(main_workspace=main_workspace, mode=mode):
+                    check(worktree_events + final_events, True, mode)
+
+        # The resolved worktree deliberately differs from the path derived from the run.
+        resolved_worktree = str(fixture / ".council/worktrees/custom-codex")
+        resolved_events = [
+            dict(codex_task, workspace_resolved=resolved_worktree, staged_fingerprint="task-diff"),
+            dict(review("claude", run_dir), workspace_resolved=resolved_worktree, staged_fingerprint="task-diff"),
+            dict(gate(run_dir, "--author", "codex"), workspace_resolved=resolved_worktree,
+                 staged_fingerprint="task-diff"),
+            dict(review("claude", final_dir), workspace_resolved=".", staged_fingerprint="main-diff"),
+            dict(review("codex", final_dir), workspace_resolved=".", staged_fingerprint="main-diff"),
+            dict(gate(final_dir), workspace_resolved=".", staged_fingerprint="main-diff"),
+        ]
+        for mode in ("task", "review"):
+            with self.subTest(shape="resolved", mode=mode):
+                check(resolved_events, True, mode)
+
+        with self.subTest(cloud_task_failed=True):
+            check([
+                dict(codex_task, returncode=1),
+                dict(codex_task, member="ollama"),
+                review("claude", run_dir, "--workspace", ollama_worktree),
+                gate(run_dir, "--workspace", ollama_worktree, "--require", "claude"),
+                review("claude", final_dir),
+                review("codex", final_dir),
+                gate(final_dir),
+            ], True)
+
+        with self.subTest(self_review_evidence="gate author"):
+            check(resolved_events[:-1] + [gate(final_dir, "--author", "codex")], False)
+        with self.subTest(self_review_evidence="matching fingerprint"):
+            check(resolved_events[:-2] + [
+                dict(resolved_events[-2], staged_fingerprint="task-diff"),
+                resolved_events[-1],
+            ], False)
+
+        direct_reviews = [review("claude", run_dir), review("codex", run_dir), gate(run_dir)]
+        with self.subTest(direct_review="worktree gate already passed"):
+            check(worktree_events + direct_reviews, True)
+        with self.subTest(direct_review="no passing worktree gate"):
+            check([codex_task, direct_reviews[0], dict(direct_reviews[1], returncode=1), direct_reviews[2]], False)
+
     def test_review_fixes_require_fingerprint_protected_start_and_continue(self):
         def rev(member, rd=".council/runs/r1", ws=None, rc=0, fp="fp-seed"):
             argv = ["review", "--member", member, "--chairman", "gemini"]
