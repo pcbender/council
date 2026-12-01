@@ -616,7 +616,10 @@ def literal_assignments(words: list[ShellWord], dialect: str) -> dict[str, str]:
 
 
 def literal_value(value: str) -> bool:
-    return bool(value) and not any(char in value for char in "$\x60~%\r\n\0")
+    # A POSIX assignment expands "~" only at the start of its value or after ":"; elsewhere it is
+    # literal, as in Windows short names such as C:/Users/RUNNER~1. PowerShell never expands it here.
+    return (bool(value) and not any(char in value for char in "$\x60%\r\n\0")
+            and not value.startswith("~") and ":~" not in value)
 
 
 def has_unquoted(raw: str, chars: str, dialect: str) -> bool:
@@ -674,8 +677,8 @@ def checkout_operand(word: ShellWord, bindings: dict[str, str], dialect: str, *,
             quote = "" if quote else char
         elif quote != "'" and (char in "$\x60" or (char == "%" and "%" in raw[i + 1:])):
             return None
-        elif not quote and dialect == "posix" and char in "~*?[{}":
-            return None
+        elif not quote and dialect == "posix" and (char in "*?[{}" or (char == "~" and i == 0)):
+            return None  # "~" expands only at the start of a word (~/ is handled above)
         i += width or 1
     if tilde:
         return str(Path.home()) + word.value[1:]

@@ -433,6 +433,27 @@ EOF
                         self.assertIn("cannot locate repository state", hit[1])
             self.assertIsNone(self.shell(f"{initial}; git status && {conditional} && {commit}", tool))
 
+    def test_windows_short_names_resolve_but_leading_tildes_do_not(self):
+        # Windows reports some paths by 8.3 short name (C:/Users/RUNNER~1/...). A "~" inside a
+        # word is literal in Bash and PowerShell, so those checkouts must resolve like any other.
+        short = Path(self.tmp.name) / "RUNNER~1" / "short"
+        short.parent.mkdir()
+        sh(self.repo, "git", "worktree", "add", "-q", "-b", "short-name", str(short), "main")
+        path = short.as_posix()
+        for tool, command in (("Bash", f'W="{path}"; git -C "$W" commit -m x'),
+                              ("Bash", f'W={path}; git -C "$W" commit -m x'),
+                              ("Bash", f"git -C {path} commit -m x"),
+                              ("PowerShell", f'$W="{path}"; git -C $W commit -m x')):
+            with self.subTest(tool=tool, command=command):
+                self.assertIsNone(self.shell(command, tool))
+        # Where Bash would expand "~", the checkout stays unknown and the gate fails closed.
+        for command in ("W=~/x; git -C \"$W\" commit -m x", "W=a:~/x; git -C \"$W\" commit -m x",
+                        "git -C ~user/x commit -m x"):
+            with self.subTest(command=command):
+                hit = self.shell(command)
+                self.assertEqual(hit[0], "deny")
+                self.assertIn("cannot locate repository state", hit[1])
+
     def test_unknown_checkouts_fail_closed_across_dialects(self):
         path = self.repo.as_posix()
         # A known cwd would permit the commit. Each unknown checkout must deny.
