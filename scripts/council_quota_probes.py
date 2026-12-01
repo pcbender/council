@@ -30,7 +30,8 @@ SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()/-]{0,79}")
 
 
 AuthReason = Literal["not_checked", "inconclusive", "signed_out", "credential_rejected",
-                     "non_subscription", "local_expiry_unconfirmed", "account_verified"]
+                     "non_subscription", "local_expiry_unconfirmed", "account_verified", "user_reported",
+                     "user_vouched"]
 AuthState = Literal["ok", "expired", "unknown"]
 
 
@@ -45,7 +46,8 @@ class AuthEvidence(TypedDict):
 
 
 _AUTH_STATES: dict[AuthReason, AuthState] = {
-    "signed_out": "expired", "credential_rejected": "expired", "account_verified": "ok",
+    "signed_out": "expired", "credential_rejected": "expired", "user_reported": "expired",
+    "account_verified": "ok", "user_vouched": "ok",
 }
 
 
@@ -424,10 +426,22 @@ def _claude(exe: str, env: dict, deadline: float, models: list, metadata: dict) 
     return buckets
 
 
-def probe_quota(member: str, executable: str, env: dict, *, timeout: float = PROBE_TIMEOUT,
-                deadline: float | None = None, models=(), catalog: bool = False,
-                observe_default: bool = False) -> dict:
-    """Return a quota snapshot and sanitized auth evidence from the same bounded probe."""
+def probe_quota(member: str, executable: str, env: dict, **kwargs) -> dict:
+    """Return a quota snapshot and sanitized auth evidence from the same bounded probe.
+
+    Auth evidence is dated to when the probe began presenting the credential, not to when its
+    reply was read or its child cleaned up, so it orders consistently against runtime evidence
+    (dated to CLI launch) and cannot overtake a recovery confirmed while the probe was finishing."""
+    started = time.time()
+    snapshot = _probe_quota(member, executable, env, **kwargs)
+    if isinstance(snapshot.get("auth"), dict):
+        snapshot["auth"] = dict(snapshot["auth"], observed_at=started)
+    return snapshot
+
+
+def _probe_quota(member: str, executable: str, env: dict, *, timeout: float = PROBE_TIMEOUT,
+                 deadline: float | None = None, models=(), catalog: bool = False,
+                 observe_default: bool = False) -> dict:
     source, probe = {"codex": ("codex app-server account/rateLimits/read", _codex),
                      "gemini": ("agy /usage", _gemini),
                      "claude": ("claude get_usage", _claude)}.get(member, ("none", None))

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -203,7 +204,14 @@ class ChairHandoffTest(unittest.TestCase):
                 self.assertEqual({"member": member, "state": "expired", "source": source,
                                   "reason_code": "signed_out", "observed_at": auth["observed_at"]}, auth)
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.run_dir.iterdir() if path.is_file()})
-        self.assertFalse(state.exists())
+        # Only sanitized auth evidence is persisted, so the block survives until a fresh login.
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertNotIn(AUTH_SENTINEL, json.dumps(saved))
+        self.assertEqual(set(saved["auth"]), {"codex", "claude"})
+        for record in saved["auth"].values():
+            self.assertEqual(set(record), {"state", "observed_at", "since", "source", "reason_code"})
+            self.assertEqual((record["state"], record["reason_code"]), ("expired", "signed_out"))
+        self.assertEqual(saved["history"], [])
         self.assertFalse((self.repo / ".council" / "worktrees").exists())
 
     def test_expired_required_reviewer_blocks_task_using_shared_deadline(self):
@@ -241,6 +249,133 @@ class ChairHandoffTest(unittest.TestCase):
                 self.assertIn("Rephrase", output)
         self.assertEqual("REFUSED", json.loads((self.run_dir / "codex.task.json").read_bytes())["status"])
         self.assertEqual({}, council.load_state()["cooldowns"])
+
+    # -- untimed auth blocks (route) ---------------------------------------------
+    def report_auth(self, member):
+        self.ok("chair", "report", "--member", member, "--reason", "auth")
+
+    def test_auth_block_lasts_until_fresh_positive_evidence(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        self.assertIsNotNone(council.auth_block("codex"))
+        with self.auth_providers({}):  # inconclusive probe: the confirmed block stays
+            code, out = self.cli(*self.run_cmd("consult", "codex"))
+            self.assertEqual(2, code, out)
+            self.assertIn("check --chairman <chair>", out)
+            self.ok(*self.run_cmd("consult", "codex"), "--ignore-auth")
+        self.assertIsNone(council.auth_block("codex"))  # that run succeeded: positive evidence
+        self.report_auth("codex")
+        with self.auth_providers({"codex": "ok"}):  # a fresh login is confirmed by the probe
+            self.ok(*self.run_cmd("consult", "codex"))
+        self.assertIsNone(council.auth_block("codex"))
+
+    def test_check_shows_a_stored_block_and_clear_cooldown_vouches(self):
+        self.report_auth("gemini")
+        with self.auth_providers({}):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual("auth-expired", rows["gemini"]["status"])
+        self.assertEqual("user_reported", rows["gemini"]["auth_block"]["reason_code"])
+        self.assertIn("agy", rows["gemini"]["detail"])
+        self.ok("check", "--no-quota", "--clear-cooldown", "gemini")
+        self.assertIsNone(council.auth_block("gemini"))
+
+    def test_auth_report_is_untimed(self):
+        self.refused("does not apply to auth", "chair", "report", "--member", "codex", "--reason", "auth",
+                     "--minutes", "5")
+        self.report_auth("codex")
+        self.assertEqual({}, council.load_state()["cooldowns"])
+        self.assertEqual("expired", council.load_state()["auth"]["codex"]["state"])
+
+    def test_expired_reviewers_count_against_the_vote_requirement(self):
+        self.init("--votes", "1")
+        self.report_auth("codex")
+        with self.auth_providers({}):
+            code, out = self.cli(*self.task("gemini"))  # codex is the only reviewer left
+        self.assertEqual(2, code, out)
+        self.assertIn("AUTH: codex", out)
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+
+    def test_gate_names_review_capacity_lost_to_expired_logins(self):
+        self.stage_change()
+        self.init("--votes", "1")
+        self.report_auth("codex")
+        self.report_auth("gemini")
+        code, out = self.cli(*self.gate())
+        self.assertEqual(1, code, out)
+        self.assertIn("review capacity lost to expired logins", out)
+        self.assertIn("codex login", out)
+        # A pass already bound to this diff still counts after its reviewer's login expires.
+        self.ok("check", "--no-quota", "--clear-cooldown", "codex")
+        self.ok(*self.run_cmd("review", "codex"))
+        self.report_auth("codex")
+        self.ok(*self.gate())
+
+    def test_check_reports_ready_once_fresh_evidence_clears_a_legacy_auth_cooldown(self):
+        council.save_state({"history": [], "auth": {}, "cooldowns": {
+            "codex": {"until": time.time() + 600, "reason": "AUTH failure during review"}}})
+        with self.auth_providers({"codex": "ok"}):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual(("ready", True), (rows["codex"]["status"], rows["codex"]["dispatch_ready"]))
+        self.assertNotIn("cooldown", rows["codex"]["detail"])
+        self.assertEqual(0, rows["codex"]["usage"]["cooldown_remaining_s"])
+
+    def test_unledgered_gate_names_reviewers_with_expired_logins(self):
+        self.stage_change()
+        self.report_auth("gemini")
+        self.ok("review", "--member", "codex", "--brief", self.run_dir / "brief.md", "--chairman", "claude")
+        code, out = self.cli("gate", "--dir", self.run_dir, "--chairman", "claude")
+        self.assertEqual(1, code, out)
+        self.assertIn("expired logins: gemini", out)
+        gate = json.loads((self.run_dir / "gate.json").read_text(encoding="utf-8"))
+        self.assertEqual(1, len(gate["expired_logins"]))
+
+    def test_live_check_probes_and_records_even_when_the_local_check_fails(self):
+        with self.auth_providers({"claude": "expired"}), \
+                patch.object(council.ClaudeAdapter, "check_auth",
+                             side_effect=council.MemberUnavailable("Claude CLI is not logged in.")):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual("auth-expired", rows["claude"]["status"])
+        self.assertIsNotNone(council.auth_block("claude"))
+
+    def test_check_ignores_a_stale_probe_rejection(self):
+        council.note_auth([dict(council.auth_evidence("codex", "test", "account_verified"),
+                                observed_at=time.time() + 1000)])  # a newer confirmed recovery
+        with self.auth_providers({"codex": "expired"}):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual(("ready", True), (rows["codex"]["status"], rows["codex"]["dispatch_ready"]))
+
+    def test_failed_review_retry_keeps_the_real_verdict(self):
+        self.stage_change()
+        review = ("review", "--member", "codex", "--brief", self.run_dir / "brief.md", "--chairman", "claude")
+        self.ok(*review)
+        failed = council.RunResult(member="codex", ok=False, exit_code=1, auth_problem=True)
+        with patch.object(council, "run_member", return_value=failed):
+            code, out = self.cli(*review)
+        self.assertEqual(1, code, out)
+        self.assertIn("Kept the earlier verdict", out)
+        self.assertEqual("pass", json.loads((self.run_dir / "codex.verdict.json").read_text())["verdict"])
+
+    def test_task_admission_notes_a_vote_shortfall_it_creates(self):
+        self.init()  # default: 2 votes from codex and gemini
+        out = self.ok(*self.task("codex"))
+        self.assertIn("only 1 eligible reviewer(s) remain (gemini) for the run's 2 required vote(s)", out)
+
+    def test_required_reviewer_cannot_be_assigned_the_task(self):
+        self.init("--votes", "1", "--reviewers", "gemini")
+        self.refused("required reviewer of this run", *self.task("gemini"))
+        self.assertEqual([], self.ledger()["authors"])
+
+    def test_gate_names_an_expired_login_behind_a_stale_required_review(self):
+        self.stage_change()
+        self.init("--votes", "1", "--reviewers", "codex")
+        self.ok(*self.run_cmd("review", "codex"))
+        (self.repo / "c.txt").write_text("c\n")
+        sh(self.repo, "git", "add", "c.txt")  # the change moved: codex's pass is stale
+        self.report_auth("codex")
+        code, out = self.cli(*self.gate())
+        self.assertEqual(1, code, out)
+        self.assertIn("review capacity lost to expired logins", out)
 
     def test_programmatic_offline_mode_disables_provider_probes(self):
         dispatch = council.cmd_run

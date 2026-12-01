@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -281,17 +282,20 @@ def _file_lock(lock_path: Path, timeout: float = 10.0, *, required: bool = False
 
 def _read_state_unlocked(path: Path) -> dict:
     if not path.is_file():
-        return {"history": [], "cooldowns": {}}
+        return {"history": [], "cooldowns": {}, "auth": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            auth = data.get("auth") if isinstance(data.get("auth"), dict) else {}
             return {
                 "history": data.get("history") if isinstance(data.get("history"), list) else [],
                 "cooldowns": data.get("cooldowns") if isinstance(data.get("cooldowns"), dict) else {},
+                "auth": {k: _auth_record(v) for k, v in auth.items()
+                         if k in CLOUD_MEMBERS and _auth_record_valid(v)},
             }
     except (OSError, ValueError):
         pass
-    return {"history": [], "cooldowns": {}}
+    return {"history": [], "cooldowns": {}, "auth": {}}
 
 
 def load_state() -> dict:
@@ -326,6 +330,10 @@ def save_state(state: dict) -> None:
 def record_usage(target: str, kind: str, result: "RunResult", tier: str | None = None,
                  model: str | None = None, cooldown_seconds: int = 3600) -> None:
     path = _state_file()
+    # Auth is settled when the CLI starts, so date runtime auth evidence to its launch: a recovery
+    # confirmed while this run was finishing, snapshotting or waiting for the lock stays newer.
+    started = (result.started_at if _auth_number(result.started_at)
+               else time.time() - max(0.0, _safe_float(result.seconds)))
     with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
         now = time.time()
         state = _read_state_unlocked(path)
@@ -339,17 +347,144 @@ def record_usage(target: str, kind: str, result: "RunResult", tier: str | None =
             "quota_hit": result.quota_hit,
             "seconds": result.seconds,
         })
-        # An auth failure only counts when the CLI itself ran and failed; a local pre-flight
-        # check is re-evaluated every time, so it must not linger after the user logs in.
-        auth_failed = result.auth_problem and result.exit_code not in (0, None) and not result.ok
-        if (result.quota_hit or auth_failed) and cooldown_seconds > 0:
+        # Runtime output mixes the provider's and its tools' diagnostics (a Git or GitHub OAuth error
+        # reads like a login failure), so an auth-looking failure never blocks by itself: the caller
+        # confirms it with the member's live probe (confirm_runtime_auth). A success is positive.
+        if result.quota_hit and cooldown_seconds > 0:
             state["cooldowns"][target] = {
                 "until": round(now + cooldown_seconds, 2),
-                "reason": f"{'QUOTA hit' if result.quota_hit else 'AUTH failure'} during {kind}",
+                "reason": f"QUOTA hit during {kind}",
             }
         elif result.ok and "user report" not in str(state["cooldowns"].get(target, "user report")):
             del state["cooldowns"][target]
+        if result.ok and target in CLOUD_MEMBERS:
+            evidence = auth_evidence(target, f"runtime {kind}", "account_verified")
+            evidence["observed_at"] = started
+            _note_auth_unlocked(state, evidence)
         _write_state_unlocked(path, state)
+
+
+# ---------------------------------------------------------------------------
+# Subscription auth blocks (untimed: cleared by fresh positive evidence)
+# ---------------------------------------------------------------------------
+AUTH_RECORD_STATES = ("ok", "expired")
+LEGACY_AUTH_COOLDOWN = "AUTH failure"
+
+
+AUTH_RECORD_FIELDS = ("state", "observed_at", "since", "source", "reason_code")
+
+
+def _auth_number(value) -> bool:
+    # Bounded before isfinite: a huge JSON integer would raise OverflowError there.
+    return type(value) in (int, float) and -1e15 < value < 1e15 and math.isfinite(value)
+
+
+def _auth_record_valid(rec) -> bool:
+    return (isinstance(rec, dict) and rec.get("state") in AUTH_RECORD_STATES
+            and _auth_number(rec.get("observed_at")) and _auth_number(rec.get("since", rec.get("observed_at")))
+            and isinstance(rec.get("source"), str) and isinstance(rec.get("reason_code"), str))
+
+
+def _auth_record(rec: dict) -> dict:
+    """Only the fixed fields, so stray keys in the file never reach check output."""
+    return {"state": rec["state"], "observed_at": rec["observed_at"],
+            "since": rec.get("since", rec["observed_at"]), "source": rec["source"][:80],
+            "reason_code": rec["reason_code"][:40]}
+
+
+def _note_auth_unlocked(state: dict, evidence: AuthEvidence) -> bool:
+    """Keep the newest confirmed observation per member. Unknown evidence changes nothing, and an
+    older in-flight rejection can never overwrite a newer confirmed recovery (or vice versa)."""
+    if evidence["state"] not in AUTH_RECORD_STATES:
+        return False
+    member = evidence["member"]
+    old = state.setdefault("auth", {}).get(member)
+    if old and old["observed_at"] > evidence["observed_at"]:
+        return False
+    since = old.get("since", old["observed_at"]) if old and old["state"] == evidence["state"] else evidence["observed_at"]
+    # Unrounded, so ordering between close observations is exact.
+    state["auth"][member] = {"state": evidence["state"], "observed_at": float(evidence["observed_at"]),
+                             "since": float(since), "source": evidence["source"][:80],
+                             "reason_code": evidence["reason_code"]}
+    if evidence["state"] == "ok":
+        if _legacy_auth_cooldown(state.get("cooldowns", {}).get(member)):
+            del state["cooldowns"][member]
+    return True
+
+
+def note_auth(evidence_items) -> None:
+    """Persist confirmed auth observations (sanitized evidence only) in the state file."""
+    items = [e for e in evidence_items if e and e.get("state") in AUTH_RECORD_STATES]
+    if not items:
+        return
+    path = _state_file()
+    with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
+        state = _read_state_unlocked(path)
+        if any([_note_auth_unlocked(state, e) for e in items]):
+            _write_state_unlocked(path, state)
+
+
+def confirm_runtime_auth(args, config: dict, result: "RunResult") -> None:
+    """After a run failed with an auth-looking diagnostic, ask the member's own live probe (no
+    model quota). Only what the probe confirms is saved, so tool errors never block a member."""
+    member = result.member
+    if not (result.auth_problem and member in CLOUD_MEMBERS and getattr(args, "quota", False)
+            and not getattr(args, "ignore_auth", False)):
+        return
+    snapshot = _quota_snapshot(member, config["members"][member])
+    evidence = snapshot.get("auth")
+    note_auth([evidence])
+    if evidence and evidence.get("state") == "expired":
+        result.notes.append("The login check confirmed it; the member stays blocked until it is fixed.")
+    else:
+        result.notes.append("The login check could not confirm it, so no block was recorded.")
+
+
+def _legacy_auth_cooldown(cd) -> bool:
+    """Timed auth outages written by earlier releases: runtime failures and `chair report --reason auth`."""
+    reason = str(cd.get("reason", "")) if isinstance(cd, dict) else ""
+    return reason.startswith(LEGACY_AUTH_COOLDOWN) or reason == "user report: auth"
+
+
+def auth_block(member: str, state: dict | None = None) -> dict | None:
+    """The member's current auth block, or None. A legacy timed AUTH cooldown still counts while
+    it lasts, so upgrading keeps the outage; fresh positive evidence clears either."""
+    st = load_state() if state is None else state
+    rec = st.get("auth", {}).get(member)
+    if rec and rec["state"] == "expired":
+        return rec
+    cd = st.get("cooldowns", {}).get(member)
+    if not rec and _legacy_auth_cooldown(cd) and _safe_float(cd.get("until")) > time.time():
+        return {"state": "expired", "observed_at": 0.0, "since": 0.0, "source": "legacy cooldown",
+                "reason_code": "credential_rejected"}
+    return None
+
+
+def effective_auth_block(member: str, evidence: AuthEvidence | None, state: dict) -> AuthEvidence | None:
+    """The single admission decision for `check` and dispatch: the newest confirmed observation
+    wins. A fresh probe rejection counts unless a newer stored observation exists (it may not have
+    been saved); otherwise the stored block decides, keeping its original observation time."""
+    stored = state.get("auth", {}).get(member)
+    fresh = evidence and evidence.get("state") in AUTH_RECORD_STATES and not (
+        stored and stored["observed_at"] > evidence["observed_at"])
+    if fresh and evidence["state"] == "expired":
+        return evidence
+    if fresh:  # a confirmed success counts even if saving it failed (lock timeout, write error)
+        return None
+    if block := auth_block(member, state):
+        return AuthEvidence(member=member, state="expired", source=block["source"],
+                            observed_at=block["observed_at"], reason_code=block["reason_code"])
+    return None
+
+
+def auth_block_text(member: str, block: dict) -> str:
+    when = ""
+    if block.get("since"):
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            when = time.strftime(" since %Y-%m-%d %H:%M UTC", time.gmtime(block["since"]))
+    return (f"{member}: login expired{when} ({block['source']}). {_login_instruction(member)} Then run "
+            f"`check --chairman <chair>` to confirm, or `check --clear-cooldown {member}` if the CLI "
+            "cannot confirm it.")
 
 
 def usage_summary(target: str, state: dict | None = None, now: float | None = None) -> dict:
@@ -378,10 +513,17 @@ def clear_cooldown(target: str) -> None:
     path = _state_file()
     with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
         state = _read_state_unlocked(path)
+        # Every member gets a watermark, so no rejection that began before the clear can land after it.
+        targets = list(CLOUD_MEMBERS) if target == "all" else [target]
         if target == "all":
             state["cooldowns"] = {}
         else:
             state["cooldowns"].pop(target, None)
+        # The user vouches for a fresh login. Record it as positive evidence (not a deletion) so an
+        # older in-flight rejection of the previous login cannot restore the block afterwards.
+        for member in targets:
+            if member in CLOUD_MEMBERS:
+                _note_auth_unlocked(state, auth_evidence(member, "user vouched", "user_vouched"))
         _write_state_unlocked(path, state)
 
 
@@ -405,6 +547,7 @@ class RunResult:
     seconds: float = 0.0
     notes: list[str] = field(default_factory=list)
     refused: bool = False
+    started_at: float | None = None  # when the CLI was launched; dates runtime auth evidence
 
     @property
     def failure_status(self) -> str:
@@ -531,8 +674,10 @@ class CodexAdapter(Adapter):
             raise MemberUnavailable("Codex is not logged in (run `codex login`).")
         try:
             data = json.loads(auth.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise MemberUnavailable(f"Cannot read Codex auth state: {exc}")
+        except (OSError, ValueError, RecursionError) as exc:  # ValueError covers bad JSON and UTF-8
+            raise MemberUnavailable(f"Cannot read Codex auth state ({type(exc).__name__}).")
+        if not isinstance(data, dict):
+            raise MemberUnavailable("Codex auth state has an unexpected shape.")
         if data.get("auth_mode") != "chatgpt":
             raise MemberUnavailable("Codex is not using ChatGPT subscription auth.")
         if data.get("OPENAI_API_KEY"):
@@ -841,6 +986,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
         out_file.unlink()
     result = RunResult(member=name, ok=False, model_used=model or cfg.get("model"), effort_used=effort)
     start = time.time()
+    result.started_at = start
     try:
         adapter.executable()
     except MemberUnavailable as exc:
@@ -2112,6 +2258,8 @@ def member_availability(name: str, cfg: dict, state: dict) -> dict:
     except MemberUnavailable as exc:
         return dict(row, reason=str(exc))
     row["auth"] = "unknown" if name == "gemini" else "local-config"
+    if block := auth_block(name, state):
+        return dict(row, auth="expired", auth_since=block.get("since"), reason=auth_block_text(name, block))
     if usage["cooldown_remaining_s"]:
         return dict(row, reason=f"cooldown {usage['cooldown_remaining_s']}s ({usage['cooldown_reason']})")
     return dict(row, eligible=True)
@@ -2199,8 +2347,19 @@ def _cmd_chair(args, config) -> int:
             raise ChairError(f"Unknown member: {args.member}")
         if args.minutes is not None and args.minutes <= 0:
             raise ChairError("--minutes must be positive.")
-        seconds = args.minutes * 60 if args.minutes else int(config.get("quota_cooldown_seconds", 3600))
         path = _state_file()
+        if args.reason == "auth":
+            if args.minutes is not None:
+                raise ChairError("--minutes does not apply to auth: a login block lasts until the login is fixed.")
+            with _file_lock(path.with_suffix(".lock"), required=True):
+                state = _read_state_unlocked(path)
+                _note_auth_unlocked(state, auth_evidence(args.member, "user report", "user_reported"))
+                _write_state_unlocked(path, state, required=True)
+            print(f"{args.member}: blocked until its login is fixed. {_login_instruction(args.member)} "
+                  f"Next: chair status --dir <run>; after logging in, check --chairman <chair> confirms it "
+                  f"(or check --clear-cooldown {args.member}).")
+            return 0
+        seconds = args.minutes * 60 if args.minutes else int(config.get("quota_cooldown_seconds", 3600))
         with _file_lock(path.with_suffix(".lock"), required=True):
             state = _read_state_unlocked(path)
             state["cooldowns"][args.member] = {"until": round(time.time() + seconds, 2),
@@ -2437,21 +2596,22 @@ def add_chair_commands(sub) -> None:
 # ---------------------------------------------------------------------------
 # CLI commands: check, consult/ask/review, gate, task, cleanup, install
 # ---------------------------------------------------------------------------
-def _quota_unavailable(status: str, reason: str) -> dict:
-    return {"status": status, "reason": reason, "observed_at": None, "source": None, "buckets": []}
+def _quota_unavailable(status: str, reason: str, member: str = "") -> dict:
+    return {"status": status, "reason": reason, "observed_at": None, "source": None, "buckets": [],
+            "auth": auth_evidence(member, "none", "not_checked")}
 
 
 def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executable: str | None = None,
                     deadline: float | None = None) -> dict:
     if not cfg.get("enabled"):
-        return _quota_unavailable("skipped", "disabled")
+        return _quota_unavailable("skipped", "disabled", name)
     catalog = executable is not None
     if executable is None:
         adapter = ADAPTERS[name](cfg)
         try:
             executable = adapter.executable()
         except MemberUnavailable:
-            return _quota_unavailable("unavailable", "CLI unavailable")
+            return _quota_unavailable("unavailable", "CLI unavailable", name)
     configured = (resolve_tier(cfg, tier)[0] for tier in (None, *TIERS))
     models = sorted({item for item in (model, *configured) if isinstance(item, str) and item})
     return probe_quota(name, executable, scrubbed_env(), deadline=deadline, models=models,
@@ -2581,8 +2741,9 @@ def _admit_quota(scope, name: str, model: str | None, snapshot: dict, assessment
 
 def _auth_refusal(evidence: AuthEvidence) -> str:
     member = evidence["member"]
-    reason = ("no local subscription login" if evidence["reason_code"] == "signed_out"
-              else "subscription credentials were rejected")
+    reason = {"signed_out": "no local subscription login",
+              "user_reported": "login reported expired by the user"}.get(
+        evidence["reason_code"], "subscription credentials were rejected")
     return f"{member}: {reason}. {_login_instruction(member)}"
 
 
@@ -2596,9 +2757,12 @@ def _dispatch_preflight_options(args) -> tuple[bool, bool]:
 class AuthPreflightError(ChairError):
     """Dispatch was refused with confirmed subscription auth evidence."""
 
-    def __init__(self, evidence: list[AuthEvidence]):
+    def __init__(self, evidence: list[AuthEvidence], prefix: str = ""):
         self.evidence = tuple(evidence)
-        super().__init__("\n".join(f"AUTH: {_auth_refusal(item)}" for item in self.evidence))
+        super().__init__((prefix + "\n" if prefix else "")
+                         + "\n".join(f"AUTH: {_auth_refusal(item)}" for item in self.evidence)
+                         + "\nAfter logging in, `check --chairman <chair>` confirms it (or `check --clear-cooldown "
+                           "<member>` when the CLI cannot); `--ignore-auth` skips this check once.")
 
 
 def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0,
@@ -2613,12 +2777,19 @@ def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewer
                                          deadline=deadline)
                      for member, choice in targets.items()}
         snapshots = {member: future.result() for member, future in snapshots.items()}
+    note_auth(snapshot.get("auth") for snapshot in snapshots.values())
+    expired = {}
     if auth:
-        blockers = dict.fromkeys([name, *sorted(required)])
-        expired = [evidence for member in blockers
-                   if (evidence := snapshots.get(member, {}).get("auth")) and evidence["state"] == "expired"]
-        if expired:
-            raise AuthPreflightError(expired)
+        state = load_state()
+        for member in targets:
+            if found := effective_auth_block(member, snapshots.get(member, {}).get("auth"), state):
+                expired[member] = found
+        blockers = [m for m in dict.fromkeys([name, *sorted(required)]) if m in expired]
+        out = [m for m in reviewers if m in expired]
+        if out and len(reviewers) - len(out) < votes:
+            blockers += [m for m in out if m not in blockers]
+        if blockers:
+            raise AuthPreflightError([expired[m] for m in blockers])
     if not quota:
         return
     # A probe observes its own current directory. Dispatch flags and worktree
@@ -2630,13 +2801,21 @@ def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewer
     if name in exhausted:
         raise ChairError(_quota_refusal(name, assessments[name]) + ". Use --ignore-quota to override Council preflight.")
     exhausted_reviewers = exhausted.intersection(reviewers)
-    blocked = exhausted_reviewers.intersection(required)
-    if exhausted_reviewers and len(reviewers) - len(exhausted_reviewers) < votes:
+    required_exhausted = exhausted_reviewers.intersection(required)
+    # Reviewers lost to auth and to quota together must leave enough votes.
+    logged_out = set(expired).intersection(reviewers)
+    short_by_quota = len(reviewers) - len(exhausted_reviewers) < votes
+    short_together = len(reviewers) - len(exhausted_reviewers | logged_out) < votes
+    blocked = set(required_exhausted)
+    if exhausted_reviewers and short_together:
         blocked |= exhausted_reviewers
     if blocked:
         details = ", ".join(_quota_refusal(peer, assessments[peer]) for peer in sorted(blocked))
-        raise ChairError(f"Required review capacity exhausted. {details}. "
-                         "Use --ignore-quota to override Council preflight.")
+        message = f"Required review capacity exhausted. {details}. Use --ignore-quota to override Council preflight."
+        if logged_out and short_together and not short_by_quota and not required_exhausted:
+            # The logins made the difference: keep their typed evidence for callers (resume needs it).
+            raise AuthPreflightError([expired[m] for m in sorted(logged_out)], prefix=message)
+        raise ChairError(message)
     if name in assessments:
         target = assessments[name]
         if target["status"] in ("near", "critical"):
@@ -2670,10 +2849,11 @@ def cmd_check(args, config):
         try:
             exe = adapter.executable()
             if live:
+                # Probe even when the local check fails, so a sign-out is typed and recorded.
                 ready_executables[name] = exe
-                detail = exe
-            else:
-                detail = f"{exe} — {adapter.check_auth()}"
+            # Local auth-mode checks (e.g. API-key billing) apply in both modes.
+            local = adapter.check_auth()
+            detail = exe if live else f"{exe} — {local}"
             status = "cooldown" if usage["cooldown_remaining_s"] > 0 else "ready"
             if usage["cooldown_remaining_s"] > 0:
                 detail += f" (cooldown {usage['cooldown_remaining_s']}s)"
@@ -2690,16 +2870,31 @@ def cmd_check(args, config):
                                          deadline=deadline)
                        for name, exe in ready_executables.items()}
             live_quota = {name: future.result() for name, future in futures.items()}
+    note_auth(snapshot.get("auth") for snapshot in live_quota.values())
+    state = load_state()
     for row in member_rows:
         status = "unavailable" if live and row["status"] == "NOT READY" else "skipped"
         reason = {"unavailable": "CLI or subscription auth unavailable", "skipped": "quota probe skipped"}[status]
-        row["quota"] = live_quota.get(row["name"], _quota_unavailable(status, reason))
+        row["quota"] = live_quota.get(row["name"], _quota_unavailable(status, reason, row["name"]))
         evidence = row["quota"].get("auth") or auth_evidence(row["name"], "none", "not_checked")
         row["auth"] = evidence
-        if evidence["state"] == "expired":
+        block = auth_block(row["name"], state) if row["status"] != "disabled" else None
+        row["auth_block"] = block
+        decided = effective_auth_block(row["name"], evidence, state) if row["status"] != "disabled" else None
+        if (row["status"] == "cooldown" and not decided and evidence["state"] == "ok"
+                and _legacy_auth_cooldown(state.get("cooldowns", {}).get(row["name"]))):
+            # Fresh confirmed login whose save failed: agree with dispatch, which admits the member.
+            row.update(status="ready", detail=row["detail"].split(" (cooldown ")[0])
+        # Fresh evidence may have just cleared a legacy AUTH cooldown; report the state after it.
+        row["usage"] = usage_summary(row["name"], state, now)
+        if row["status"] == "cooldown" and not row["usage"]["cooldown_remaining_s"]:
+            row.update(status="ready", detail=row["detail"].split(" (cooldown ")[0])
+        if decided and decided is evidence:
             row.update(status="auth-expired", detail=_auth_refusal(evidence))
         elif evidence["reason_code"] == "non_subscription":
             row.update(status="NOT READY", detail="Subscription auth is not configured.")
+        elif decided:
+            row.update(status="auth-expired", detail=auth_block_text(row["name"], block or decided))
         row["dispatch_ready"] = row["status"] == "ready"
         row["profiles"], row["models"] = _quota_profiles(config["members"][row["name"]], row["quota"])
 
@@ -2917,6 +3112,7 @@ def _cmd_run(args, config, kind: str, scope):
                         model=model, effort=effort)
     record_usage(args.member, kind, result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
+    confirm_runtime_auth(args, config, result)
 
     answer_path = out_dir / f"{args.member}.md"
     if op:
@@ -2948,8 +3144,9 @@ def _cmd_run(args, config, kind: str, scope):
         if diff_fingerprint(workspace) != input_fingerprint:
             result.notes.append("The change moved during the review; this verdict will be stale.")
         verdict_path = out_dir / f"{args.member}.verdict.json"
-        if op and not result.ok and _blocks_same_change(verdict_path, verdict):
-            result.notes.append("Kept the earlier blocking verdict on this same change.")
+        if not result.ok and _keeps_real_verdict(verdict_path, verdict):
+            # A failed retry (an expired login, say) is no verdict: keep the real one on this change.
+            result.notes.append("Kept the earlier verdict on this same change.")
         else:
             verdict_path.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
         meta["verdict"] = verdict["verdict"]
@@ -2965,13 +3162,14 @@ def _cmd_run(args, config, kind: str, scope):
     return 0 if result.ok else 1
 
 
-def _blocks_same_change(path: Path, new: dict) -> bool:
-    """Whether `path` holds a real non-pass verdict on the same diff and epoch as the failed run `new`."""
+def _keeps_real_verdict(path: Path, new: dict) -> bool:
+    """Whether `path` holds a real verdict (pass or blocking) on the same diff, and the same run and
+    epoch when ledgered, as the failed run `new`, so the failure must not replace it."""
     try:
         old = json.loads(path.read_text(encoding="utf-8"))
-        return (old["verdict"] in ("revise", "reject", "unparseable")
-                and all(old[k] == new[k] for k in ("fingerprint", "run_id", "epoch")))
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return (old["verdict"] in ("pass", "revise", "reject", "unparseable")
+                and all(old.get(k) == new.get(k) for k in ("fingerprint", "run_id", "epoch")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return False
 
 
@@ -3132,6 +3330,15 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         for m in eligible:
             if m not in missing and m not in by_member:
                 missing.append(m)
+    # Policy eligibility is unchanged; name the review capacity a login outage removed (ledgered or
+    # not, enforced or not). A pass already bound to this diff still counts after a login expires.
+    auth_state = load_state()
+    owing = [*missing, *(v["member"] for v in verdicts if v["member"] in required
+                         and (is_stale(v) or v["verdict"] == "unavailable"))]
+    auth_lost = [auth_block_text(m, block) for m in dict.fromkeys(owing)
+                 if (block := auth_block(m, auth_state))]
+    if auth_lost and ledger:
+        paused.append("review capacity lost to expired logins: " + "; ".join(auth_lost))
     gate = {
         "decision": decision,
         "members": {m: vs[0]["verdict"] if len(vs) == 1 else combine(vs)
@@ -3144,6 +3351,8 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         "findings": [dict(f, member=v["member"]) for v in verdicts for f in v.get("findings", [])],
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    if auth_lost:
+        gate["expired_logins"] = auth_lost
     owner = {}
     if ledger:
         owner = {"run": str(out_dir), "run_id": ledger["run_id"], "epoch": ledger["epoch"]}
@@ -3169,6 +3378,7 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
           + f" | findings: {counts}" + (f" | stale: {stale}" if stale else "")
           + (f" | missing: {missing}" if missing else "")
           + (f" | PAUSED: {'; '.join(paused)}" if paused else "")
+          + (f" | expired logins: {'; '.join(auth_lost)}" if auth_lost and not ledger else "")
           + (f" | chair review ignored: {gate['chair_review_ignored']}" if gate.get("chair_review_ignored") else ""))
     return 0 if decision == "pass" else 1
 
@@ -3394,6 +3604,19 @@ def _cmd_task(args, config, scope):
               "committed to the main checkout.", file=sys.stderr)
         return 2
     ledger_dir, op = run_ledger(run_dir, args, repo), None
+    if ledger_dir:
+        admission = load_ledger(ledger_dir)
+        if args.member in admission["policy"]["reviewers"]:
+            # It would become an author, and the run's fixed reviewer requirement could never be met.
+            # (Best effort: a concurrent `gate --require` naming this worker is a known gap.)
+            raise ChairError(f"{args.member} is a required reviewer of this run and cannot author its work; "
+                             "assign the task to another worker.")
+        left = _enabled_reviewers(config, {args.member, *barred_reviewers(admission)})
+        if len(left) < admission["policy"]["votes"]:
+            # The fixed policy pauses rather than lowers (see Chair failover); say so before the work.
+            print(f"Note: with {args.member} as an author only {len(left)} eligible reviewer(s) remain "
+                  f"({', '.join(left) or 'none'}) for the run's {admission['policy']['votes']} required "
+                  "vote(s); the gate will pause unless the user accepts a different standard.", file=sys.stderr)
     tier = getattr(args, "tier", None)
     model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
                                  effort=getattr(args, "effort", None))
@@ -3472,6 +3695,7 @@ def _cmd_task(args, config, scope):
     after = snapshot(repo)
     record_usage(args.member, "task", result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
+    confirm_runtime_auth(args, config, result)
 
     violations = [f"main checkout {key} changed during the run"
                   for key in ("head", "branch", "index", "worktree", "untracked", "ignored",

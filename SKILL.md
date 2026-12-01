@@ -43,7 +43,7 @@ Modes:
 4. Run the **other two** voting cloud members in parallel (pass `--tier standard`, or `--tier deep` for hard architecture):
    `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --member <peerA> --brief <dir>/brief.md --tier standard`
    `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --member <peerB> --brief <dir>/brief.md --tier standard`
-   *(For `/council <question>`, use `ask` instead of `consult`.)*
+   *(For `/council <question>`, use `ask` instead of `consult`.)* If a peer stops with `AUTH`, relay its login command to the user and continue with the remaining peer; label the synthesis partial and name whose input is missing.
 5. Read `<dir>/<peerA>.md` and `<dir>/<peerB>.md`. Write `<dir>/synthesis.md` containing:
    - **Recommended plan** (crediting what came from whom and resolving the key disagreement).
    - **Adaptive task plan**: keep cohesive jobs as a **single task**; split larger jobs into sub-tasks (`step1`, `step2`, ...) only when pieces genuinely fit different workers (e.g., boilerplate/tests to `ollama`, tricky core logic to a cloud agent).
@@ -96,7 +96,7 @@ Assign each task using live availability (`check --json`) and task fit:
    - `DONE`: continue to review.
    - `VIOLATION`: the worker touched a disallowed/protected path, committed, or altered the main checkout. **Do not use the work.** Verify `git status` on the main checkout, report in one line, and run `cleanup --dir <dir> --discard`.
    - `DENIED` (`gemini` tried a shell command): review staged edits like `DONE`, or re-brief.
-   - `AUTH` before dispatch. Ask the user to run the printed login command. This happens before task worktree creation and author journaling.
+   - `AUTH` before dispatch. Ask the user to run the printed login command. This happens before task worktree creation and author journaling. Meanwhile route around the member: re-assign the task, run `ask`/`consult` with the peers that remain and name whose input is missing, and let a gate that lacks capacity pause rather than lowering its policy.
    - `REFUSED`. Rephrase the brief and inspect any existing task worktree before retrying.
    - `QUOTA` / `FAILED` / runtime `AUTH`. Report the failure and inspect any existing task worktree before retrying.
 5. Review the staged diff (`git -C <worktree> diff --cached`) and run the test suite in `<worktree>`.
@@ -161,7 +161,7 @@ Follow these tiers whether or not `scripts/policy_gate.py` is installed as a hoo
 ## Troubleshooting Failures
 
 - `QUOTA`: `council.py` marks a 60-minute cooldown in `~/.council/state.json` (clear early with `council.py check --clear-cooldown <member>`). A cooled-down member is not listed as a dispatchable peer; no cooldown does not prove quota remains. Route tasks to `ollama` or an available member. If the chair is affected, see Chair failover.
-- Confirmed expiry in `ask`, `consult`, `review`, or `task` stops dispatch with `AUTH`. `check` shows `auth-expired` and the host login command. `--ignore-quota` keeps this check. `--ignore-auth` skips preflight auth enforcement and the worker still checks login at startup.
+- Confirmed expiry in `ask`, `consult`, `review`, or `task` stops dispatch with `AUTH`, including for a reviewer the run cannot do without. A runtime `AUTH` failure is confirmed with the member's live login check before anything is saved, so a tool's own login error never blocks the member. The block is saved and lasts until fresh positive evidence: a `check` (or dispatch) whose probe confirms the login, or any successful run. If the CLI cannot confirm it, the user's `check --clear-cooldown <member>` vouches for the new login. `chair report --reason auth` records a user-reported expiry the same way (no `--minutes`). `check` shows `auth-expired` and the host login command; the gate names review capacity lost to expired logins, and a pass already bound to the diff still counts. `--ignore-quota` keeps this check. `--ignore-auth` skips preflight auth enforcement and the worker still checks login at startup.
 - `AUTH` on `gemini`: run `agy` interactively once to refresh cached login.
 - `AUTH` on `codex`: run `codex login` with a ChatGPT subscription (not an API key).
 - `AUTH` on `claude`: run `claude auth login` with a claude.ai subscription.
