@@ -96,7 +96,9 @@ Assign each task using live availability (`check --json`) and task fit:
    - `DONE`: continue to review.
    - `VIOLATION`: the worker touched a disallowed/protected path, committed, or altered the main checkout. **Do not use the work.** Verify `git status` on the main checkout, report in one line, and run `cleanup --dir <dir> --discard`.
    - `DENIED` (`gemini` tried a shell command): review staged edits like `DONE`, or re-brief.
-   - `QUOTA` / `AUTH` / `FAILED`: report in one line; re-route to an available worker or do it yourself.
+   - `AUTH` before dispatch. Ask the user to run the printed login command. This happens before task worktree creation and author journaling.
+   - `REFUSED`. Rephrase the brief and inspect any existing task worktree before retrying.
+   - `QUOTA` / `FAILED` / runtime `AUTH`. Report the failure and inspect any existing task worktree before retrying.
 5. Review the staged diff (`git -C <worktree> diff --cached`) and run the test suite in `<worktree>`.
 6. **Cross-review & Gate**:
    - Write `<dir>/review.md` describing the goal and acceptance criteria.
@@ -159,8 +161,10 @@ Follow these tiers whether or not `scripts/policy_gate.py` is installed as a hoo
 ## Troubleshooting Failures
 
 - `QUOTA`: `council.py` marks a 60-minute cooldown in `~/.council/state.json` (clear early with `council.py check --clear-cooldown <member>`). A cooled-down member is not listed as a dispatchable peer; no cooldown does not prove quota remains. Route tasks to `ollama` or an available member. If the chair is affected, see Chair failover.
+- Confirmed expiry in `ask`, `consult`, `review`, or `task` stops dispatch with `AUTH`. `check` shows `auth-expired` and the host login command. `--ignore-quota` keeps this check. `--ignore-auth` skips preflight auth enforcement and the worker still checks login at startup.
 - `AUTH` on `gemini`: run `agy` interactively once to refresh cached login.
 - `AUTH` on `codex`: run `codex login` with a ChatGPT subscription (not an API key).
 - `AUTH` on `claude`: run `claude auth login` with a claude.ai subscription.
+- `REFUSED` means the provider flagged the brief for content policy. Rephrase the brief before retrying.
 - `OFFLINE` / `NO MODELS` on `ollama`: start Ollama and pull a coding model (e.g., `ollama pull qwen2.5-coder:14b`).
 - `pywinpty` missing (Windows only): `pip install pywinpty` (ask the user first — Tier 2 dependency install).

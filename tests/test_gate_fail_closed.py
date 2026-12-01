@@ -345,6 +345,55 @@ class MemberAuthTest(unittest.TestCase):
             self.assertTrue(json.loads((Path(tmp) / "codex.meta.json").read_text())["auth_problem"])
             plain.assert_not_called()
 
+    def test_runtime_diagnostics_are_classified_and_redacted_before_publication(self):
+        sentinel = "test-secret-token-do-not-publish"
+        auth_words = ("token expired", "invalid_grant", "refresh token revoked",
+                      "please re-authenticate", "401 Unauthorized")
+        refusal = "ERROR: This content was flagged for possible cybersecurity risk."
+        cases = [(1, f"{words}: {sentinel}", "AUTH") for words in auth_words]
+        cases += [(1, f"{refusal} {sentinel}", "REFUSED"),
+                  (1, "This content was flagged for possible cybersecurity risk in a previous run.", "FAILED"),
+                  (1, "Copied from the brief:\nThe token expired.", "FAILED"),
+                  (0, f"{refusal} " + ", ".join(auth_words), "ok")]
+        config = {"members": {"codex": {"enabled": True}}, "timeout_seconds": 10}
+        for exit_code, stderr, status in cases:
+            with self.subTest(exit_code=exit_code, status=status, stderr=stderr), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                brief = root / "brief.md"
+                brief.write_text("Review this text.\nThe token expired.", encoding="utf-8")
+                args = argparse.Namespace(member="codex", brief=str(brief), workspace=tmp, timeout=10)
+                out = io.StringIO()
+
+                def plain(argv, *unused):
+                    provider_file = Path(argv[argv.index("--output-last-message") + 1])
+                    raw = ("Review finding example: " + ", ".join(auth_words)) if exit_code == 0 else sentinel
+                    provider_file.write_text(raw, encoding="utf-8")
+                    return subprocess.CompletedProcess(argv, exit_code, "", stderr)
+
+                with patch.object(council.CodexAdapter, "executable", return_value="fake-codex"), \
+                        patch.object(council.CodexAdapter, "check_auth", return_value="ready"), \
+                        patch.object(council, "_run_plain", side_effect=plain), \
+                        patch.object(council, "diff_fingerprint", return_value="fixture-fingerprint"), \
+                        patch.object(council, "_state_file", return_value=root / "state.json"), \
+                        contextlib.redirect_stdout(out):
+                    code = council.cmd_run(args, config, "review")
+                self.assertEqual(0 if status == "ok" else 1, code, out.getvalue())
+                self.assertIn(f"codex: {status}", out.getvalue())
+                meta = json.loads((root / "codex.meta.json").read_bytes())
+                self.assertEqual(status == "AUTH", meta["auth_problem"])
+                self.assertEqual(status == "REFUSED", meta["refused"])
+                if status in ("AUTH", "REFUSED"):
+                    self.assertFalse((root / "codex.raw.md").exists())
+                    self.assertNotIn(sentinel, out.getvalue())
+                    for artifact in root.iterdir():
+                        if artifact.is_file():
+                            self.assertNotIn(sentinel.encode(), artifact.read_bytes(), str(artifact))
+                if status == "REFUSED":
+                    self.assertIn("Rephrase", out.getvalue())
+                    state = json.loads((root / "state.json").read_bytes())
+                    self.assertEqual({}, state["cooldowns"])
+
 
 if __name__ == "__main__":
     unittest.main()

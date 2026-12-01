@@ -12,8 +12,11 @@ import subprocess
 import threading
 import time
 from datetime import datetime
+from typing import Literal, TypedDict
 
 MAX_OUTPUT = 4 * 1024 * 1024
+PROBE_TIMEOUT = 8
+LOCAL_STATUS_TIMEOUT = 2
 SHAPE_ERROR = ("unrecognized provider response", "unsupported")
 CLAUDE_ARGS = ("-p --input-format stream-json --output-format stream-json --verbose --safe-mode"
                " --strict-mcp-config --no-session-persistence --permission-prompts none").split()
@@ -24,6 +27,31 @@ AGY_GROUPS = {"gemini": ("Gemini models", ("gemini-",)),
               "3p": ("Claude and GPT-OSS models", ("claude-", "gpt-oss-"))}
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}")
 SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()/-]{0,79}")
+
+
+AuthReason = Literal["not_checked", "inconclusive", "signed_out", "credential_rejected",
+                     "non_subscription", "local_expiry_unconfirmed", "account_verified"]
+AuthState = Literal["ok", "expired", "unknown"]
+
+
+class AuthEvidence(TypedDict):
+    """Sanitized observation. Timestamps are Unix seconds at observation time."""
+
+    member: str
+    state: AuthState
+    source: str
+    observed_at: float
+    reason_code: AuthReason
+
+
+_AUTH_STATES: dict[AuthReason, AuthState] = {
+    "signed_out": "expired", "credential_rejected": "expired", "account_verified": "ok",
+}
+
+
+def auth_evidence(member: str, source: str, reason: AuthReason = "inconclusive") -> AuthEvidence:
+    return AuthEvidence(member=member, state=_AUTH_STATES.get(reason, "unknown"), source=source,
+                        observed_at=time.time(), reason_code=reason)
 
 
 class _ProbeError(Exception):  # fixed, sanitized text only: never provider output
@@ -48,14 +76,15 @@ def _kill_tree(proc) -> None:
 class _Child:
     """One provider process: stdout pumped by a thread, every read bound to the deadline."""
 
-    def __init__(self, argv: list, env: dict, deadline: float):
+    def __init__(self, argv: list, env: dict, deadline: float, *, merge_stderr: bool = False):
         self.deadline = deadline
         self.remaining()
         group = ({"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)}
                  if os.name == "nt" else {"start_new_session": True})
         try:
-            self.proc = subprocess.Popen(argv, env=dict(env), stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **group)
+            self.proc = subprocess.Popen(
+                argv, env=dict(env), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL, **group)
         except (OSError, ValueError):
             raise _ProbeError("could not start provider CLI") from None
         self.lines: queue.Queue = queue.Queue()
@@ -69,8 +98,8 @@ class _Child:
         if exc_type is None:
             self.close_input()
             with contextlib.suppress(subprocess.TimeoutExpired):
-                self.proc.wait(timeout=1)
-            self.reader.join(timeout=0.5)
+                self.proc.wait(timeout=max(0, min(1, self.deadline - time.monotonic())))
+            self.reader.join(timeout=max(0, min(0.5, self.deadline - time.monotonic())))
         # A live reader after exit means a descendant still holds the pipe.
         if exc_type is not None or self.proc.poll() is None or self.reader.is_alive():
             _kill_tree(self.proc)
@@ -85,7 +114,8 @@ class _Child:
         try:
             while total <= MAX_OUTPUT and (line := self.proc.stdout.readline(MAX_OUTPUT + 1)):
                 total += len(line)
-                self.lines.put(line)
+                if total <= MAX_OUTPUT:
+                    self.lines.put(line)
         except (OSError, ValueError):
             pass
         finally:
@@ -126,17 +156,22 @@ class _Child:
             self.proc.stdin.close()
 
 
-def _run(argv: list, env: dict, deadline: float) -> str:
-    with _Child(argv, env, deadline) as child:
+def _run_status(argv: list, env: dict, deadline: float, *, merge_stderr: bool = False) -> tuple[int, str]:
+    with _Child(argv, env, deadline, merge_stderr=merge_stderr) as child:
         child.close_input()
         output = b"".join(iter(child.line, b""))
         try:
             code = child.proc.wait(timeout=child.remaining())
         except subprocess.TimeoutExpired:
             raise _ProbeError("probe timed out") from None
-    if code != 0:
+    return code, output.decode("utf-8", "replace")
+
+
+def _run(argv: list, env: dict, deadline: float) -> str:
+    code, output = _run_status(argv, env, deadline)
+    if code:
         raise _ProbeError("provider command failed")
-    return output.decode("utf-8", "replace")
+    return output
 
 
 def _require_version(exe: str, env: dict, deadline: float, minimum: tuple) -> None:
@@ -188,6 +223,55 @@ def _model_ids(rows, field: str) -> list[str]:
                    and isinstance(ident := row.get(field), str) and SAFE_ID.fullmatch(ident)})
 
 
+def _local_auth(member: str, exe: str, env: dict, deadline: float) -> AuthEvidence | None:
+    source = {"codex": "codex login status", "claude": "claude auth status"}.get(member)
+    if not source:
+        return None
+    deadline = min(deadline, time.monotonic() + LOCAL_STATUS_TIMEOUT)
+    try:
+        if member == "codex":
+            code, output = _run_status([exe, "login", "status"], env, deadline, merge_stderr=True)
+            lines = [line.strip() for line in output.splitlines()]
+            if code == 1 and "Not logged in" in lines:
+                return auth_evidence(member, source, "signed_out")
+            if code == 0 and any(line.startswith(("API key configured -", "Logged in using an API key"))
+                                 for line in lines):
+                return auth_evidence(member, source, "non_subscription")
+        else:
+            code, output = _run_status([exe, "auth", "status"], env, deadline)
+            status = _dict(json.loads(output))
+            if code in (0, 1) and status.get("loggedIn") is False:
+                return auth_evidence(member, source, "signed_out")
+            if code == 0 and status.get("loggedIn") is True:
+                method = status.get("authMethod")
+                if method in ("apiKey", "ANTHROPIC_API_KEY"):
+                    return auth_evidence(member, source, "non_subscription")
+                expiry = _timestamp(status.get("loginExpiresAt"))
+                if method == "claude.ai" and expiry is not None and expiry <= time.time():
+                    # The CLI can renew a stored login. Only the live check can confirm expiry.
+                    return auth_evidence(member, source, "local_expiry_unconfirmed")
+    except (_ProbeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _codex_auth_rejected(error: dict) -> bool:
+    message = error.get("message")
+    return error.get("code") == 401 or isinstance(message, str) and (
+        message.lower().strip() in ("chatgpt authentication required to read rate limits",
+                                    "codex account authentication required to read rate limits")
+        or bool(re.search(r"\b401\s+unauthorized\b", message, re.I))
+    )
+
+
+def _claude_auth_rejected(reply: dict) -> bool:
+    error = reply.get("error")
+    if isinstance(error, str):
+        # The installed Claude Code binary uses this text for an expired access token.
+        return bool(re.search(r"\bOAuth token has expired\b", error, re.I))
+    return _dict(error).get("type") == "authentication_error"
+
+
 def _codex(exe: str, env: dict, deadline: float, models: list, metadata: dict) -> list:
     with _Child([exe, "app-server", "--listen", "stdio://"], env, deadline) as child:
         def request(ident: int, method: str, **extra) -> dict:
@@ -197,8 +281,11 @@ def _codex(exe: str, env: dict, deadline: float, models: list, metadata: dict) -
                 if type(reply.get("id")) is int and reply["id"] == ident and "method" not in reply:
                     break
             if reply.get("error") is not None:
-                if _dict(reply["error"]).get("code") == -32601:
+                error = _dict(reply["error"])
+                if error.get("code") == -32601:
                     raise _ProbeError("provider method is not supported", "unsupported")
+                if method == "account/rateLimits/read" and _codex_auth_rejected(error):
+                    raise _ProbeError("provider rejected subscription credentials", "auth")
                 raise _ProbeError("provider returned an error")
             if not isinstance(reply.get("result"), dict):
                 raise _ProbeError(*SHAPE_ERROR)
@@ -207,6 +294,7 @@ def _codex(exe: str, env: dict, deadline: float, models: list, metadata: dict) -
         request(1, "initialize", params={"clientInfo": {"name": "council", "version": "0.1.0"}})
         child.send({"method": "initialized"})
         result = request(2, "account/rateLimits/read")
+        metadata["auth"] = auth_evidence("codex", "codex app-server account/rateLimits/read", "account_verified")
         if metadata["catalog"]:
             with contextlib.suppress(_ProbeError):
                 catalog = request(3, "model/list", params={"includeHidden": False, "limit": 100})
@@ -300,6 +388,8 @@ def _claude(exe: str, env: dict, deadline: float, models: list, metadata: dict) 
                 if message.get("type") == "control_response" and reply.get("request_id") == ident:
                     break
             if reply.get("subtype") != "success":
+                if ident == "usage" and _claude_auth_rejected(reply):
+                    raise _ProbeError("provider rejected subscription credentials", "auth")
                 raise _ProbeError("provider rejected the control request")
             return _dict(reply.get("response"))
 
@@ -316,6 +406,7 @@ def _claude(exe: str, env: dict, deadline: float, models: list, metadata: dict) 
     if (usage.get("rate_limits_available") is not True or not isinstance(limits, dict)
             or _dict(usage.get("session")).get("model_usage") != {}):
         raise _ProbeError(*SHAPE_ERROR)
+    metadata["auth"] = auth_evidence("claude", "claude get_usage", "account_verified")
 
     def windows(*specs) -> list:
         return [_window(minutes, limits[key].get("utilization"), limits[key].get("resets_at"))
@@ -333,26 +424,40 @@ def _claude(exe: str, env: dict, deadline: float, models: list, metadata: dict) 
     return buckets
 
 
-def probe_quota(member: str, executable: str, env: dict, *, timeout: float = 8, models=(),
-                catalog: bool = False, observe_default: bool = False) -> dict:
-    """Return a quota snapshot for one member. Provider failures are reported, not raised."""
+def probe_quota(member: str, executable: str, env: dict, *, timeout: float = PROBE_TIMEOUT,
+                deadline: float | None = None, models=(), catalog: bool = False,
+                observe_default: bool = False) -> dict:
+    """Return a quota snapshot and sanitized auth evidence from the same bounded probe."""
     source, probe = {"codex": ("codex app-server account/rateLimits/read", _codex),
                      "gemini": ("agy /usage", _gemini),
                      "claude": ("claude get_usage", _claude)}.get(member, ("none", None))
     snapshot = {"source": source, "status": "unsupported", "observed_at": None, "buckets": []}
     if not probe:
-        return dict(snapshot, reason="no quota probe for this member")
+        return dict(snapshot, reason="no quota probe for this member",
+                    auth=auth_evidence(member, source, "not_checked"))
+    deadline = time.monotonic() + timeout if deadline is None else deadline
+    metadata = {"catalog": catalog, "observe_default": observe_default}
+    evidence = auth_evidence(member, source)
     try:
-        deadline = time.monotonic() + timeout
+        evidence = _local_auth(member, executable, env, deadline) or evidence
+        if evidence["state"] == "expired":
+            return dict(snapshot, status="auth", source=evidence["source"], observed_at=evidence["observed_at"],
+                        reason="no local subscription login", auth=evidence)
+        if evidence["reason_code"] == "non_subscription":
+            return dict(snapshot, status="unavailable", source=evidence["source"],
+                        reason="subscription auth is not configured", auth=evidence)
         concrete = [m for m in models if isinstance(m, str) and SAFE_ID.fullmatch(m)]
-        metadata = {"catalog": catalog, "observe_default": observe_default}
         buckets = probe(executable, env, deadline, concrete, metadata)
         if not buckets:
             raise _ProbeError("no recognized quota data", "unsupported")
     except _ProbeError as exc:
-        return dict(snapshot, status=exc.status, reason=exc.reason)
+        if exc.status == "auth":
+            evidence = auth_evidence(member, source, "credential_rejected")
+            snapshot["observed_at"] = evidence["observed_at"]
+        return dict(snapshot, status=exc.status, reason=exc.reason, auth=metadata.get("auth", evidence))
     except Exception:  # raw exception text may contain provider output or account data
-        return dict(snapshot, status="unavailable", reason="probe failed")
+        return dict(snapshot, status="unavailable", reason="probe failed", auth=evidence)
     metadata.pop("catalog")
     metadata.pop("observe_default")
-    return dict(snapshot, status="live", observed_at=time.time(), buckets=buckets, **metadata)
+    evidence = metadata.pop("auth", evidence)
+    return dict(snapshot, status="live", observed_at=time.time(), buckets=buckets, auth=evidence, **metadata)

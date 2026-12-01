@@ -49,7 +49,7 @@ from pathlib import Path
 
 import council_install
 from council_quota import assess_quota, quota_lines
-from council_quota_probes import _kill_tree, probe_quota
+from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
@@ -404,6 +404,15 @@ class RunResult:
     effort_used: str | None = None
     seconds: float = 0.0
     notes: list[str] = field(default_factory=list)
+    refused: bool = False
+
+    @property
+    def failure_status(self) -> str:
+        if self.refused:
+            return "REFUSED"
+        if self.auth_problem:
+            return "AUTH"
+        return "QUOTA" if self.quota_hit else "FAILED"
 
 
 class MemberUnavailable(RuntimeError):
@@ -418,6 +427,14 @@ QUOTA_SIGNALS = re.compile(
     r"|quota (?:has been |was |is )?(?:exceeded|exhausted|reached)|out of (?:extra )?(?:quota|usage)"
     r"|^\W*(?:api )?(?:error|fatal)\b.{0,160}?(?:rate[ _-]limit|usage limit|quota|\b429\b)", re.I | re.M)
 
+AUTH_SIGNALS = re.compile(
+    r"\b(?:authentication required|not logged in|please log in|login required|unauthorized"
+    r"|token (?:has )?expired|token_expired|invalid_grant"
+    r"|refresh token (?:was |has been )?revoked|please re-authenticate|please sign in again)\b", re.I)
+CODEX_REFUSAL = re.compile(r"^[ \t]*ERROR:[ \t]+This content was flagged for possible cybersecurity risk\b", re.M)
+LOGIN_COMMANDS = {"codex": "codex login", "claude": "claude auth login", "gemini": "agy"}
+MAX_FAILURE_TEXT = 32_768
+
 
 def without_echo(text: str, prompt: str) -> str:
     """Drop lines that merely repeat the prompt (codex echoes it on stderr)."""
@@ -431,9 +448,32 @@ def looks_like_quota(text: str, prompt: str = "") -> bool:
 
 
 def looks_like_auth(text: str) -> bool:
-    t = text.lower()
-    return any(s in t for s in ("authentication required", "not logged in", "please log in",
-                                "login required", "unauthorized"))
+    return bool(AUTH_SIGNALS.search(text))
+
+
+def _login_instruction(member: str) -> str:
+    interactive = " interactively" if member == "gemini" else ""
+    return f"Run `{LOGIN_COMMANDS[member]}`{interactive} on the host."
+
+
+def _classify_failure(result: RunResult, stdout: str, prompt: str) -> None:
+    # A long answer is usually discussion. Stderr can contain the actual CLI diagnostic.
+    diagnostics = [text for text in (result.text, stdout) if len(text) <= 600]
+    stderr = result.stderr
+    if len(stderr) > MAX_FAILURE_TEXT:
+        half = MAX_FAILURE_TEXT // 2
+        stderr = stderr[:half] + "\n" + stderr[-half:]
+    errors = without_echo("\n".join([*diagnostics, stderr]), prompt)
+    if result.member == "codex" and CODEX_REFUSAL.search(errors):
+        result.refused = True
+        result.notes.append("The provider refused this brief. Rephrase it before dispatching again.")
+    elif looks_like_auth(errors):
+        result.auth_problem = True
+        result.notes.append(f"Subscription credentials were rejected. {_login_instruction(result.member)}")
+    else:
+        result.quota_hit = bool(QUOTA_SIGNALS.search(errors))
+    if result.refused or result.auth_problem:
+        result.text = result.stderr = ""
 
 
 # ---------------------------------------------------------------------------
@@ -827,17 +867,25 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                        for cmd in (["status", "--porcelain"], ["diff", "HEAD"]))
     before_state = tree_state() if write else ""
     try:
-        argv, stdin_text = adapter.build(prompt_file, workspace, out_file,
-                                         write=write, model=model, effort=effort)
-        try:
-            with contextlib.ExitStack() as execution:
+        with contextlib.ExitStack() as execution:
+            # Codex writes its last message before Council can classify the exit.
+            # Keep that file out of the run directory until it is safe to publish.
+            provider_file = out_file
+            if name == "codex":
+                private_dir = execution.enter_context(tempfile.TemporaryDirectory(prefix="council-answer-"))
+                provider_file = Path(private_dir) / out_file.name
+            argv, stdin_text = adapter.build(prompt_file, workspace, provider_file,
+                                             write=write, model=model, effort=effort)
+            stdout = ""
+            try:
                 cwd = workspace
                 if cwd is None:
                     cwd = Path(execution.enter_context(tempfile.TemporaryDirectory(prefix="council-backlog-")))
                 deadline = time.monotonic() + timeout
                 done = _run_plain(argv, stdin_text, cwd, timeout)
                 result.exit_code, result.stderr = done.returncode, done.stderr
-                text = adapter.read_answer(done.stdout, out_file)
+                stdout = done.stdout
+                text = adapter.read_answer(stdout, provider_file)
                 if name == "gemini" and done.returncode == 0 and not text.strip():
                     changed = write and tree_state() != before_state
                     if changed:
@@ -848,16 +896,16 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                         result.notes.append("Empty stdout on pipe; retried under a pseudo-terminal.")
                         text, result.exit_code = _run_pty(argv, cwd, remaining)
                         result.used_pty = True
-        except subprocess.TimeoutExpired:
-            result.timed_out = True
-            text = ""
-        result.text = text.strip()
-        if result.exit_code not in (0, None):
-            # A long answer is discussion, not a CLI error message, so only short stdout counts.
-            prompt = prompt_file.read_text(encoding="utf-8", errors="replace")
-            errors = f"{result.text if len(result.text) <= 600 else ''}\n{result.stderr}"
-            result.quota_hit = looks_like_quota(errors, prompt)
-            result.auth_problem = looks_like_auth(without_echo(errors, prompt))
+            except subprocess.TimeoutExpired:
+                result.timed_out = True
+                text = ""
+            result.text = text.strip()
+            if result.exit_code not in (0, None):
+                prompt = prompt_file.read_text(encoding="utf-8", errors="replace")
+                _classify_failure(result, stdout, prompt)
+            if name == "codex" and not (result.auth_problem or result.refused or result.timed_out):
+                if provider_file.is_file():
+                    shutil.copyfile(provider_file, out_file)
         result.ok = bool(result.text) and result.exit_code == 0 and not result.timed_out
         denied = AGY_DENIED.search(result.text) if name == "gemini" else None
         if denied:
@@ -867,7 +915,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                                 "permission; it was auto-denied and the run stopped.")
         if result.timed_out:
             result.notes.append(f"Timed out after {timeout}s.")
-        elif not result.ok and not result.text:
+        elif not result.ok and not result.text and not (result.auth_problem or result.refused):
             result.notes.append("No answer produced.")
     except MemberUnavailable as exc:
         result.notes.append(str(exc))
@@ -2393,7 +2441,8 @@ def _quota_unavailable(status: str, reason: str) -> dict:
     return {"status": status, "reason": reason, "observed_at": None, "source": None, "buckets": []}
 
 
-def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executable: str | None = None) -> dict:
+def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executable: str | None = None,
+                    deadline: float | None = None) -> dict:
     if not cfg.get("enabled"):
         return _quota_unavailable("skipped", "disabled")
     catalog = executable is not None
@@ -2401,12 +2450,12 @@ def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executabl
         adapter = ADAPTERS[name](cfg)
         try:
             executable = adapter.executable()
-            adapter.check_auth()
         except MemberUnavailable:
-            return _quota_unavailable("unavailable", "CLI or subscription auth unavailable")
+            return _quota_unavailable("unavailable", "CLI unavailable")
     configured = (resolve_tier(cfg, tier)[0] for tier in (None, *TIERS))
     models = sorted({item for item in (model, *configured) if isinstance(item, str) and item})
-    return probe_quota(name, executable, scrubbed_env(), models=models, catalog=catalog, observe_default=catalog)
+    return probe_quota(name, executable, scrubbed_env(), deadline=deadline, models=models,
+                       catalog=catalog, observe_default=catalog)
 
 
 def _quota_pinned_model(cfg: dict, model: str | None) -> str | None:
@@ -2530,15 +2579,48 @@ def _admit_quota(scope, name: str, model: str | None, snapshot: dict, assessment
         print("Quota lease unavailable. Continuing with the live quota assessment.", file=sys.stderr)
 
 
-def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0) -> None:
+def _auth_refusal(evidence: AuthEvidence) -> str:
+    member = evidence["member"]
+    reason = ("no local subscription login" if evidence["reason_code"] == "signed_out"
+              else "subscription credentials were rejected")
+    return f"{member}: {reason}. {_login_instruction(member)}"
+
+
+def _dispatch_preflight_options(args) -> tuple[bool, bool]:
+    # Programmatic callers use quota=False to keep provider subprocesses offline.
+    if not getattr(args, "quota", False):
+        return False, False
+    return not getattr(args, "ignore_quota", False), not getattr(args, "ignore_auth", False)
+
+
+class AuthPreflightError(ChairError):
+    """Dispatch was refused with confirmed subscription auth evidence."""
+
+    def __init__(self, evidence: list[AuthEvidence]):
+        self.evidence = tuple(evidence)
+        super().__init__("\n".join(f"AUTH: {_auth_refusal(item)}" for item in self.evidence))
+
+
+def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0,
+                     *, quota: bool = True, auth: bool = True) -> None:
     targets = {name: model} if name in config["members"] else {}
     targets.update({peer: resolve_tier(config["members"][peer])[0] for peer in reviewers})
     if not targets:
         return
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        snapshots = {member: pool.submit(_quota_snapshot, member, config["members"][member], choice)
+    deadline = time.monotonic() + PROBE_TIMEOUT
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        snapshots = {member: pool.submit(_quota_snapshot, member, config["members"][member], choice,
+                                         deadline=deadline)
                      for member, choice in targets.items()}
         snapshots = {member: future.result() for member, future in snapshots.items()}
+    if auth:
+        blockers = dict.fromkeys([name, *sorted(required)])
+        expired = [evidence for member in blockers
+                   if (evidence := snapshots.get(member, {}).get("auth")) and evidence["state"] == "expired"]
+        if expired:
+            raise AuthPreflightError(expired)
+    if not quota:
+        return
     # A probe observes its own current directory. Dispatch flags and worktree
     # defaults can differ, so only a pinned model can enforce a scoped limit.
     targets = {member: _quota_pinned_model(config["members"][member], choice)
@@ -2576,6 +2658,7 @@ def cmd_check(args, config):
     now = time.time()
     member_rows = []
     ready_executables = {}
+    live = getattr(args, "quota", False)
     for name, cfg in config["members"].items():
         usage = usage_summary(name, state, now)
         if not cfg.get("enabled"):
@@ -2586,10 +2669,12 @@ def cmd_check(args, config):
         adapter = ADAPTERS[name](cfg)
         try:
             exe = adapter.executable()
-            auth = adapter.check_auth()
-            ready_executables[name] = exe
+            if live:
+                ready_executables[name] = exe
+                detail = exe
+            else:
+                detail = f"{exe} — {adapter.check_auth()}"
             status = "cooldown" if usage["cooldown_remaining_s"] > 0 else "ready"
-            detail = f"{exe} — {auth}"
             if usage["cooldown_remaining_s"] > 0:
                 detail += f" (cooldown {usage['cooldown_remaining_s']}s)"
             member_rows.append({"name": name, "role_kind": role_kind, "status": status,
@@ -2598,16 +2683,24 @@ def cmd_check(args, config):
             member_rows.append({"name": name, "role_kind": role_kind, "status": "NOT READY",
                                 "detail": str(exc), "usage": usage})
     live_quota = {}
-    if getattr(args, "quota", False):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {name: pool.submit(_quota_snapshot, name, config["members"][name], executable=exe)
+    if ready_executables:
+        deadline = time.monotonic() + PROBE_TIMEOUT
+        with ThreadPoolExecutor(max_workers=len(ready_executables)) as pool:
+            futures = {name: pool.submit(_quota_snapshot, name, config["members"][name], executable=exe,
+                                         deadline=deadline)
                        for name, exe in ready_executables.items()}
             live_quota = {name: future.result() for name, future in futures.items()}
     for row in member_rows:
-        row["dispatch_ready"] = row["status"] == "ready"
-        status = "unavailable" if getattr(args, "quota", False) and row["status"] == "NOT READY" else "skipped"
+        status = "unavailable" if live and row["status"] == "NOT READY" else "skipped"
         reason = {"unavailable": "CLI or subscription auth unavailable", "skipped": "quota probe skipped"}[status]
         row["quota"] = live_quota.get(row["name"], _quota_unavailable(status, reason))
+        evidence = row["quota"].get("auth") or auth_evidence(row["name"], "none", "not_checked")
+        row["auth"] = evidence
+        if evidence["state"] == "expired":
+            row.update(status="auth-expired", detail=_auth_refusal(evidence))
+        elif evidence["reason_code"] == "non_subscription":
+            row.update(status="NOT READY", detail="Subscription auth is not configured.")
+        row["dispatch_ready"] = row["status"] == "ready"
         row["profiles"], row["models"] = _quota_profiles(config["members"][row["name"]], row["quota"])
 
     delegate_rows = []
@@ -2667,8 +2760,9 @@ def cmd_check(args, config):
             stats = f" [Council dispatches 5h:{u['runs_5h']} 24h:{u['runs_24h']}]" if r["status"] != "disabled" else ""
             print(f"{r['name']:8} {r['status']:10} {r['detail']}{stats}{tag}")
             if r["status"] != "disabled":
-                for line in quota_lines(r["quota"]):
-                    print(f"          {line}")
+                if r["quota"]["status"] != "auth":
+                    for line in quota_lines(r["quota"]):
+                        print(f"          {line}")
                 profiles = ", ".join(f"{tier}={profile['model'] or 'CLI default'}/"
                                      f"{profile['effort'] or 'CLI default'}"
                                      for tier, profile in r["profiles"].items() if tier != "default")
@@ -2789,12 +2883,14 @@ def _cmd_run(args, config, kind: str, scope):
     model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
                                  effort=getattr(args, "effort", None))
     ledger_dir, op = run_ledger(out_dir, args, home_checkout(workspace)), None
-    if getattr(args, "quota", False):
-        if ledger_dir:
-            authorize(load_ledger(ledger_dir), args)
-        _quota_preflight(scope, config, args.member, model)
     if ledger_dir:
-        pinned = pin_workspace(load_ledger(ledger_dir), workspace)
+        ledger = load_ledger(ledger_dir)
+        authorize(ledger, args)
+        pinned = pin_workspace(ledger, workspace)
+    quota, auth = _dispatch_preflight_options(args)
+    if quota or auth:
+        _quota_preflight(scope, config, args.member, model, quota=quota, auth=auth)
+    if ledger_dir:
         op = scope.enter_context(chair_operation(ledger_dir, args, kind, args.member, pinned, brief,
                                                  **backlog_details))
     input_fingerprint = diff_fingerprint(workspace) if review else None
@@ -2859,8 +2955,7 @@ def _cmd_run(args, config, kind: str, scope):
         meta["verdict"] = verdict["verdict"]
     (out_dir / f"{args.member}.meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    status = "ok" if result.ok else ("QUOTA" if result.quota_hit else
-                                     "AUTH" if result.auth_problem else "FAILED")
+    status = "ok" if result.ok else result.failure_status
     line = f"{args.member}: {status} in {result.seconds}s -> {answer_path}"
     if review:
         line += f" | verdict={meta['verdict']}"
@@ -3319,7 +3414,8 @@ def _cmd_task(args, config, scope):
     else:
         base = getattr(args, "base", None) or git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
         base_sha = git(repo, "rev-parse", base, check=True).strip()
-    if getattr(args, "quota", False):
+    quota, auth = _dispatch_preflight_options(args)
+    if quota or auth:
         try:
             chairman = resolve_chairman(getattr(args, "chairman", None) or "auto")
         except ValueError as exc:
@@ -3336,7 +3432,8 @@ def _cmd_task(args, config, scope):
         elif chairman:
             reviewers = required = _enabled_reviewers(config, {chairman, args.member})
             votes = len(reviewers)
-        _quota_preflight(scope, config, args.member, model, reviewers, required, votes)
+        _quota_preflight(scope, config, args.member, model, reviewers, required, votes,
+                         quota=quota, auth=auth)
 
     def journal():
         # Before any write: the author and worktree are on record even if we die mid-task.
@@ -3425,7 +3522,7 @@ def _cmd_task(args, config, scope):
     elif result.denied:
         status = "DENIED"
     else:
-        status = "QUOTA" if result.quota_hit else "AUTH" if result.auth_problem else "FAILED"
+        status = result.failure_status
     report = run_dir / f"{unit}.md"
     record_path = run_dir / f"{unit}.task.json"
     if op:
@@ -3617,8 +3714,11 @@ def main() -> int:
     chk.add_argument("--no-quota", dest="quota", action="store_false",
                      help="report readiness and local counters without subscription quota probes")
     for p in (*(sub.choices[n] for n in ("ask", "consult", "review")), t):
-        p.add_argument("--ignore-quota", dest="quota", action="store_false",
+        p.set_defaults(quota=True)
+        p.add_argument("--ignore-quota", action="store_true",
                        help="skip Council quota preflight and let the provider enforce its limits")
+        p.add_argument("--ignore-auth", action="store_true",
+                       help="skip Council auth preflight (the worker still checks login at startup)")
     for p in (t, c):
         p.add_argument("--chairman", help="active chair (required for a run with a chair ledger)")
 

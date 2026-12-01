@@ -16,9 +16,45 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
+import council_quota_probes as probes  # noqa: E402
 import policy_gate  # noqa: E402
 
 PASS = '```json\n{"verdict": "pass", "findings": []}\n```'
+
+
+AUTH_SENTINEL = "test-secret-token-do-not-publish"
+AUTH_PROVIDER = r'''
+import json
+import sys
+import time
+
+mode, sentinel, *args = sys.argv[1:]
+if args == ["login", "status"]:
+    if mode == "expired":
+        print("Not logged in", file=sys.stderr)
+        print(sentinel, file=sys.stderr)
+        sys.exit(1)
+    print("Logged in using ChatGPT", file=sys.stderr)
+elif args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": mode != "expired", "authMethod": "claude.ai", "token": sentinel}))
+    sys.exit(int(mode == "expired"))
+elif args[:1] == ["app-server"]:
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("id") == 1:
+            print(json.dumps({"id": 1, "result": {}}), flush=True)
+        if request.get("method") == "account/rateLimits/read":
+            if mode == "timeout":
+                time.sleep(30)
+            if mode == "unsupported":
+                response = {"error": {"code": -32601, "message": sentinel}}
+            else:
+                response = {"result": {"rateLimits": {"primary": {
+                    "windowDurationMins": 300, "usedPercent": 0}}}}
+            print(json.dumps({"id": request["id"], **response}), flush=True)
+else:
+    sys.exit(2)
+'''
 
 
 def sh(cwd, *args):
@@ -56,7 +92,9 @@ class ChairHandoffTest(unittest.TestCase):
 
         config = json.loads(json.dumps(council.DEFAULT_CONFIG))
         config["delegates"] = {}
-        patches = [patch.object(council, "load_config", return_value=config)]
+        patches = [patch.object(council, "load_config", return_value=config),
+                   patch.object(council, "probe_quota", return_value=council._quota_unavailable(
+                       "unsupported", "stub quota probe"))]
         for adapter in council.ADAPTERS.values():
             patches += [patch.object(adapter, "executable", return_value="stub"),
                         patch.object(adapter, "check_auth", return_value="stub auth")]
@@ -119,6 +157,102 @@ class ChairHandoffTest(unittest.TestCase):
 
     def status(self):
         return json.loads(self.ok(*self.chair("status", "--json")))
+
+    @contextlib.contextmanager
+    def auth_providers(self, modes):
+        actual_popen = subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            if argv[0] in modes:
+                argv = [sys.executable, "-c", AUTH_PROVIDER, modes[argv[0]], AUTH_SENTINEL, *argv[1:]]
+            return actual_popen(argv, **kwargs)
+
+        def probe(member, executable, env, **kwargs):
+            if member not in modes:
+                return council._quota_unavailable("unsupported", "stub quota probe")
+            return probes.probe_quota(member, member, env, **kwargs)
+
+        with patch.object(probes.subprocess, "Popen", side_effect=spawn), \
+                patch.object(council, "probe_quota", side_effect=probe) as run_probe:
+            yield run_probe
+
+    def test_expired_login_refuses_read_and_write_before_creating_artifacts(self):
+        self.init()
+        before = {path.name: path.read_bytes() for path in self.run_dir.iterdir() if path.is_file()}
+        state = Path(os.environ["COUNCIL_STATE_PATH"])
+        with self.auth_providers({"codex": "expired", "claude": "expired"}) as probe:
+            self.refused("Stale", *self.run_cmd("consult", "codex", epoch=0))
+            probe.assert_not_called()
+            for argv in (self.run_cmd("consult", "codex"), (*self.run_cmd("review", "codex"), "--ignore-quota"),
+                         self.task("codex")):
+                with self.subTest(command=argv[0]):
+                    code, output = self.cli(*argv)
+                    self.assertEqual(2, code, output)
+                    self.assertIn("AUTH: codex: no local subscription login", output)
+                    self.assertIn("codex login", output)
+                    self.assertNotIn(AUTH_SENTINEL, output)
+            _, text = self.cli("check")
+            self.assertIn("auth-expired", text)
+            self.assertIn("claude auth login", text)
+            _, output = self.cli("check", "--json")
+            self.assertNotIn(AUTH_SENTINEL, text + output)
+            rows = {row["name"]: row for row in json.loads(output)["members"]}
+            for member, source in (("codex", "codex login status"), ("claude", "claude auth status")):
+                auth = rows[member]["auth"]
+                self.assertEqual(("auth-expired", "auth"), (rows[member]["status"], rows[member]["quota"]["status"]))
+                self.assertEqual({"member": member, "state": "expired", "source": source,
+                                  "reason_code": "signed_out", "observed_at": auth["observed_at"]}, auth)
+        self.assertEqual(before, {path.name: path.read_bytes() for path in self.run_dir.iterdir() if path.is_file()})
+        self.assertFalse(state.exists())
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+
+    def test_expired_required_reviewer_blocks_task_using_shared_deadline(self):
+        self.ok(*self.chair("init", "--chairman", "gemini", "--reviewers", "claude", "--votes", 1))
+        with self.auth_providers({"codex": "ok", "claude": "expired"}) as probe:
+            self.refused("AUTH: claude: no local subscription login", *self.task("codex", "gemini"), "--ignore-quota")
+        self.assertCountEqual(["codex", "claude"], [call.args[0] for call in probe.call_args_list])
+        self.assertEqual(1, len({call.kwargs["deadline"] for call in probe.call_args_list}))
+        self.assertEqual([], self.ledger()["ops"])
+        self.assertEqual([], self.ledger()["authors"])
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+
+    def test_auth_override_and_inconclusive_probes_allow_dispatch(self):
+        for mode in ("unsupported", "timeout", "expired"):
+            with self.subTest(mode=mode), self.auth_providers({"codex": mode}) as probe, \
+                    patch.object(council, "PROBE_TIMEOUT", 1):
+                flags = ("--ignore-auth",) if mode == "expired" else ()
+                self.ok("consult", "--member", "codex", "--brief", self.run_dir / "brief.md", *flags)
+                probe.assert_called_once()
+                self.assertEqual(PASS, (self.run_dir / "codex.md").read_text(encoding="utf-8"))
+        with self.auth_providers({"codex": "expired"}) as probe:
+            self.ok("consult", "--member", "codex", "--brief", self.run_dir / "brief.md",
+                    "--ignore-quota", "--ignore-auth")
+            probe.assert_not_called()
+
+    def test_refused_dispatch_and_task_have_distinct_status(self):
+        result = council.RunResult(member="codex", ok=False, refused=True, exit_code=1,
+                                   notes=["The provider refused this brief. Rephrase it before dispatching again."])
+        with patch.object(council, "run_member", return_value=result):
+            for kind in ("ask", "consult", "review", "task"):
+                brief = "task.md" if kind == "task" else "brief.md"
+                code, output = self.cli(kind, "--member", "codex", "--brief", self.run_dir / brief)
+                self.assertEqual(1, code, output)
+                self.assertIn("codex: REFUSED", output)
+                self.assertIn("Rephrase", output)
+        self.assertEqual("REFUSED", json.loads((self.run_dir / "codex.task.json").read_bytes())["status"])
+        self.assertEqual({}, council.load_state()["cooldowns"])
+
+    def test_programmatic_offline_mode_disables_provider_probes(self):
+        dispatch = council.cmd_run
+
+        def offline(args, config, kind):
+            args.quota = False  # Same control used by the offline evaluation shim.
+            return dispatch(args, config, kind)
+
+        with patch.object(council, "cmd_run", side_effect=offline), \
+                patch.object(council, "probe_quota") as probe:
+            self.ok("consult", "--member", "claude", "--brief", self.run_dir / "brief.md")
+        probe.assert_not_called()
 
     def test_consult_backlog_reads_snapshot_and_invalidates_stale_notes(self):
         self.init()
