@@ -1,0 +1,141 @@
+# Publish a Council release when a v<version> tag is pushed.
+#
+# The tag's annotation message becomes the release notes. --cleanup=verbatim keeps
+# Markdown headings, which git would otherwise strip as comment lines:
+#   git tag -a --cleanup=verbatim -F notes.md v0.3.0 <merge-commit> && git push origin v0.3.0
+#
+# On pull requests that touch the code, tests, VERSION or this workflow, the same checks
+# run as a dry run (tests on Windows and Linux, build, install the ZIP into a scratch
+# home). Nothing is published.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - VERSION
+      - SKILL.md
+      - council.config.json
+      - scripts/**
+      - tests/**
+      - .github/workflows/release.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Git identity for test fixtures
+        run: |
+          git config --global user.name "council-ci"
+          git config --global user.email "council-ci@users.noreply.github.com"
+          git config --global init.defaultBranch main
+      - name: Unit tests
+        run: python -m unittest discover -s tests
+
+  build:
+    name: Build and verify the ZIP
+    needs: test
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Read VERSION and match it to the tag
+        id: version
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match VERSION $version (expected v$version)."
+              exit 1
+            fi
+          fi
+          echo "Version $version"
+      - name: Build release ZIP
+        run: python scripts/council.py build-release --output dist
+      - name: Install the ZIP into a scratch home, then uninstall
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          work="$RUNNER_TEMP/council-verify"
+          rm -rf "$work" && mkdir -p "$work/extract" "$work/home"
+          python -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
+            "dist/council-$version.zip" "$work/extract"
+          python "$work/extract/scripts/council.py" install --home "$work/home"
+          installed="$(tr -d '[:space:]' < "$work/home/.council/app/VERSION")"
+          [[ "$installed" == "$version" ]] || { echo "::error::Installed VERSION $installed, expected $version"; exit 1; }
+          for skill in .claude/skills/council .agents/skills/council .gemini/config/skills/council; do
+            [[ -f "$work/home/$skill/SKILL.md" ]] || { echo "::error::$skill does not resolve to the app"; exit 1; }
+          done
+          python "$work/home/.council/app/scripts/council.py" uninstall --home "$work/home"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: council-${{ steps.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: council-${{ needs.build.outputs.version }}
+          path: dist
+      - name: Require an annotated tag on main
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          if [[ "$(git cat-file -t "$GITHUB_REF_NAME")" != "tag" ]]; then
+            echo "::error::$GITHUB_REF_NAME is a lightweight tag; use an annotated tag whose message is the release notes."
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_REF_NAME is not on main; tag the merge commit."
+            exit 1
+          }
+      - name: Create the release
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/council-$VERSION.zip" "dist/council-$VERSION.zip.sha256" \
+            --title "Council $GITHUB_REF_NAME" --notes-from-tag --verify-tag
+      - name: Check GitHub's asset digest (what `update` verifies)
+        run: |
+          expected="sha256:$(cut -d' ' -f1 "dist/council-$VERSION.zip.sha256")"
+          actual="$(gh release view "$GITHUB_REF_NAME" --json assets \
+            -q ".assets[] | select(.name == \"council-$VERSION.zip\") | .digest")"
+          [[ "$actual" == "$expected" ]] || { echo "::error::Asset digest $actual, expected $expected"; exit 1; }
+          echo "Published council-$VERSION.zip ($actual)"

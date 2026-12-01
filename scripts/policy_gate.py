@@ -157,8 +157,11 @@ def main_repo(cwd: Path) -> Path:
 
 
 def under_council(path: Path, cwd: Path) -> bool:
-    council = os.path.normcase(os.path.normpath(str(main_repo(cwd) / ".council")))
-    target = os.path.normcase(str(path))
+    # Compare real paths: Git names the main checkout by its long name while a hook's cwd may use
+    # a Windows 8.3 short name (C:/Users/RUNNER~1/...). realpath expands both (a missing tail
+    # stays as spelled) and resolves links, so a link out of .council/ does not count as inside.
+    council = os.path.normcase(os.path.realpath(main_repo(cwd) / ".council"))
+    target = os.path.normcase(os.path.realpath(path))
     return target == council or target.startswith(council + os.sep)
 
 
@@ -616,7 +619,10 @@ def literal_assignments(words: list[ShellWord], dialect: str) -> dict[str, str]:
 
 
 def literal_value(value: str) -> bool:
-    return bool(value) and not any(char in value for char in "$\x60~%\r\n\0")
+    # A POSIX assignment expands "~" only at the start of its value or after ":"; elsewhere it is
+    # literal, as in Windows short names such as C:/Users/RUNNER~1. PowerShell never expands it here.
+    return (bool(value) and not any(char in value for char in "$\x60%\r\n\0")
+            and not value.startswith("~") and ":~" not in value)
 
 
 def has_unquoted(raw: str, chars: str, dialect: str) -> bool:
@@ -674,8 +680,8 @@ def checkout_operand(word: ShellWord, bindings: dict[str, str], dialect: str, *,
             quote = "" if quote else char
         elif quote != "'" and (char in "$\x60" or (char == "%" and "%" in raw[i + 1:])):
             return None
-        elif not quote and dialect == "posix" and char in "~*?[{}":
-            return None
+        elif not quote and dialect == "posix" and (char in "*?[{}" or (char == "~" and i == 0)):
+            return None  # "~" expands only at the start of a word (~/ is handled above)
         i += width or 1
     if tilde:
         return str(Path.home()) + word.value[1:]
