@@ -1,5 +1,6 @@
 import contextlib
 import json
+import subprocess
 import sys
 import time
 import unittest
@@ -288,6 +289,46 @@ class TestAuthBlocks(unittest.TestCase):
         result = council.RunResult(member="codex", ok=True, exit_code=0, seconds=1.0, started_at=1234.5)
         council.record_usage("codex", "review", result)
         self.assertEqual(1234.5, council.load_state()["auth"]["codex"]["observed_at"])
+
+    def test_run_member_dates_auth_evidence_after_each_before_spawn_check(self):
+        out_dir = Path(self.tmp.name)
+        argv = ["agy"]
+        adapter = mock.Mock()
+        adapter.build.return_value = (argv, "")
+        adapter.read_answer.side_effect = lambda stdout, _: stdout
+
+        for retry in (False, True):
+            with self.subTest(pty_retry=retry):
+                now = 100.0
+                checked_at = []
+
+                def before_spawn():
+                    nonlocal now
+                    now += 10
+                    checked_at.append(now)
+
+                def run_plain(*args):
+                    nonlocal now
+                    now += 1
+                    return subprocess.CompletedProcess(argv, 0, "" if retry else "answer", "")
+
+                def run_pty(*args):
+                    nonlocal now
+                    now += 2
+                    return "answer", 0
+
+                with mock.patch.dict(council.ADAPTERS, {"gemini": lambda _: adapter}), \
+                        mock.patch.object(council.time, "time", side_effect=lambda: now), \
+                        mock.patch.object(council, "_run_plain", side_effect=run_plain), \
+                        mock.patch.object(council, "_run_pty", side_effect=run_pty):
+                    result = council.run_member("gemini", out_dir / "prompt.md", out_dir,
+                                                out_dir, {}, 30, before_spawn=before_spawn)
+
+                self.assertTrue(result.ok)
+                self.assertEqual(retry, result.used_pty)
+                self.assertEqual([110.0, 121.0] if retry else [110.0], checked_at)
+                self.assertEqual(checked_at[-1], result.started_at)
+                self.assertEqual(now - 100.0, result.seconds)
 
     def test_clear_all_vouches_for_legacy_only_blocks(self):
         council.save_state({"history": [], "auth": {}, "cooldowns": {
