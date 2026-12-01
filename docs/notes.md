@@ -16,4 +16,18 @@ git config core.fscache true
 git maintenance start
 ```
 
-These commands set repo-local configuration. The test suite creates its fixture repositories in fresh temporary folders, which don't inherit it. Speeding up the suite this way would need `--global` settings or explicit configuration in the fixtures (see "Speed up the test suite" in [backlog.md](backlog.md)).
+These commands set repo-local configuration. The test suite creates its fixture repositories in fresh temporary folders, which don't inherit it (see "Speed up the test suite" in [backlog.md](backlog.md)).
+
+## Global versions
+
+The three `git config` settings also work with `--global`, for every repository on the machine, including the suite's temporary fixture repositories:
+
+```powershell
+git config --global core.fsmonitor true
+git config --global feature.manyFiles true
+git config --global core.fscache true
+```
+
+`git maintenance` has no global switch: `git maintenance start` registers the current repository with the user-wide schedule. Run it once in each repository you want maintained, or use `git maintenance register` to add a repository without changing the schedule.
+
+`core.fsmonitor` starts a background daemon for each repository it is used in. Set globally, the suite starts one for every temporary repository it creates. On Windows a running daemon can keep its folder open and stop that folder from being deleted, which is the failure in the "Make cleanup tolerate a half-removed worktree" backlog item. So set `core.fsmonitor` globally only after checking that a full test run leaves no temp folders or daemons behind (`git fsmonitor--daemon status`). The other two settings have no such side effect.
