@@ -157,8 +157,11 @@ def main_repo(cwd: Path) -> Path:
 
 
 def under_council(path: Path, cwd: Path) -> bool:
-    council = os.path.normcase(os.path.normpath(str(main_repo(cwd) / ".council")))
-    target = os.path.normcase(str(path))
+    # Compare real paths: Git names the main checkout by its long name while a hook's cwd may use
+    # a Windows 8.3 short name (C:/Users/RUNNER~1/...). realpath expands both (a missing tail
+    # stays as spelled) and resolves links, so a link out of .council/ does not count as inside.
+    council = os.path.normcase(os.path.realpath(main_repo(cwd) / ".council"))
+    target = os.path.normcase(os.path.realpath(path))
     return target == council or target.startswith(council + os.sep)
 
 

@@ -433,6 +433,22 @@ EOF
                         self.assertIn("cannot locate repository state", hit[1])
             self.assertIsNone(self.shell(f"{initial}; git status && {conditional} && {commit}", tool))
 
+    @unittest.skipUnless(os.name == "nt", "8.3 short names are specific to Windows")
+    def test_council_paths_match_when_the_cwd_is_a_short_name(self):
+        # Git reports the main checkout by its long name; a hook cwd may be the 8.3 short name
+        # (GitHub's runner temp folder is C:/Users/RUNNER~1/...). Both must agree on .council.
+        import ctypes
+        buffer = ctypes.create_unicode_buffer(1024)
+        if not ctypes.windll.kernel32.GetShortPathNameW(str(self.repo.parent), buffer, 1024) \
+                or buffer.value.lower() == str(self.repo.parent).lower():
+            self.skipTest("this volume does not generate 8.3 short names")
+        short_repo = Path(buffer.value) / "repo"
+        for command in ("git worktree remove --force .council/worktrees/x", "rm -rf .council/worktrees/x"):
+            with self.subTest(command=command):
+                hit = policy_gate.evaluate({"tool_name": "Bash", "cwd": str(short_repo),
+                                            "tool_input": {"command": command}})
+                self.assertIsNone(hit)
+
     def test_windows_short_names_resolve_but_leading_tildes_do_not(self):
         # Windows reports some paths by 8.3 short name (C:/Users/RUNNER~1/...). A "~" inside a
         # word is literal in Bash and PowerShell, so those checkouts must resolve like any other.
