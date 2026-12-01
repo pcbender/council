@@ -99,7 +99,7 @@ class QuotaRoutingTest(unittest.TestCase):
                         patch.object(council, "under", return_value=False), \
                         patch.object(council.subprocess, "run", return_value=argparse.Namespace(returncode=0)), \
                         patch.object(council, "_quota_snapshot",
-                                     side_effect=lambda name, *a: snapshot(100 if name == exhausted_member else 10)), \
+                                     side_effect=lambda name, *a, **kw: snapshot(100 if name == exhausted_member else 10)), \
                         patch.object(council, "git", return_value="") as git, \
                         patch.object(council, "record_usage") as record:
                     self.assertEqual(council.cmd_task(args, self.config), 2)

@@ -19,7 +19,9 @@ class Proc:
         self.poll, self.wait = lambda: code, lambda timeout=None: code
 
 
-def run(member, *procs, **kwargs):
+def run(member, *procs, local=None, **kwargs):
+    if member in ("codex", "claude"):
+        procs = (local or Proc(code=2), *procs)
     with mock.patch.object(probes.subprocess, "Popen", side_effect=procs), \
             mock.patch.object(probes, "_kill_tree"):
         return probes.probe_quota(member, "cli", {}, **kwargs)
@@ -39,6 +41,7 @@ class QuotaProbeTests(unittest.TestCase):
                     {"id": 2, "result": {"rateLimitsByLimitId": limits}})
         snap = run("codex", proc)
         self.assertEqual("live", snap["status"])
+        self.assertEqual("ok", snap["auth"]["state"])
         self.assertEqual([("account", []), ("model", ["m-1"]), ("unmapped", [])],
                          [(b["scope"], b["models"]) for b in snap["buckets"]])
         self.assertEqual({"duration_minutes": 300, "used_percent": None, "resets_at": None},
@@ -55,12 +58,15 @@ class QuotaProbeTests(unittest.TestCase):
         snap = run("gemini", Proc("1.5.20"), Proc(body),
                    models=(None, "claude-x", "gemini-y"))
         [bucket] = snap["buckets"]
+        self.assertEqual("unknown", snap["auth"]["state"])
         self.assertEqual(("3p", ["claude-x"]), (bucket["id"], bucket["models"]))
         self.assertEqual((25.0, 1893456000.0), (bucket["windows"][0]["used_percent"],
                                                 bucket["windows"][0]["resets_at"]))
         bad = run("gemini", Proc("1.6.0"), Proc(dict(body, num_turns=1)))
         self.assertEqual(("unsupported", None), (bad["status"], bad["observed_at"]))
         self.assertEqual("unsupported", run("gemini", Proc("1.5.19"))["status"])
+        denied = run("gemini", Proc("1.5.20"), Proc("Login required", code=1))
+        self.assertEqual(("unavailable", "unknown"), (denied["status"], denied["auth"]["state"]))
 
     def test_metadata_augments_model_mapping_without_another_usage_query(self):
         usage = {"num_turns": 0, "command": {"name": "usage", "data": {"groups": [{
@@ -80,6 +86,7 @@ class QuotaProbeTests(unittest.TestCase):
         proc = Proc(reply("init", {"account": "secret"}), reply("usage", usage))
         snap = run("claude", Proc("2.1.332 (Claude Code)"), proc,
                    models=("claude-opus-9", "claude-sonnet-9"))
+        self.assertEqual("ok", snap["auth"]["state"])
         self.assertEqual(["account", "seven_day_opus"], [b["id"] for b in snap["buckets"]])
         self.assertEqual(["opus", "claude-opus-9"], snap["buckets"][1]["models"])
         self.assertIsNone(snap["buckets"][0]["windows"][0]["resets_at"])  # no timezone
@@ -89,6 +96,40 @@ class QuotaProbeTests(unittest.TestCase):
         for lines in ([{"type": "assistant"}], [reply("init", {}, "error")],
                       [reply("init", {}), reply("usage", dict(usage, session={}))]):
             self.assertNotEqual("live", run("claude", Proc("2.2.0"), Proc(*lines))["status"])
+
+    def test_codex_only_treats_account_auth_rejection_as_expiry(self):
+        sentinel = "secret-token-sentinel"
+        error = {"code": -32603, "message": "failed to fetch codex rate limits: 401 Unauthorized",
+                 "data": {"token": sentinel}}
+        init = {"id": 1, "result": {}}
+        for reply_id, state in ((1, "unknown"), (2, "expired")):
+            prefix = [init] if reply_id == 2 else []
+            snap = run("codex", Proc(*prefix, {"id": reply_id, "error": error}))
+            self.assertEqual(state, snap["auth"]["state"])
+            self.assertNotIn(sentinel, json.dumps(snap))
+        for code in (-32601, 429):
+            snap = run("codex", Proc(init, {"id": 2, "error": {"code": code, "message": sentinel}}))
+            self.assertEqual("unknown", snap["auth"]["state"])
+        snap = run("codex", Proc(init, {"id": 2, "result": {}}))
+        self.assertEqual(("unsupported", "ok"), (snap["status"], snap["auth"]["state"]))
+
+    def test_claude_local_expiry_requires_confirmation_from_usage(self):
+        local = {"loggedIn": True, "authMethod": "claude.ai", "loginExpiresAt": "2020-01-01T00:00:00Z"}
+        sentinel = "secret-token-sentinel"
+        no_limits = {"rate_limits_available": False, "error": sentinel}
+        available = {"rate_limits_available": True, "session": {"model_usage": {}},
+                     "rate_limits": {"five_hour": {"utilization": 0}}}
+        rejected = reply("usage", {}, "error")
+        rejected["response"]["error"] = f"API Error: 401 OAuth token has expired. {sentinel}"
+        for usage, state, code in ((reply("usage", no_limits), "unknown", "local_expiry_unconfirmed"),
+                                   (reply("usage", available), "ok", "account_verified"),
+                                   (rejected, "expired", "credential_rejected")):
+            proc = Proc(reply("init", {}), usage)
+            snap = run("claude", Proc("2.1.333"), proc, local=Proc(local))
+            self.assertEqual((state, code), (snap["auth"]["state"], snap["auth"]["reason_code"]))
+            self.assertEqual(state == "expired", snap["status"] == "auth")
+            self.assertIn(b'"skip_behaviors": true', proc.stdin.getvalue())
+            self.assertNotIn(sentinel, json.dumps(snap))
 
     def test_failures_are_sanitized(self):
         self.assertEqual("unsupported", run("ollama")["status"])
@@ -100,8 +141,9 @@ class QuotaProbeTests(unittest.TestCase):
     def test_timeout_kills_process_tree(self):
         released, proc = threading.Event(), Proc(code=None)
         proc.stdout.readline = lambda *_: released.wait(5) and b""
-        with mock.patch.object(probes.subprocess, "Popen", return_value=proc), \
+        with mock.patch.object(probes.subprocess, "Popen", side_effect=[Proc(code=2), proc]), \
                 mock.patch.object(probes, "_kill_tree", side_effect=lambda _: released.set()) as kill:
             snap = probes.probe_quota("codex", "cli", {}, timeout=0.05)
         self.assertEqual("probe timed out", snap["reason"])
+        self.assertEqual("unknown", snap["auth"]["state"])
         kill.assert_called_once_with(proc)

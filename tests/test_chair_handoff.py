@@ -10,15 +10,52 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
+import council_quota_probes as probes  # noqa: E402
 import policy_gate  # noqa: E402
 
 PASS = '```json\n{"verdict": "pass", "findings": []}\n```'
+
+
+AUTH_SENTINEL = "test-secret-token-do-not-publish"
+AUTH_PROVIDER = r'''
+import json
+import sys
+import time
+
+mode, sentinel, *args = sys.argv[1:]
+if args == ["login", "status"]:
+    if mode == "expired":
+        print("Not logged in", file=sys.stderr)
+        print(sentinel, file=sys.stderr)
+        sys.exit(1)
+    print("Logged in using ChatGPT", file=sys.stderr)
+elif args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": mode != "expired", "authMethod": "claude.ai", "token": sentinel}))
+    sys.exit(int(mode == "expired"))
+elif args[:1] == ["app-server"]:
+    for line in sys.stdin:
+        request = json.loads(line)
+        if request.get("id") == 1:
+            print(json.dumps({"id": 1, "result": {}}), flush=True)
+        if request.get("method") == "account/rateLimits/read":
+            if mode == "timeout":
+                time.sleep(30)
+            if mode == "unsupported":
+                response = {"error": {"code": -32601, "message": sentinel}}
+            else:
+                response = {"result": {"rateLimits": {"primary": {
+                    "windowDurationMins": 300, "usedPercent": 0}}}}
+            print(json.dumps({"id": request["id"], **response}), flush=True)
+else:
+    sys.exit(2)
+'''
 
 
 def sh(cwd, *args):
@@ -56,7 +93,9 @@ class ChairHandoffTest(unittest.TestCase):
 
         config = json.loads(json.dumps(council.DEFAULT_CONFIG))
         config["delegates"] = {}
-        patches = [patch.object(council, "load_config", return_value=config)]
+        patches = [patch.object(council, "load_config", return_value=config),
+                   patch.object(council, "probe_quota", return_value=council._quota_unavailable(
+                       "unsupported", "stub quota probe"))]
         for adapter in council.ADAPTERS.values():
             patches += [patch.object(adapter, "executable", return_value="stub"),
                         patch.object(adapter, "check_auth", return_value="stub auth")]
@@ -119,6 +158,752 @@ class ChairHandoffTest(unittest.TestCase):
 
     def status(self):
         return json.loads(self.ok(*self.chair("status", "--json")))
+
+    @contextlib.contextmanager
+    def auth_providers(self, modes):
+        actual_popen = subprocess.Popen
+
+        def spawn(argv, **kwargs):
+            if argv[0] in modes:
+                argv = [sys.executable, "-c", AUTH_PROVIDER, modes[argv[0]], AUTH_SENTINEL, *argv[1:]]
+            return actual_popen(argv, **kwargs)
+
+        def probe(member, executable, env, **kwargs):
+            if member not in modes:
+                return council._quota_unavailable("unsupported", "stub quota probe")
+            return probes.probe_quota(member, member, env, **kwargs)
+
+        with patch.object(probes.subprocess, "Popen", side_effect=spawn), \
+                patch.object(council, "probe_quota", side_effect=probe) as run_probe:
+            yield run_probe
+
+    def test_expired_login_refuses_read_and_write_before_creating_artifacts(self):
+        self.init()
+
+        def artifacts():  # the ledger only gains blocked-step records (checked below)
+            return {path.name: path.read_bytes() for path in self.run_dir.iterdir()
+                    if path.is_file() and path.name != "chair.json"}
+
+        before = artifacts()
+        state = Path(os.environ["COUNCIL_STATE_PATH"])
+        with self.auth_providers({"codex": "expired", "claude": "expired"}) as probe:
+            self.refused("Stale", *self.run_cmd("consult", "codex", epoch=0))
+            probe.assert_not_called()
+            for argv in (self.run_cmd("consult", "codex"), (*self.run_cmd("review", "codex"), "--ignore-quota"),
+                         self.task("codex")):
+                with self.subTest(command=argv[0]):
+                    code, output = self.cli(*argv)
+                    self.assertEqual(2, code, output)
+                    self.assertIn("AUTH: codex: no local subscription login", output)
+                    self.assertIn("codex login", output)
+                    self.assertNotIn(AUTH_SENTINEL, output)
+            _, text = self.cli("check")
+            self.assertIn("auth-expired", text)
+            self.assertIn("claude auth login", text)
+            _, output = self.cli("check", "--json")
+            self.assertNotIn(AUTH_SENTINEL, text + output)
+            rows = {row["name"]: row for row in json.loads(output)["members"]}
+            for member, source in (("codex", "codex login status"), ("claude", "claude auth status")):
+                auth = rows[member]["auth"]
+                self.assertEqual(("auth-expired", "auth"), (rows[member]["status"], rows[member]["quota"]["status"]))
+                self.assertEqual({"member": member, "state": "expired", "source": source,
+                                  "reason_code": "signed_out", "observed_at": auth["observed_at"]}, auth)
+        self.assertEqual(before, artifacts())
+        self.assertEqual(([], []), (self.ledger()["ops"], self.ledger()["authors"]))
+        self.assertEqual(["consult", "review", "task"], [b["kind"] for b in self.ledger()["blocks"]])
+        # Only sanitized auth evidence is persisted, so the block survives until a fresh login.
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertNotIn(AUTH_SENTINEL, json.dumps(saved))
+        self.assertEqual(set(saved["auth"]), {"codex", "claude"})
+        for record in saved["auth"].values():
+            self.assertEqual(set(record), {"state", "observed_at", "since", "source", "reason_code"})
+            self.assertEqual((record["state"], record["reason_code"]), ("expired", "signed_out"))
+        self.assertEqual(saved["history"], [])
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+
+    def test_expired_required_reviewer_blocks_task_using_shared_deadline(self):
+        self.ok(*self.chair("init", "--chairman", "gemini", "--reviewers", "claude", "--votes", 1))
+        with self.auth_providers({"codex": "ok", "claude": "expired"}) as probe:
+            self.refused("AUTH: claude: no local subscription login", *self.task("codex", "gemini"), "--ignore-quota")
+        self.assertCountEqual(["codex", "claude"], [call.args[0] for call in probe.call_args_list])
+        self.assertEqual(1, len({call.kwargs["deadline"] for call in probe.call_args_list}))
+        self.assertEqual([], self.ledger()["ops"])
+        self.assertEqual([], self.ledger()["authors"])
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+
+    def test_auth_override_and_inconclusive_probes_allow_dispatch(self):
+        for mode in ("unsupported", "timeout", "expired"):
+            with self.subTest(mode=mode), self.auth_providers({"codex": mode}) as probe, \
+                    patch.object(council, "PROBE_TIMEOUT", 1):
+                flags = ("--ignore-auth",) if mode == "expired" else ()
+                self.ok("consult", "--member", "codex", "--brief", self.run_dir / "brief.md", *flags)
+                probe.assert_called_once()
+                self.assertEqual(PASS, (self.run_dir / "codex.md").read_text(encoding="utf-8"))
+        with self.auth_providers({"codex": "expired"}) as probe:
+            self.ok("consult", "--member", "codex", "--brief", self.run_dir / "brief.md",
+                    "--ignore-quota", "--ignore-auth")
+            probe.assert_not_called()
+
+    def test_refused_dispatch_and_task_have_distinct_status(self):
+        result = council.RunResult(member="codex", ok=False, refused=True, exit_code=1,
+                                   notes=["The provider refused this brief. Rephrase it before dispatching again."])
+        with patch.object(council, "run_member", return_value=result):
+            for kind in ("ask", "consult", "review", "task"):
+                brief = "task.md" if kind == "task" else "brief.md"
+                code, output = self.cli(kind, "--member", "codex", "--brief", self.run_dir / brief)
+                self.assertEqual(1, code, output)
+                self.assertIn("codex: REFUSED", output)
+                self.assertIn("Rephrase", output)
+        self.assertEqual("REFUSED", json.loads((self.run_dir / "codex.task.json").read_bytes())["status"])
+        self.assertEqual({}, council.load_state()["cooldowns"])
+
+    # -- untimed auth blocks (route) ---------------------------------------------
+    def report_auth(self, member):
+        self.ok("chair", "report", "--member", member, "--reason", "auth")
+
+    def test_auth_block_lasts_until_fresh_positive_evidence(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        self.assertIsNotNone(council.auth_block("codex"))
+        with self.auth_providers({}):  # inconclusive probe: the confirmed block stays
+            code, out = self.cli(*self.run_cmd("consult", "codex"))
+            self.assertEqual(2, code, out)
+            self.assertIn("check --chairman <chair>", out)
+            self.ok(*self.run_cmd("consult", "codex"), "--ignore-auth")
+        self.assertIsNone(council.auth_block("codex"))  # that run succeeded: positive evidence
+        self.report_auth("codex")
+        with self.auth_providers({"codex": "ok"}):  # a fresh login is confirmed by the probe
+            self.ok(*self.run_cmd("consult", "codex"))
+        self.assertIsNone(council.auth_block("codex"))
+
+    def test_check_shows_a_stored_block_and_clear_cooldown_vouches(self):
+        self.report_auth("gemini")
+        with self.auth_providers({}):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual("auth-expired", rows["gemini"]["status"])
+        self.assertEqual("user_reported", rows["gemini"]["auth_block"]["reason_code"])
+        self.assertIn("agy", rows["gemini"]["detail"])
+        self.ok("check", "--no-quota", "--clear-cooldown", "gemini")
+        self.assertIsNone(council.auth_block("gemini"))
+
+    def test_auth_report_is_untimed(self):
+        self.refused("does not apply to auth", "chair", "report", "--member", "codex", "--reason", "auth",
+                     "--minutes", "5")
+        self.report_auth("codex")
+        self.assertEqual({}, council.load_state()["cooldowns"])
+        self.assertEqual("expired", council.load_state()["auth"]["codex"]["state"])
+
+    def test_expired_reviewers_count_against_the_vote_requirement(self):
+        self.init("--votes", "1")
+        self.report_auth("codex")
+        with self.auth_providers({}):
+            code, out = self.cli(*self.task("gemini"))  # codex is the only reviewer left
+        self.assertEqual(2, code, out)
+        self.assertIn("AUTH: codex", out)
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+
+    def test_gate_names_review_capacity_lost_to_expired_logins(self):
+        self.stage_change()
+        self.init("--votes", "1")
+        self.report_auth("codex")
+        self.report_auth("gemini")
+        code, out = self.cli(*self.gate())
+        self.assertEqual(1, code, out)
+        self.assertIn("review capacity lost to expired logins", out)
+        self.assertIn("codex login", out)
+        # A pass already bound to this diff still counts after its reviewer's login expires.
+        self.ok("check", "--no-quota", "--clear-cooldown", "codex")
+        self.ok(*self.run_cmd("review", "codex"))
+        self.report_auth("codex")
+        self.ok(*self.gate())
+
+    # -- blocked steps (resume) -------------------------------------------------
+    def blocks(self):
+        return self.ledger().get("blocks", [])
+
+    def resume(self, block, *extra, chair="claude", epoch=1):
+        return self.chair("resume", *self.own(chair, epoch), "--block", block, *extra)
+
+    def stored(self, block_id):
+        """The dispatch argv `chair resume` stored, minus the interpreter and script path."""
+        argv = next(b for b in self.blocks() if b["id"] == block_id)["cleared"]["argv"]
+        self.assertEqual(["python", str(council.HERE / "council.py")], argv[:2])
+        return argv[2:]
+
+    def printed(self, block_id, chair="claude", epoch=1):
+        """The command `chair resume` prints: it names only the block and replays the stored argv."""
+        command = next(b for b in self.blocks() if b["id"] == block_id)["cleared"]["command"]
+        self.assertIn(f"chair dispatch --dir \"{self.run_dir}\" --block {block_id}", command)
+        return self.chair("dispatch", *self.own(chair, epoch), "--block", block_id)
+
+    def test_preflight_block_is_recorded_and_resumed_once(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            for _ in range(2):  # a repeat refusal of the identical step reuses its record
+                code, out = self.cli(*self.run_cmd("consult", "codex"), "--tier", "deep")
+                self.assertEqual(2, code, out)
+                self.assertIn("AUTH: codex", out)
+                self.assertIn("chair resume", out)
+            self.assertEqual([], self.ledger()["ops"])
+            [block] = self.blocks()
+            self.assertEqual(("consult", "codex", ["codex"], "preflight", "open"),
+                             (block["kind"], block["member"], block["blocking"], block["phase"], block["status"]))
+            self.assertEqual({"workspace": str(self.repo), "tier": "deep"}, block["options"])
+            self.assertNotIn(AUTH_SENTINEL, json.dumps(self.ledger()))
+            report = self.status()
+            self.assertEqual([block["id"]], [b["id"] for b in report["blocked"]])
+            self.assertTrue(any(f"--block {block['id']}" in c for c in report["next_commands"]))
+            self.refused("stays blocked", *self.resume(block["id"]))
+        self.assertEqual("open", self.blocks()[0]["status"])
+        with self.auth_providers({"codex": "ok"}):
+            out = self.ok(*self.resume(block["id"]))
+            self.assertIn(f"chair dispatch --dir \"{self.run_dir}\" --block {block['id']}", out)
+            self.assertEqual(["--tier=deep", f"--block={block['id']}", "--chairman=claude", "--epoch=1"],
+                             self.stored(block["id"])[-4:])
+            self.refused("already cleared", *self.resume(block["id"]))
+            self.ok(*self.run_cmd("consult", "codex"), "--tier", "deep")  # no --block: claims nothing
+            self.assertEqual("cleared", self.blocks()[0]["status"])
+            self.refused("not blocked step", *self.run_cmd("consult", "codex"), "--block", block["id"])
+            self.ok(*self.printed(block["id"]))
+            self.refused("already resolved", *self.printed(block["id"]))  # a replay never runs twice
+        [block] = self.blocks()
+        op = self.ledger()["ops"][-1]
+        self.assertEqual(("resolved", op["id"], block["id"]),
+                         (block["status"], block["replaced_by"], op["resumes"]))
+        self.assertEqual("account_verified", block["cleared"]["evidence"][0]["reason_code"])
+        self.assertEqual([], self.status()["blocked"])
+
+    def test_resume_needs_positive_evidence_or_a_recorded_acknowledgement(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({}):  # the probe cannot tell
+            self.refused("--acknowledge", *self.resume(block))
+            self.refused("needs a note", *self.resume(block, "--acknowledge", " "))
+            self.ok(*self.resume(block, "--acknowledge", "user ran codex login and it worked"))
+            self.ok(*self.printed(block))  # the acknowledgement admits the dispatch too
+        cleared = self.blocks()[0]["cleared"]
+        self.assertEqual({"members": ["codex"], "note": "user ran codex login and it worked"},
+                         cleared["acknowledged"])
+        self.assertIsNone(council.auth_block("codex"))
+
+    def test_user_vouch_counts_as_positive_evidence(self):
+        self.init()
+        self.report_auth("codex")
+        with self.auth_providers({}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+            self.ok("check", "--no-quota", "--clear-cooldown", "codex")
+            self.ok(*self.resume(self.blocks()[0]["id"]))
+        self.assertIsNone(self.blocks()[0]["cleared"]["acknowledged"])
+
+    def test_login_decision_never_trusts_older_evidence(self):
+        block = {"blocking": ["codex"], "reasons": [{"member": "codex", "observed_at": 100.0}]}
+
+        def ev(state, reason, at):
+            return {"member": "codex", "state": state, "source": "t", "reason_code": reason, "observed_at": at}
+
+        def stored(state, at):
+            return {"auth": {"codex": {"state": state, "observed_at": at, "source": "t", "reason_code": "x"}}}
+
+        decide = council.login_decision
+        expired, ok, unknown = ev("expired", "signed_out", 200.0), ev("ok", "account_verified", 200.0), \
+            ev("unknown", "inconclusive", 200.0)
+        self.assertTrue(decide(block, {"codex": expired}, stored("ok", 300.0), "ack")[1])  # fresh expiry wins
+        self.assertTrue(decide(block, {"codex": ok}, stored("expired", 300.0), None)[1])  # a newer expiry
+        self.assertFalse(decide(block, {"codex": ok}, stored("expired", 100.0), None)[1])
+        self.assertFalse(decide(block, {"codex": unknown}, stored("ok", 150.0), None)[1])  # vouched after
+        self.assertTrue(decide(block, {"codex": unknown}, stored("expired", 150.0), "ack")[1])  # expired again
+        self.assertFalse(decide(block, {"codex": unknown}, stored("expired", 100.0), "ack")[1])
+        self.assertTrue(decide(block, {"codex": unknown}, stored("expired", 100.0), None)[1])
+
+    def test_changed_inputs_need_supersede(self):
+        self.stage_change()
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("review", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            (self.repo / "c.txt").write_text("c\n")
+            sh(self.repo, "git", "add", "c.txt")  # the change moves after clearance
+            self.refused("staged change under review moved", *self.printed(block))
+        self.refused("does not combine", *self.resume(block, "--supersede", "x", "--acknowledge", "y"))
+        self.ok(*self.resume(block, "--supersede", "a new review of the moved change replaces it"))
+        self.assertEqual("superseded", self.blocks()[0]["status"])
+        self.refused("already superseded", *self.resume(block))
+        self.refused("already superseded", *self.printed(block))
+        self.assertEqual([], self.status()["blocked"])
+
+    def test_preflight_blocked_task_leaves_no_worktree_and_resumes_on_its_base(self):
+        self.init("--votes", "1")
+        base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.repo, capture_output=True,
+                              text=True, check=True).stdout.strip()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.task("codex", "claude", 1, "--task-id", "step one"))
+        [block] = self.blocks()
+        self.assertEqual(("task", "step-one-codex", False, base),
+                         (block["kind"], block["unit"], block["continued"], block["base_sha"]))
+        self.assertEqual(([], []), (self.ledger()["ops"], self.ledger()["authors"]))
+        self.assertFalse((self.repo / ".council" / "worktrees").exists())
+        (self.repo / "a.txt").write_text("moved\n")
+        sh(self.repo, "git", "commit", "-qam", "the branch moves on")
+        with self.auth_providers({"codex": "ok"}):
+            out = self.ok(*self.resume(block["id"]))
+            self.assertIn("chair dispatch", out)
+            argv = self.stored(block["id"])
+            self.assertIn("--task-id=step one", argv)  # stored as one argument; never re-quoted
+            self.assertIn(f"--base={base}", argv)
+            self.assertNotIn("--continue", argv)
+            self.ok(*self.printed(block["id"]))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+        self.assertEqual(base, self.ledger()["ops"][0]["base_sha"])
+
+    def test_runtime_auth_task_is_reconciled_before_it_resumes(self):
+        self.init("--votes", "1")
+
+        def expired(name, prompt_file, workspace, *args, **kwargs):
+            self.fake_member(name, prompt_file, workspace, None, None, 0, write=True)  # wrote, then failed
+            return council.RunResult(member=name, ok=False, exit_code=1, auth_problem=True)
+
+        with patch.object(council, "run_member", side_effect=expired):
+            code, out = self.cli(*self.task("gemini"))
+        self.assertEqual(1, code, out)
+        self.assertIn("chair resume", out)
+        [block] = self.blocks()
+        op = self.ledger()["ops"][0]
+        self.assertEqual(("running", op["id"], block["id"], True),
+                         (block["phase"], block["op"], op["block"], block["continued"]))
+        self.assertEqual("runtime_unconfirmed", block["reasons"][0]["reason_code"])
+        # Same epoch, yet the write may have landed: it needs reconciliation first.
+        self.assertEqual([op["id"]], [o["id"] for o in self.status()["needs_reconcile"]])
+        self.refused("never re-dispatched", *self.task("gemini", "claude", 1, "--continue"))
+        self.refused("may have written", *self.resume(block["id"], "--acknowledge", "agy works again"))
+        self.ok(*self.chair("reconcile", *self.own(), "--op", op["id"], "--note", "partial file kept",
+                            "--workers-stopped"))
+        self.ok(*self.resume(block["id"], "--acknowledge", "agy works again"))
+        self.assertIn("--continue", self.stored(block["id"]))
+        self.ok(*self.printed(block["id"]))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_auth_failure_is_recorded_even_when_the_task_is_a_violation(self):
+        self.init("--votes", "1")
+
+        def outside(name, prompt_file, workspace, *args, **kwargs):
+            (workspace / "outside.txt").write_text("x\n")
+            return council.RunResult(member=name, ok=False, exit_code=1, auth_problem=True)
+
+        with patch.object(council, "run_member", side_effect=outside):
+            code, out = self.cli(*self.task("gemini"))
+        self.assertIn("VIOLATION", out)
+        op = self.ledger()["ops"][0]
+        self.assertEqual(("violation", self.blocks()[0]["id"]), (op["status"], op["block"]))
+        self.assertEqual([op["id"]], [o["id"] for o in self.status()["needs_reconcile"]])
+
+    def test_runtime_block_keeps_the_brief_the_worker_was_sent(self):
+        self.init()
+        brief = self.run_dir / "brief.md"
+        sent = council._sha(brief.read_bytes())
+
+        def edited(name, *args, **kwargs):
+            brief.write_text("edited while the member ran\n")
+            return council.RunResult(member=name, ok=False, exit_code=1, auth_problem=True)
+
+        with patch.object(council, "run_member", side_effect=edited):
+            self.assertEqual(1, self.cli(*self.run_cmd("consult", "codex"))[0])
+        [block] = self.blocks()
+        self.assertEqual(sent, block["brief_sha"])
+        with self.auth_providers({"codex": "ok"}):
+            self.refused("brief", *self.resume(block["id"]))
+
+    def test_runtime_auth_review_records_a_block(self):
+        self.stage_change()
+        self.init("--votes", "1")
+        failed = council.RunResult(member="codex", ok=False, exit_code=1, auth_problem=True)
+        with patch.object(council, "run_member", return_value=failed):
+            self.assertEqual(1, self.cli(*self.run_cmd("review", "codex"))[0])
+        [block] = self.blocks()
+        self.assertEqual(("review", "running"), (block["kind"], block["phase"]))
+        self.assertEqual(council.diff_fingerprint(self.repo), block["fingerprint"])
+        self.assertEqual([], self.status()["needs_reconcile"])  # read-only: nothing to reconcile
+
+    def test_a_new_chair_reissues_a_cleared_step(self):
+        self.init()
+        self.report_auth("gemini")
+        with self.auth_providers({}):
+            self.refused("AUTH: gemini", *self.run_cmd("consult", "gemini"))
+            block = self.blocks()[0]["id"]
+            self.ok(*self.resume(block, "--acknowledge", "agy works"))
+            stale = self.printed(block)
+            self.offer()
+            self.ok(*self.accept("codex", 1, "--accept-drift"))
+            self.assertTrue(self.status()["blocked"][0]["needs_reissue"])
+            self.refused("Stale", *stale)
+            self.refused("reissue", *self.printed(block, "codex", 2))
+            self.refused("reissue", *self.run_cmd("consult", "gemini", "codex", 2), "--block", block)
+            self.ok(*self.resume(block, chair="codex", epoch=2))
+            self.assertIn("--epoch=2", self.stored(block))
+            self.ok(*self.printed(block, "codex", 2))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_dispatch_replays_stored_values_that_no_shell_could_quote(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.task("codex", "claude", 1, "--task-id", "O’Connor's \"x\" \\",
+                                                    "--model=-dash"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            out = self.ok(*self.resume(block))
+            self.assertNotIn("Connor", out)  # the printed command carries only the block id
+            self.assertIn("--model=-dash", self.stored(block))
+            self.ok(*self.printed(block))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_a_killed_read_claim_is_reissued(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            # A killed process never reaches its own release: the claim stays with a dead op.
+            with patch.object(council, "release_interrupted_read"), patch.object(
+                    council, "run_member", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.cli(*self.printed(block))
+            self.assertEqual("resolved", self.blocks()[0]["status"])
+            self.assertTrue(self.status()["blocked"][0]["needs_reissue"])
+            self.refused("already resolved", *self.printed(block))
+            self.ok(*self.resume(block))
+            self.ok(*self.printed(block))
+        [record] = self.blocks()
+        self.assertEqual(("resolved", ["chair resume"]), (record["status"], [r["how"] for r in record["released"]]))
+
+    def test_resumed_task_refuses_a_worktree_that_moves_before_launch(self):
+        self.init("--votes", "1")
+
+        def expired(name, prompt_file, workspace, *args, **kwargs):
+            return council.RunResult(member=name, ok=False, exit_code=1, auth_problem=True)
+
+        with patch.object(council, "run_member", side_effect=expired):
+            self.cli(*self.task("gemini"))
+        block, op = self.blocks()[0]["id"], self.ledger()["ops"][0]["id"]
+        self.ok(*self.chair("reconcile", *self.own(), "--op", op, "--note", "nothing written", "--workers-stopped"))
+        with self.auth_providers({}):
+            self.ok(*self.resume(block, "--acknowledge", "agy works"))
+        wt = self.repo / ".council" / "worktrees" / "h1-gemini"
+        real_snapshot = council.snapshot
+
+        def switch_then_snapshot(repo):  # between the claim and the launch
+            sh(wt, "git", "checkout", "-q", "-b", "elsewhere")
+            return real_snapshot(repo)
+
+        with patch.object(council, "snapshot", side_effect=switch_then_snapshot), \
+                patch.object(council, "run_member") as launched:
+            self.refused("did not start", *self.printed(block))
+        launched.assert_not_called()
+        self.assertEqual("resolved", self.blocks()[0]["status"])  # a write keeps its claim until reconciled
+        claim = self.blocks()[0]["replaced_by"]
+        self.refused("may have written", *self.resume(block))
+        self.ok(*self.chair("reconcile", *self.own(), "--op", claim, "--note", "branch moved", "--workers-stopped"))
+        with self.auth_providers({}):
+            self.refused("moved", *self.resume(block, "--acknowledge", "agy works"))
+
+    def test_released_claims_cannot_be_forged(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            self.ok(*self.printed(block))
+        path = self.run_dir / "chair.json"
+        done = council.ledger_view(path)
+        data = self.ledger()
+        record = data["blocks"][0]
+        claim = record.pop("replaced_by")
+        reopened = {**record, "status": "cleared", "released": [{"op": claim, "at": "t", "how": "forged"}]}
+        for blocks in ([reopened], [{**record, "status": "resolved", "replaced_by": claim, "released": None}]):
+            path.write_text(json.dumps({**data, "blocks": blocks}))
+            self.refused("malformed", *self.chair("status"))
+        self.assertTrue(council._block_rewritten(done["blocks"][block],
+                                                 (*done["blocks"][block][:1], "cleared", *done["blocks"][block][2:4],
+                                                  ((claim, "t", "forged", True),), None, False)))
+        # A resolved step must name its claim, and the claim cannot be blanked or swapped.
+        path.write_text(json.dumps({**data, "blocks": [{**record, "status": "resolved", "replaced_by": ""}]}))
+        self.refused("malformed", *self.chair("status"))
+        swapped = (*done["blocks"][block][:5], "someone-else", False)
+        self.assertTrue(council._block_rewritten(done["blocks"][block], swapped))
+
+    def test_release_and_retry_between_snapshots_is_not_tamper(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        path = self.run_dir / "chair.json"
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            with patch.object(council, "release_interrupted_read"), patch.object(
+                    council, "run_member", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.cli(*self.printed(block))
+            claimed = council.ledger_view(path)  # a task's first snapshot sees the dead claim
+            self.ok(*self.resume(block))
+            self.ok(*self.printed(block))  # released, reissued and claimed again
+        self.assertEqual([], council.ledger_tamper({"l": claimed}, {"l": council.ledger_view(path)}))
+
+    def test_annotated_tag_base_resumes_on_its_commit(self):
+        sh(self.repo, "git", "tag", "-a", "v1", "-m", "release")
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.task("codex", "claude", 1, "--base", "v1"))
+        block = self.blocks()[0]
+        commit = subprocess.run(["git", "rev-parse", "v1^{commit}"], cwd=self.repo, capture_output=True,
+                                text=True, check=True).stdout.strip()
+        self.assertEqual(commit, block["base_sha"])
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block["id"]))
+            self.ok(*self.printed(block["id"]))
+
+    def test_dispatch_survives_a_moved_install(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            data = self.ledger()
+            data["blocks"][0]["cleared"]["argv"][1] = "C:/old/install/council.py"
+            (self.run_dir / "chair.json").write_text(json.dumps(data))
+            self.ok(*self.chair("dispatch", *self.own(), "--block", block))
+
+    def test_dispatch_refuses_a_stored_command_that_differs(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            data = self.ledger()
+            data["blocks"][0]["cleared"]["argv"] += ["--ignore-auth", "--block=other"]
+            (self.run_dir / "chair.json").write_text(json.dumps(data))
+            self.refused("does not match", *self.printed(block))
+
+    def test_legitimate_dead_claim_moves_are_not_tamper(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"), "--tier", "deep")
+        first, second = (b["id"] for b in self.blocks())
+        path = self.run_dir / "chair.json"
+        with self.auth_providers({"codex": "ok"}):
+            for block in (first, second):
+                self.ok(*self.resume(block))
+                with patch.object(council, "release_interrupted_read"), patch.object(
+                        council, "run_member", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self.cli(*self.printed(block))
+            before = council.ledger_view(path)
+            self.ok(*self.resume(first))  # same-epoch reissue of a dead claim
+            self.ok(*self.resume(second, "--supersede", "replaced by a fresh consult"))  # dropping one
+        self.assertEqual([], council.ledger_tamper({"l": before}, {"l": council.ledger_view(path)}))
+
+    def test_a_resumed_write_that_fails_needs_reconcile_before_reissue(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.task("codex"))
+        block = self.blocks()[0]["id"]
+
+        def partial(name, prompt_file, workspace, *args, **kwargs):
+            self.fake_member(name, prompt_file, workspace, None, None, 0, write=True)
+            return council.RunResult(member=name, ok=False, exit_code=1)  # a plain failure, not AUTH
+
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            with patch.object(council, "run_member", side_effect=partial):
+                self.assertEqual(1, self.cli(*self.printed(block))[0])
+            claim = self.blocks()[0]["replaced_by"]
+            self.assertIn(claim, [o["id"] for o in self.status()["needs_reconcile"]])
+            self.refused("may have written", *self.resume(block))
+
+    def test_branch_switch_during_provider_setup_stops_the_launch(self):
+        self.init("--votes", "1")
+        failed = council.RunResult(member="gemini", ok=False, exit_code=1, auth_problem=True)
+        with patch.object(council, "run_member", return_value=failed):
+            self.cli(*self.task("gemini"))
+        block, op = self.blocks()[0]["id"], self.ledger()["ops"][0]["id"]
+        self.ok(*self.chair("reconcile", *self.own(), "--op", op, "--note", "nothing", "--workers-stopped"))
+        with self.auth_providers({}):
+            self.ok(*self.resume(block, "--acknowledge", "agy works"))
+        wt = self.repo / ".council" / "worktrees" / "h1-gemini"
+        spawned = []
+
+        def setup_then_spawn(name, prompt_file, workspace, *args, before_spawn=None, **kwargs):
+            sh(wt, "git", "checkout", "-q", "-b", "during-setup")  # e.g. during the login check
+            before_spawn()
+            spawned.append(name)
+
+        with patch.object(council, "run_member", side_effect=setup_then_spawn):
+            self.refused("did not start", *self.printed(block))
+        self.assertEqual([], spawned)
+
+    def test_a_renewed_expiry_keeps_the_cleared_step_retryable(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+        with self.auth_providers({"codex": "expired"}):  # the login lapses again before the dispatch
+            self.refused("stays cleared", *self.printed(block))
+        self.assertEqual([("cleared", block)], [(b["status"], b["id"]) for b in self.blocks()])
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.printed(block))
+            self.refused("already resolved", *self.printed(block))
+
+    def test_a_claim_is_given_back_when_its_dispatch_stops(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        path = self.run_dir / "chair.json"
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            cleared = council.ledger_view(path)
+            with patch.object(council, "run_member", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.cli(*self.printed(block))
+            [record] = self.blocks()
+            self.assertEqual(("cleared", 1), (record["status"], len(record["released"])))
+            self.assertEqual([], council.ledger_tamper({"l": cleared}, {"l": council.ledger_view(path)}))
+            self.ok(*self.printed(block))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_auth_failed_task_link_cannot_be_dropped(self):
+        self.init("--votes", "1")
+        failed = council.RunResult(member="gemini", ok=False, exit_code=1, auth_problem=True)
+        with patch.object(council, "run_member", return_value=failed):
+            self.cli(*self.task("gemini"))
+        data = self.ledger()
+        del data["ops"][0]["block"]
+        (self.run_dir / "chair.json").write_text(json.dumps(data))
+        self.refused("malformed", *self.chair("status"))
+        for ops in (None, [{"id": ["x"]}]):
+            self.assertFalse(council.ledger_valid({**data, "ops": ops}))
+
+    def test_blocked_step_history_is_protected(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        path = self.run_dir / "chair.json"
+        opened = council.ledger_view(path)
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(self.blocks()[0]["id"]))
+        cleared = council.ledger_view(path)
+        self.assertEqual([], council.ledger_tamper({"l": opened}, {"l": cleared}))
+
+        def tampered(change):
+            data = self.ledger()
+            change(data["blocks"][0])
+            text = path.read_text()
+            path.write_text(json.dumps(data))
+            try:
+                return council.ledger_tamper({"l": cleared}, {"l": council.ledger_view(path)})
+            finally:
+                path.write_text(text)
+
+        for change in (lambda b: b.update(status="open", cleared=None),
+                       lambda b: b["cleared"].update(command="rm -rf /"),
+                       lambda b: b["options"].update(tier="deep"),
+                       lambda b: b.update(brief_sha="0" * 64)):
+            self.assertTrue(tampered(change))
+        data = self.ledger()
+        real = data["blocks"][0]
+        data["blocks"] = []
+        path.write_text(json.dumps(data))
+        self.assertIn("blocked-step history rewritten",
+                      council.ledger_tamper({"l": cleared}, {"l": council.ledger_view(path)})[0])
+        for bad in ([{"id": "x"}], [real, real], [{**real, "op": "no-such-op"}],
+                    [{**real, "reasons": [{"member": "codex"}]}]):
+            data["blocks"] = bad
+            path.write_text(json.dumps(data))
+            self.refused("malformed", *self.chair("status"))
+
+    def test_check_reports_ready_once_fresh_evidence_clears_a_legacy_auth_cooldown(self):
+        council.save_state({"history": [], "auth": {}, "cooldowns": {
+            "codex": {"until": time.time() + 600, "reason": "AUTH failure during review"}}})
+        with self.auth_providers({"codex": "ok"}):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual(("ready", True), (rows["codex"]["status"], rows["codex"]["dispatch_ready"]))
+        self.assertNotIn("cooldown", rows["codex"]["detail"])
+        self.assertEqual(0, rows["codex"]["usage"]["cooldown_remaining_s"])
+
+    def test_unledgered_gate_names_reviewers_with_expired_logins(self):
+        self.stage_change()
+        self.report_auth("gemini")
+        self.ok("review", "--member", "codex", "--brief", self.run_dir / "brief.md", "--chairman", "claude")
+        code, out = self.cli("gate", "--dir", self.run_dir, "--chairman", "claude")
+        self.assertEqual(1, code, out)
+        self.assertIn("expired logins: gemini", out)
+        gate = json.loads((self.run_dir / "gate.json").read_text(encoding="utf-8"))
+        self.assertEqual(1, len(gate["expired_logins"]))
+
+    def test_live_check_probes_and_records_even_when_the_local_check_fails(self):
+        with self.auth_providers({"claude": "expired"}), \
+                patch.object(council.ClaudeAdapter, "check_auth",
+                             side_effect=council.MemberUnavailable("Claude CLI is not logged in.")):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual("auth-expired", rows["claude"]["status"])
+        self.assertIsNotNone(council.auth_block("claude"))
+
+    def test_check_ignores_a_stale_probe_rejection(self):
+        council.note_auth([dict(council.auth_evidence("codex", "test", "account_verified"),
+                                observed_at=time.time() + 1000)])  # a newer confirmed recovery
+        with self.auth_providers({"codex": "expired"}):
+            rows = {r["name"]: r for r in json.loads(self.ok("check", "--json"))["members"]}
+        self.assertEqual(("ready", True), (rows["codex"]["status"], rows["codex"]["dispatch_ready"]))
+
+    def test_failed_review_retry_keeps_the_real_verdict(self):
+        self.stage_change()
+        review = ("review", "--member", "codex", "--brief", self.run_dir / "brief.md", "--chairman", "claude")
+        self.ok(*review)
+        failed = council.RunResult(member="codex", ok=False, exit_code=1, auth_problem=True)
+        with patch.object(council, "run_member", return_value=failed):
+            code, out = self.cli(*review)
+        self.assertEqual(1, code, out)
+        self.assertIn("Kept the earlier verdict", out)
+        self.assertEqual("pass", json.loads((self.run_dir / "codex.verdict.json").read_text())["verdict"])
+
+    def test_task_admission_notes_a_vote_shortfall_it_creates(self):
+        self.init()  # default: 2 votes from codex and gemini
+        out = self.ok(*self.task("codex"))
+        self.assertIn("only 1 eligible reviewer(s) remain (gemini) for the run's 2 required vote(s)", out)
+
+    def test_required_reviewer_cannot_be_assigned_the_task(self):
+        self.init("--votes", "1", "--reviewers", "gemini")
+        self.refused("required reviewer of this run", *self.task("gemini"))
+        self.assertEqual([], self.ledger()["authors"])
+
+    def test_gate_names_an_expired_login_behind_a_stale_required_review(self):
+        self.stage_change()
+        self.init("--votes", "1", "--reviewers", "codex")
+        self.ok(*self.run_cmd("review", "codex"))
+        (self.repo / "c.txt").write_text("c\n")
+        sh(self.repo, "git", "add", "c.txt")  # the change moved: codex's pass is stale
+        self.report_auth("codex")
+        code, out = self.cli(*self.gate())
+        self.assertEqual(1, code, out)
+        self.assertIn("review capacity lost to expired logins", out)
+
+    def test_programmatic_offline_mode_disables_provider_probes(self):
+        dispatch = council.cmd_run
+
+        def offline(args, config, kind):
+            args.quota = False  # Same control used by the offline evaluation shim.
+            return dispatch(args, config, kind)
+
+        with patch.object(council, "cmd_run", side_effect=offline), \
+                patch.object(council, "probe_quota") as probe:
+            self.ok("consult", "--member", "claude", "--brief", self.run_dir / "brief.md")
+        probe.assert_not_called()
 
     def test_consult_backlog_reads_snapshot_and_invalidates_stale_notes(self):
         self.init()

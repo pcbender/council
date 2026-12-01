@@ -17,7 +17,7 @@ Usage:
   python council.py gate    --dir .council/runs/<id> [--chairman auto] [--author ollama]
   python council.py task    --member ollama --brief .council/runs/<id>/task.md [--task-id step1] [--tier fast]
   python council.py cleanup --dir .council/runs/<id> [--member ollama] [--task-id step1]
-  python council.py chair   init|status|checkpoint|offer|cancel|accept|reconcile|report ...
+  python council.py chair   init|status|checkpoint|offer|cancel|accept|reconcile|resume|dispatch|report ...
   python council.py install [--with-hooks] [--force]
 
 In a run opted in with `chair init`, consult/ask/review/task/gate/cleanup also need
@@ -29,6 +29,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -37,6 +38,7 @@ import signal
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 import tempfile
 import threading
 import time
@@ -49,7 +51,7 @@ from pathlib import Path
 
 import council_install
 from council_quota import assess_quota, quota_lines
-from council_quota_probes import _kill_tree, probe_quota
+from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
 
 HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
@@ -281,17 +283,20 @@ def _file_lock(lock_path: Path, timeout: float = 10.0, *, required: bool = False
 
 def _read_state_unlocked(path: Path) -> dict:
     if not path.is_file():
-        return {"history": [], "cooldowns": {}}
+        return {"history": [], "cooldowns": {}, "auth": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
+            auth = data.get("auth") if isinstance(data.get("auth"), dict) else {}
             return {
                 "history": data.get("history") if isinstance(data.get("history"), list) else [],
                 "cooldowns": data.get("cooldowns") if isinstance(data.get("cooldowns"), dict) else {},
+                "auth": {k: _auth_record(v) for k, v in auth.items()
+                         if k in CLOUD_MEMBERS and _auth_record_valid(v)},
             }
     except (OSError, ValueError):
         pass
-    return {"history": [], "cooldowns": {}}
+    return {"history": [], "cooldowns": {}, "auth": {}}
 
 
 def load_state() -> dict:
@@ -326,6 +331,10 @@ def save_state(state: dict) -> None:
 def record_usage(target: str, kind: str, result: "RunResult", tier: str | None = None,
                  model: str | None = None, cooldown_seconds: int = 3600) -> None:
     path = _state_file()
+    # Auth is settled when the CLI starts, so date runtime auth evidence to its launch: a recovery
+    # confirmed while this run was finishing, snapshotting or waiting for the lock stays newer.
+    started = (result.started_at if _auth_number(result.started_at)
+               else time.time() - max(0.0, _safe_float(result.seconds)))
     with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
         now = time.time()
         state = _read_state_unlocked(path)
@@ -339,17 +348,144 @@ def record_usage(target: str, kind: str, result: "RunResult", tier: str | None =
             "quota_hit": result.quota_hit,
             "seconds": result.seconds,
         })
-        # An auth failure only counts when the CLI itself ran and failed; a local pre-flight
-        # check is re-evaluated every time, so it must not linger after the user logs in.
-        auth_failed = result.auth_problem and result.exit_code not in (0, None) and not result.ok
-        if (result.quota_hit or auth_failed) and cooldown_seconds > 0:
+        # Runtime output mixes the provider's and its tools' diagnostics (a Git or GitHub OAuth error
+        # reads like a login failure), so an auth-looking failure never blocks by itself: the caller
+        # confirms it with the member's live probe (confirm_runtime_auth). A success is positive.
+        if result.quota_hit and cooldown_seconds > 0:
             state["cooldowns"][target] = {
                 "until": round(now + cooldown_seconds, 2),
-                "reason": f"{'QUOTA hit' if result.quota_hit else 'AUTH failure'} during {kind}",
+                "reason": f"QUOTA hit during {kind}",
             }
         elif result.ok and "user report" not in str(state["cooldowns"].get(target, "user report")):
             del state["cooldowns"][target]
+        if result.ok and target in CLOUD_MEMBERS:
+            evidence = auth_evidence(target, f"runtime {kind}", "account_verified")
+            evidence["observed_at"] = started
+            _note_auth_unlocked(state, evidence)
         _write_state_unlocked(path, state)
+
+
+# ---------------------------------------------------------------------------
+# Subscription auth blocks (untimed: cleared by fresh positive evidence)
+# ---------------------------------------------------------------------------
+AUTH_RECORD_STATES = ("ok", "expired")
+LEGACY_AUTH_COOLDOWN = "AUTH failure"
+
+
+AUTH_RECORD_FIELDS = ("state", "observed_at", "since", "source", "reason_code")
+
+
+def _auth_number(value) -> bool:
+    # Bounded before isfinite: a huge JSON integer would raise OverflowError there.
+    return type(value) in (int, float) and -1e15 < value < 1e15 and math.isfinite(value)
+
+
+def _auth_record_valid(rec) -> bool:
+    return (isinstance(rec, dict) and rec.get("state") in AUTH_RECORD_STATES
+            and _auth_number(rec.get("observed_at")) and _auth_number(rec.get("since", rec.get("observed_at")))
+            and isinstance(rec.get("source"), str) and isinstance(rec.get("reason_code"), str))
+
+
+def _auth_record(rec: dict) -> dict:
+    """Only the fixed fields, so stray keys in the file never reach check output."""
+    return {"state": rec["state"], "observed_at": rec["observed_at"],
+            "since": rec.get("since", rec["observed_at"]), "source": rec["source"][:80],
+            "reason_code": rec["reason_code"][:40]}
+
+
+def _note_auth_unlocked(state: dict, evidence: AuthEvidence) -> bool:
+    """Keep the newest confirmed observation per member. Unknown evidence changes nothing, and an
+    older in-flight rejection can never overwrite a newer confirmed recovery (or vice versa)."""
+    if evidence["state"] not in AUTH_RECORD_STATES:
+        return False
+    member = evidence["member"]
+    old = state.setdefault("auth", {}).get(member)
+    if old and old["observed_at"] > evidence["observed_at"]:
+        return False
+    since = old.get("since", old["observed_at"]) if old and old["state"] == evidence["state"] else evidence["observed_at"]
+    # Unrounded, so ordering between close observations is exact.
+    state["auth"][member] = {"state": evidence["state"], "observed_at": float(evidence["observed_at"]),
+                             "since": float(since), "source": evidence["source"][:80],
+                             "reason_code": evidence["reason_code"]}
+    if evidence["state"] == "ok":
+        if _legacy_auth_cooldown(state.get("cooldowns", {}).get(member)):
+            del state["cooldowns"][member]
+    return True
+
+
+def note_auth(evidence_items) -> None:
+    """Persist confirmed auth observations (sanitized evidence only) in the state file."""
+    items = [e for e in evidence_items if e and e.get("state") in AUTH_RECORD_STATES]
+    if not items:
+        return
+    path = _state_file()
+    with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
+        state = _read_state_unlocked(path)
+        if any([_note_auth_unlocked(state, e) for e in items]):
+            _write_state_unlocked(path, state)
+
+
+def confirm_runtime_auth(args, config: dict, result: "RunResult") -> None:
+    """After a run failed with an auth-looking diagnostic, ask the member's own live probe (no
+    model quota). Only what the probe confirms is saved, so tool errors never block a member."""
+    member = result.member
+    if not (result.auth_problem and member in CLOUD_MEMBERS and getattr(args, "quota", False)
+            and not getattr(args, "ignore_auth", False)):
+        return
+    snapshot = _quota_snapshot(member, config["members"][member])
+    evidence = snapshot.get("auth")
+    note_auth([evidence])
+    if evidence and evidence.get("state") == "expired":
+        result.notes.append("The login check confirmed it; the member stays blocked until it is fixed.")
+    else:
+        result.notes.append("The login check could not confirm it, so no block was recorded.")
+
+
+def _legacy_auth_cooldown(cd) -> bool:
+    """Timed auth outages written by earlier releases: runtime failures and `chair report --reason auth`."""
+    reason = str(cd.get("reason", "")) if isinstance(cd, dict) else ""
+    return reason.startswith(LEGACY_AUTH_COOLDOWN) or reason == "user report: auth"
+
+
+def auth_block(member: str, state: dict | None = None) -> dict | None:
+    """The member's current auth block, or None. A legacy timed AUTH cooldown still counts while
+    it lasts, so upgrading keeps the outage; fresh positive evidence clears either."""
+    st = load_state() if state is None else state
+    rec = st.get("auth", {}).get(member)
+    if rec and rec["state"] == "expired":
+        return rec
+    cd = st.get("cooldowns", {}).get(member)
+    if not rec and _legacy_auth_cooldown(cd) and _safe_float(cd.get("until")) > time.time():
+        return {"state": "expired", "observed_at": 0.0, "since": 0.0, "source": "legacy cooldown",
+                "reason_code": "credential_rejected"}
+    return None
+
+
+def effective_auth_block(member: str, evidence: AuthEvidence | None, state: dict) -> AuthEvidence | None:
+    """The single admission decision for `check` and dispatch: the newest confirmed observation
+    wins. A fresh probe rejection counts unless a newer stored observation exists (it may not have
+    been saved); otherwise the stored block decides, keeping its original observation time."""
+    stored = state.get("auth", {}).get(member)
+    fresh = evidence and evidence.get("state") in AUTH_RECORD_STATES and not (
+        stored and stored["observed_at"] > evidence["observed_at"])
+    if fresh and evidence["state"] == "expired":
+        return evidence
+    if fresh:  # a confirmed success counts even if saving it failed (lock timeout, write error)
+        return None
+    if block := auth_block(member, state):
+        return AuthEvidence(member=member, state="expired", source=block["source"],
+                            observed_at=block["observed_at"], reason_code=block["reason_code"])
+    return None
+
+
+def auth_block_text(member: str, block: dict) -> str:
+    when = ""
+    if block.get("since"):
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            when = time.strftime(" since %Y-%m-%d %H:%M UTC", time.gmtime(block["since"]))
+    return (f"{member}: login expired{when} ({block['source']}). {_login_instruction(member)} Then run "
+            f"`check --chairman <chair>` to confirm, or `check --clear-cooldown {member}` if the CLI "
+            "cannot confirm it.")
 
 
 def usage_summary(target: str, state: dict | None = None, now: float | None = None) -> dict:
@@ -378,10 +514,17 @@ def clear_cooldown(target: str) -> None:
     path = _state_file()
     with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
         state = _read_state_unlocked(path)
+        # Every member gets a watermark, so no rejection that began before the clear can land after it.
+        targets = list(CLOUD_MEMBERS) if target == "all" else [target]
         if target == "all":
             state["cooldowns"] = {}
         else:
             state["cooldowns"].pop(target, None)
+        # The user vouches for a fresh login. Record it as positive evidence (not a deletion) so an
+        # older in-flight rejection of the previous login cannot restore the block afterwards.
+        for member in targets:
+            if member in CLOUD_MEMBERS:
+                _note_auth_unlocked(state, auth_evidence(member, "user vouched", "user_vouched"))
         _write_state_unlocked(path, state)
 
 
@@ -404,6 +547,16 @@ class RunResult:
     effort_used: str | None = None
     seconds: float = 0.0
     notes: list[str] = field(default_factory=list)
+    refused: bool = False
+    started_at: float | None = None  # when the CLI was launched; dates runtime auth evidence
+
+    @property
+    def failure_status(self) -> str:
+        if self.refused:
+            return "REFUSED"
+        if self.auth_problem:
+            return "AUTH"
+        return "QUOTA" if self.quota_hit else "FAILED"
 
 
 class MemberUnavailable(RuntimeError):
@@ -418,6 +571,14 @@ QUOTA_SIGNALS = re.compile(
     r"|quota (?:has been |was |is )?(?:exceeded|exhausted|reached)|out of (?:extra )?(?:quota|usage)"
     r"|^\W*(?:api )?(?:error|fatal)\b.{0,160}?(?:rate[ _-]limit|usage limit|quota|\b429\b)", re.I | re.M)
 
+AUTH_SIGNALS = re.compile(
+    r"\b(?:authentication required|not logged in|please log in|login required|unauthorized"
+    r"|token (?:has )?expired|token_expired|invalid_grant"
+    r"|refresh token (?:was |has been )?revoked|please re-authenticate|please sign in again)\b", re.I)
+CODEX_REFUSAL = re.compile(r"^[ \t]*ERROR:[ \t]+This content was flagged for possible cybersecurity risk\b", re.M)
+LOGIN_COMMANDS = {"codex": "codex login", "claude": "claude auth login", "gemini": "agy"}
+MAX_FAILURE_TEXT = 32_768
+
 
 def without_echo(text: str, prompt: str) -> str:
     """Drop lines that merely repeat the prompt (codex echoes it on stderr)."""
@@ -431,9 +592,32 @@ def looks_like_quota(text: str, prompt: str = "") -> bool:
 
 
 def looks_like_auth(text: str) -> bool:
-    t = text.lower()
-    return any(s in t for s in ("authentication required", "not logged in", "please log in",
-                                "login required", "unauthorized"))
+    return bool(AUTH_SIGNALS.search(text))
+
+
+def _login_instruction(member: str) -> str:
+    interactive = " interactively" if member == "gemini" else ""
+    return f"Run `{LOGIN_COMMANDS[member]}`{interactive} on the host."
+
+
+def _classify_failure(result: RunResult, stdout: str, prompt: str) -> None:
+    # A long answer is usually discussion. Stderr can contain the actual CLI diagnostic.
+    diagnostics = [text for text in (result.text, stdout) if len(text) <= 600]
+    stderr = result.stderr
+    if len(stderr) > MAX_FAILURE_TEXT:
+        half = MAX_FAILURE_TEXT // 2
+        stderr = stderr[:half] + "\n" + stderr[-half:]
+    errors = without_echo("\n".join([*diagnostics, stderr]), prompt)
+    if result.member == "codex" and CODEX_REFUSAL.search(errors):
+        result.refused = True
+        result.notes.append("The provider refused this brief. Rephrase it before dispatching again.")
+    elif looks_like_auth(errors):
+        result.auth_problem = True
+        result.notes.append(f"Subscription credentials were rejected. {_login_instruction(result.member)}")
+    else:
+        result.quota_hit = bool(QUOTA_SIGNALS.search(errors))
+    if result.refused or result.auth_problem:
+        result.text = result.stderr = ""
 
 
 # ---------------------------------------------------------------------------
@@ -491,8 +675,10 @@ class CodexAdapter(Adapter):
             raise MemberUnavailable("Codex is not logged in (run `codex login`).")
         try:
             data = json.loads(auth.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise MemberUnavailable(f"Cannot read Codex auth state: {exc}")
+        except (OSError, ValueError, RecursionError) as exc:  # ValueError covers bad JSON and UTF-8
+            raise MemberUnavailable(f"Cannot read Codex auth state ({type(exc).__name__}).")
+        if not isinstance(data, dict):
+            raise MemberUnavailable("Codex auth state has an unexpected shape.")
         if data.get("auth_mode") != "chatgpt":
             raise MemberUnavailable("Codex is not using ChatGPT subscription auth.")
         if data.get("OPENAI_API_KEY"):
@@ -794,13 +980,18 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
 
 def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Path, cfg: dict,
                timeout: int, write: bool = False, model: str | None = None,
-               effort: str | None = None, unit: str | None = None) -> RunResult:
+               effort: str | None = None, unit: str | None = None,
+               before_spawn: Callable[[], None] | None = None) -> RunResult:
+    """`before_spawn` runs immediately before each provider process starts (a resumed task
+    checks its branch and commit there) and may raise to stop the launch."""
     adapter = ADAPTERS[name](cfg)
+    before_spawn = before_spawn or (lambda: None)
     out_file = out_dir / f"{unit or name}.raw.md"
     with contextlib.suppress(OSError):
         out_file.unlink()
     result = RunResult(member=name, ok=False, model_used=model or cfg.get("model"), effort_used=effort)
     start = time.time()
+    result.started_at = start
     try:
         adapter.executable()
     except MemberUnavailable as exc:
@@ -827,17 +1018,26 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                        for cmd in (["status", "--porcelain"], ["diff", "HEAD"]))
     before_state = tree_state() if write else ""
     try:
-        argv, stdin_text = adapter.build(prompt_file, workspace, out_file,
-                                         write=write, model=model, effort=effort)
-        try:
-            with contextlib.ExitStack() as execution:
+        with contextlib.ExitStack() as execution:
+            # Codex writes its last message before Council can classify the exit.
+            # Keep that file out of the run directory until it is safe to publish.
+            provider_file = out_file
+            if name == "codex":
+                private_dir = execution.enter_context(tempfile.TemporaryDirectory(prefix="council-answer-"))
+                provider_file = Path(private_dir) / out_file.name
+            argv, stdin_text = adapter.build(prompt_file, workspace, provider_file,
+                                             write=write, model=model, effort=effort)
+            stdout = ""
+            try:
                 cwd = workspace
                 if cwd is None:
                     cwd = Path(execution.enter_context(tempfile.TemporaryDirectory(prefix="council-backlog-")))
                 deadline = time.monotonic() + timeout
+                before_spawn()
                 done = _run_plain(argv, stdin_text, cwd, timeout)
                 result.exit_code, result.stderr = done.returncode, done.stderr
-                text = adapter.read_answer(done.stdout, out_file)
+                stdout = done.stdout
+                text = adapter.read_answer(stdout, provider_file)
                 if name == "gemini" and done.returncode == 0 and not text.strip():
                     changed = write and tree_state() != before_state
                     if changed:
@@ -846,18 +1046,19 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                     else:
                         remaining = _time_left(deadline, argv, timeout)
                         result.notes.append("Empty stdout on pipe; retried under a pseudo-terminal.")
+                        before_spawn()
                         text, result.exit_code = _run_pty(argv, cwd, remaining)
                         result.used_pty = True
-        except subprocess.TimeoutExpired:
-            result.timed_out = True
-            text = ""
-        result.text = text.strip()
-        if result.exit_code not in (0, None):
-            # A long answer is discussion, not a CLI error message, so only short stdout counts.
-            prompt = prompt_file.read_text(encoding="utf-8", errors="replace")
-            errors = f"{result.text if len(result.text) <= 600 else ''}\n{result.stderr}"
-            result.quota_hit = looks_like_quota(errors, prompt)
-            result.auth_problem = looks_like_auth(without_echo(errors, prompt))
+            except subprocess.TimeoutExpired:
+                result.timed_out = True
+                text = ""
+            result.text = text.strip()
+            if result.exit_code not in (0, None):
+                prompt = prompt_file.read_text(encoding="utf-8", errors="replace")
+                _classify_failure(result, stdout, prompt)
+            if name == "codex" and not (result.auth_problem or result.refused or result.timed_out):
+                if provider_file.is_file():
+                    shutil.copyfile(provider_file, out_file)
         result.ok = bool(result.text) and result.exit_code == 0 and not result.timed_out
         denied = AGY_DENIED.search(result.text) if name == "gemini" else None
         if denied:
@@ -867,7 +1068,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                                 "permission; it was auto-denied and the run stopped.")
         if result.timed_out:
             result.notes.append(f"Timed out after {timeout}s.")
-        elif not result.ok and not result.text:
+        elif not result.ok and not result.text and not (result.auth_problem or result.refused):
             result.notes.append("No answer produced.")
     except MemberUnavailable as exc:
         result.notes.append(str(exc))
@@ -1667,12 +1868,80 @@ def _op_valid(op) -> bool:
     return all(isinstance(op.get(k), str) for k in keys)
 
 
+BLOCK_STATES = ("open", "cleared", "resolved", "superseded")
+BLOCK_NEXT = {"open": {"cleared", "resolved", "superseded"}, "cleared": {"resolved", "superseded"}}
+
+
+def _block_valid(block) -> bool:
+    """Shape of a blocked-step record, including what resume and claims later read from it."""
+    if not (isinstance(block, dict) and block.get("status") in BLOCK_STATES
+            and block.get("kind") in ("ask", "consult", "review", "task")
+            and block.get("phase") in ("preflight", "running")
+            and type(block.get("epoch")) is int and block["epoch"] >= 1
+            and all(isinstance(block.get(k), str) and block[k]
+                    for k in ("id", "member", "run_id", "workspace", "brief", "brief_sha"))
+            and _strings(block.get("blocking")) and block["blocking"]):
+        return False
+    reasons, opts, cleared = block.get("reasons"), block.get("options"), block.get("cleared")
+    if not (isinstance(reasons, list) and reasons and all(
+            isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("member", "reason_code", "source"))
+            and _auth_number(r.get("observed_at")) for r in reasons)
+            and {r["member"] for r in reasons} == set(block["blocking"])):
+        return False
+    if not (isinstance(opts, dict) and isinstance(opts.get("workspace"), str)
+            and all(isinstance(opts.get(k, ""), str) for k in ("tier", "model", "effort", "backlog", "task_id"))
+            and type(opts.get("timeout", 0)) is int and opts.get("ignore_quota", True) is True):
+        return False
+    kind_ok = {
+        "review": isinstance(block.get("fingerprint"), str),
+        "consult": "backlog" not in block or isinstance(block.get("backlog_sha"), str),
+        "task": all(isinstance(block.get(k), str) for k in ("unit", "branch", "base_sha"))
+                and type(block.get("continued")) is bool,
+    }.get(block["kind"], True)
+    if not kind_ok or not isinstance(block.get("op", ""), str):
+        return False
+    if block["status"] in ("cleared", "resolved") or cleared is not None:
+        if not (isinstance(cleared, dict) and type(cleared.get("epoch")) is int and isinstance(cleared.get("chair"), str)
+                and _strings(cleared.get("argv")) and isinstance(cleared.get("command"), str)
+                and isinstance(cleared.get("evidence"), list)):
+            return False
+    released = block.get("released", [])
+    if not (isinstance(released, list) and all(
+            isinstance(r, dict) and all(isinstance(r.get(k), str) and r[k] for k in ("op", "at", "how"))
+            for r in released)):
+        return False
+    claim = block.get("replaced_by")
+    if "replaced_by" in block and not (isinstance(claim, str) and claim):
+        return False
+    return block["status"] != "resolved" or (claim and claim not in {r["op"] for r in released})
+
+
 def ledger_valid(data) -> bool:
     """Deep shape check, so a damaged record is refused instead of crashing or weakening policy."""
     if not isinstance(data, dict):
         return False
     policy, offer, progress, ops, chairs, rows = (
         data.get(k) for k in ("policy", "offer", "progress", "ops", "chairs", "candidates"))
+    if not (isinstance(ops, list) and all(_op_valid(o) for o in ops)):
+        return False
+    blocks = data.get("blocks", [])  # absent in ledgers written before blocked-step records
+    if not (isinstance(blocks, list) and all(_block_valid(b) for b in blocks)
+            and len({b["id"] for b in blocks}) == len(blocks)):
+        return False
+    # A runtime block and its operation point at each other; reconciliation relies on the block.
+    by_id = {o["id"]: o for o in ops}
+    if any(b.get("op") and (b["op"] not in by_id or by_id[b["op"]].get("block") != b["id"]) for b in blocks):
+        return False
+    # A claim, and every claim given back, names an operation that resumed this very block.
+    if any(by_id.get(op_id, {}).get("resumes") != b["id"]
+           for b in blocks for op_id in [*(r["op"] for r in b.get("released", [])),
+                                         *([b["replaced_by"]] if b.get("replaced_by") else [])]):
+        return False
+    if any(by_id[r["op"]]["status"] == "done" for b in blocks for r in b.get("released", [])):
+        return False  # a claim that finished is never given back
+    if any(o.get("block") and not any(b["id"] == o["block"] and b.get("op") == o["id"] for b in blocks)
+           for o in ops):
+        return False
     return bool(
         type(data.get("version")) is int and data["version"] == 1
         and all(isinstance(data.get(k), str) and data[k] for k in ("run_id", "checkout"))
@@ -1685,7 +1954,6 @@ def ledger_valid(data) -> bool:
             isinstance(offer, dict) and isinstance(offer.get("to"), str)
             and isinstance(offer.get("git", {}), dict) and _strings(offer.get("drift", []))))
         and isinstance(progress, dict) and isinstance(progress.get("git", {}), dict)
-        and isinstance(ops, list) and all(_op_valid(o) for o in ops)
         and isinstance(rows, list) and all(
             isinstance(c, dict) and isinstance(c.get("name"), str) and "eligible" in c for c in rows))
 
@@ -1732,12 +2000,41 @@ def ledger_view(path: Path) -> dict | str:
         "worktrees": set(data.get("worktrees", [])),
         "ops": {o["id"]: ([o[k] for k in ("kind", "member", "workspace", "brief_sha", "epoch")], o["status"])
                 for o in data["ops"]},
+        "blocks": {b["id"]: (block_identity(b), b["status"], (b.get("cleared") or {}).get("epoch", 0),
+                             _sha(json.dumps(b.get("cleared"), sort_keys=True).encode("utf-8")),
+                             tuple((r["op"], r["at"], r["how"], done.get(r["op"], False))
+                                   for r in b.get("released", [])),
+                             b.get("replaced_by"), done.get(b.get("replaced_by"), False))
+                   for b in data.get("blocks", [])
+                   for done in [{o["id"]: o["status"] == "done" for o in data["ops"]}]},
     }
+
+
+def _block_rewritten(old: tuple, new: tuple) -> bool:
+    """Whether a blocked step changed in a way routine writes never make (see ledger_view)."""
+    identity, status, cleared_epoch, cleared, released, claim, _ = old
+    identity2, status2, cleared_epoch2, cleared2, released2, claim2, claim2_done = new
+    if identity2 != identity or released2[:len(released)] != released or any(r[-1] for r in released2):
+        return True  # release history is append-only, and a finished claim is never given back
+    # The old claim was given back between the two views (release_claim records it), possibly
+    # followed by a reissue and a new claim before the second view was taken.
+    given_back = status == "resolved" and claim in {r[0] for r in released2[len(released):]}
+    if status2 != status:
+        # chair resume --supersede may drop a resolved step only while its claim is unfinished
+        dropped_dead = (status, status2) == ("resolved", "superseded") and claim2 == claim and not claim2_done
+        if not (status2 in BLOCK_NEXT.get(status, ()) or given_back or dropped_dead):
+            return True
+    elif status == "resolved" and claim2 != claim and not given_back:
+        return True  # an existing claim is never swapped for another
+    # A clearance is replaced only by a reissue: under a later chair epoch, or (same epoch) after
+    # the dead claim it replaces was given back.
+    return cleared2 != cleared and not (cleared_epoch2 > cleared_epoch or (given_back and cleared_epoch2 >= cleared_epoch))
 
 
 def ledger_tamper(before: dict, after: dict) -> list[str]:
     """Ledger changes that routine journal, offer, gate, checkpoint and cleanup writes never make.
-    Those may add operations, authors and required reviewers, and finish running operations."""
+    Those may add operations, authors, required reviewers and blocked steps, finish running
+    operations, and move a blocked step forward (open -> cleared -> resolved or superseded)."""
     out = []
     for path in sorted(set(before) | set(after)):
         a, b = before.get(path), after.get(path)
@@ -1755,6 +2052,8 @@ def ledger_tamper(before: dict, after: dict) -> list[str]:
                  or (status != "running" and b["ops"][i][1] != status)
                  for i, (identity, status) in a["ops"].items()):
             why = "operation history rewritten"
+        elif any(i not in b["blocks"] or _block_rewritten(old, b["blocks"][i]) for i, old in a["blocks"].items()):
+            why = "blocked-step history rewritten"
         else:
             continue
         out.append(f"{path}: {why}")
@@ -1865,10 +2164,17 @@ def op_live(run_dir: Path, op: dict) -> bool:
 
 
 def pending_reconcile(run_dir: Path, ledger: dict, epoch: int | None = None) -> list[dict]:
-    """Writes that stopped part-way, or failed under an earlier chair, and were not inspected.
-    `epoch` asks the question for a successor; worktrees removed by cleanup are settled."""
+    """Writes that stopped part-way, failed on an expired login (the CLI may have written before
+    it stopped), or failed under an earlier chair, and were not inspected. `epoch` asks the
+    question for a successor; worktrees removed by cleanup are settled."""
     epoch = ledger["epoch"] if epoch is None else epoch
     out, finished = [], set()
+    # Taken from the blocks, whose identity (including this link) no worker run may change.
+    # A write that resumed a blocked step and then stopped short counts the same way: its claim
+    # must not be reissued over writes nobody inspected.
+    auth_failed = {b["op"] for b in ledger.get("blocks", []) if b.get("op")} | {
+        op_id for b in ledger.get("blocks", [])
+        for op_id in [b.get("replaced_by"), *(r["op"] for r in b.get("released", []))] if op_id}
     for op in reversed(ledger["ops"]):
         if op["kind"] != "task" or op.get("removed"):
             continue
@@ -1876,6 +2182,7 @@ def pending_reconcile(run_dir: Path, ledger: dict, epoch: int | None = None) -> 
             finished.add(op["workspace"])
         elif not op.get("reconciled") and (
                 (op["status"] == "running" and not op_live(run_dir, op)) or op["status"] == "interrupted"
+                or (op["status"] != "running" and op["id"] in auth_failed and op["workspace"] not in finished)
                 or (op["status"] != "running" and op["epoch"] < epoch and op["workspace"] not in finished)):
             out.append(op)
     return out[::-1]
@@ -1972,12 +2279,13 @@ def run_ledger(run_dir: Path, args, repo: Path | None = None) -> Path | None:
 
 @contextlib.contextmanager
 def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path, brief: Path,
-                    **details):
-    """Journal an operation before it dispatches and hold its liveness lock until it ends."""
+                    brief_sha: str, **details):
+    """Journal an operation before it dispatches and hold its liveness lock until it ends.
+    `brief_sha` hashes the exact bytes the dispatch sends, read once by the caller."""
     op_id = uuid.uuid4().hex[:12]
     lock = run_dir / f"op-{op_id}.oplock"
     op = {"id": op_id, "kind": kind, "member": member, "workspace": str(workspace), "brief": str(brief),
-          "brief_sha": _sha(brief.read_bytes()), "status": "running", "started_at": _timestamp(), **details}
+          "brief_sha": brief_sha, "status": "running", "started_at": _timestamp(), **details}
     try:
         with _file_lock(lock, required=True):
             with ledger_txn(run_dir) as ledger:
@@ -2006,6 +2314,8 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
                     if kind == "review" and member in barred_reviewers(ledger):
                         raise ChairError(f"{member} has chaired or authored work in this run and cannot review it.")
                 op.update(epoch=ledger["epoch"], run_id=ledger["run_id"], phase=ledger["progress"].get("phase"))
+                if getattr(args, "block", None):
+                    claim_block(run_dir, ledger, op, args.block)
                 ledger["ops"].append(op)
                 save_ledger(run_dir, ledger)
             try:
@@ -2013,6 +2323,7 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
             except BaseException:
                 with contextlib.suppress(Exception), ledger_txn(run_dir) as ledger:
                     next(o for o in ledger["ops"] if o["id"] == op_id)["status"] = "interrupted"
+                    release_interrupted_read(ledger, op)
                     save_ledger(run_dir, ledger)
                 raise
     finally:
@@ -2037,6 +2348,222 @@ def publishing(run_dir: Path, op: dict):
         if current:  # superseded work must not move the new chair's drift baseline
             checkpoint(run_dir, ledger, next_action=op.get("next_action"))
         save_ledger(run_dir, ledger)
+
+
+def _block_reason(evidence) -> dict:
+    return {"member": evidence["member"], "reason_code": str(evidence["reason_code"])[:40],
+            "source": str(evidence["source"])[:80], "observed_at": float(evidence["observed_at"])}
+
+
+def dispatch_options(args, kind: str, workspace: Path) -> dict:
+    """The flags a repeat of this dispatch must use, with absolute paths so it never depends on
+    the shell's current directory. Names, paths and numbers only: no secrets."""
+    opts = {"workspace": str(workspace)}
+    opts.update({k: getattr(args, k) for k in ("tier", "model", "effort", "timeout")
+                 if getattr(args, k, None) is not None})
+    if getattr(args, "ignore_quota", False):
+        opts["ignore_quota"] = True
+    if kind == "consult" and getattr(args, "backlog", None) is not None:
+        opts["backlog"] = str(Path(args.backlog).resolve())
+    if kind == "task" and getattr(args, "task_id", None):
+        opts["task_id"] = args.task_id
+    return opts
+
+
+# Fields fixed when a blocked step is recorded. Resume and claims compare against them, and a
+# worker run may never change them (ledger_tamper).
+BLOCK_FIXED = ("id", "kind", "member", "blocking", "reasons", "phase", "epoch", "run_id", "workspace", "brief",
+               "brief_sha", "options", "fingerprint", "backlog", "backlog_sha", "unit", "task_id", "branch",
+               "base_sha", "continued", "op")
+
+
+def block_identity(block: dict) -> str:
+    return _sha(json.dumps({k: block.get(k) for k in BLOCK_FIXED}, sort_keys=True).encode("utf-8"))
+
+
+def _step_key(block: dict) -> list:
+    return [os.path.normcase(block[k]) if k in ("workspace", "brief") else block[k] for k in (
+        "kind", "member", "blocking", "phase", "workspace", "brief", "brief_sha", "options")] + [
+        block.get(k) for k in ("fingerprint", "backlog_sha", "unit", "base_sha", "continued")]
+
+
+def new_block(ledger: dict, kind: str, member: str, workspace: Path, brief: Path, brief_sha: str, evidence,
+              phase: str, options: dict, **details) -> dict:
+    """A blocked step: what was about to run (or ran) when a login turned out to be expired."""
+    reasons = [_block_reason(e) for e in evidence]
+    return {"id": uuid.uuid4().hex[:8], "kind": kind, "member": member,
+            "blocking": sorted({r["member"] for r in reasons}), "reasons": reasons, "status": "open",
+            "phase": phase, "epoch": ledger["epoch"], "run_id": ledger["run_id"], "created_at": _timestamp(),
+            "workspace": str(workspace), "brief": str(brief), "brief_sha": brief_sha, "options": options,
+            **details}
+
+
+def add_block(ledger: dict, block: dict) -> dict:
+    """Record a blocked step. A repeat preflight refusal of the identical step reuses its open
+    record without rewriting it, so a resume in progress always sees the record it probed for."""
+    blocks = ledger.setdefault("blocks", [])
+    if block["phase"] == "preflight":
+        for old in blocks:
+            if old["status"] == "open" and _step_key(old) == _step_key(block):
+                old["refreshed_at"] = _timestamp()
+                return old
+    blocks.append(block)
+    return block
+
+
+def record_preflight_block(ledger_dir: Path, args, kind: str, member: str, workspace: Path, brief: Path,
+                           brief_sha: str, options: dict, error: "AuthPreflightError",
+                           **details) -> AuthPreflightError:
+    """Keep a dispatch refused for an expired login in the ledger, so the chair can resume it."""
+    with ledger_txn(ledger_dir) as ledger:
+        authorize(ledger, args)
+        block = add_block(ledger, new_block(ledger, kind, member, workspace, brief, brief_sha, error.evidence,
+                                            "preflight", options, **details))
+        save_ledger(ledger_dir, ledger)
+    return AuthPreflightError(list(error.evidence), error.prefix, block_hint(ledger_dir, ledger, block))
+
+
+def _retry_claim_error(error: "AuthPreflightError", block_id: str) -> "AuthPreflightError":
+    """A resumed dispatch refused again records no second block: the cleared one stays the only
+    way to run the step, and the same command works once the login is fixed."""
+    return AuthPreflightError(list(error.evidence), error.prefix,
+                              f"Blocked step {block_id} stays cleared; run the same command again after logging in.")
+
+
+def runtime_block(ledger: dict, op: dict, result: "RunResult", **details) -> dict:
+    """A run that stopped on AUTH, linked to its operation and built from the inputs it was
+    journaled with. Called while publishing holds the ledger."""
+    found = effective_auth_block(result.member, None, load_state())
+    evidence = found or {"member": result.member, "reason_code": "runtime_unconfirmed", "source": "run output",
+                         "observed_at": result.started_at or time.time()}
+    block = add_block(ledger, new_block(
+        ledger, op["kind"], op["member"], Path(op["workspace"]), Path(op["brief"]), op["brief_sha"], [evidence],
+        "running", op["options"], op=op["id"],
+        **{k: op[k] for k in ("backlog", "backlog_sha") if k in op}, **details))
+    op["block"] = block["id"]
+    return block
+
+
+def block_hint(run_dir: Path, ledger: dict, block: dict) -> str:
+    logins = " ".join(_login_instruction(m) for m in block["blocking"])
+    return (f"Blocked step {block['id']} recorded ({block['kind']} {block['member']}). {logins} Then: "
+            + chair_command(run_dir, "resume", f"--block {block['id']} --chairman {ledger['chair']} "
+                                               f"--epoch {ledger['epoch']}"))
+
+
+def _task_state_refusal(block: dict) -> str:
+    """A continued task resumes only on its own branch at the HEAD it was blocked at."""
+    wt = Path(block["workspace"])
+    if not block.get("continued"):
+        return (f"its worktree {wt} now exists (an earlier attempt created it), so the step cannot start fresh. "
+                "Inspect it, then continue it with `task --continue` or remove it with `cleanup`"
+                if wt.exists() else "")
+    if not wt.is_dir():
+        return f"its worktree {wt} is gone"
+    try:
+        branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip()
+        head = git(wt, "rev-parse", "HEAD").strip()
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return f"its worktree {wt} cannot be read"
+    if branch != block.get("branch") or head != block.get("base_sha"):
+        return f"its worktree {wt} moved (branch {branch}, HEAD {head[:12]}) since the step was blocked"
+    return ""
+
+
+def block_input_refusal(run_dir: Path, ledger: dict, block: dict) -> str:
+    """'' when the blocked step can run again exactly as it was; otherwise what changed."""
+    if not _matches_input(block["brief"], block["brief_sha"]):
+        return f"the brief {block['brief']} changed since the step was blocked"
+    if block.get("backlog") and not _matches_input(block["backlog"], block.get("backlog_sha", "")):
+        return f"the backlog {block['backlog']} changed since the step was blocked"
+    if block["kind"] == "review":
+        try:
+            moved = diff_fingerprint(Path(block["workspace"])) != block.get("fingerprint")
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            moved = True
+        if moved:
+            return "the staged change under review moved since the step was blocked"
+    if block["kind"] == "task":
+        # Inspection comes first: an unfinished write is reconciled before anything else is judged.
+        unsettled = [o for o in pending_reconcile(run_dir, ledger) if _same_path(o["workspace"], block["workspace"])]
+        if unsettled:
+            return (f"operation {unsettled[0]['id']} in {block['workspace']} may have written before it stopped. "
+                    "Inspect the worktree, then: " + chair_command(
+                        run_dir, "reconcile", f"--chairman {ledger['chair']} --epoch {ledger['epoch']} "
+                                              f"--op {unsettled[0]['id']} --note \"<what you found>\" "
+                                              "--workers-stopped"))
+        if refusal := _task_state_refusal(block):
+            return refusal
+    return ""
+
+
+def _claim_refusal(ledger: dict, block: dict) -> str:
+    cleared = block.get("cleared") or {}
+    if block["status"] == "cleared" and cleared.get("epoch") == ledger["epoch"]:
+        return ""
+    why = (f"already {block['status']}" if block["status"] != "cleared"
+           else f"cleared under epoch {cleared.get('epoch')}; reissue it with `chair resume`")
+    by = f" by {block['replaced_by']}" if block.get("replaced_by") else ""
+    return f"Blocked step {block['id']} is {why}{by}."
+
+
+def stuck_claim(run_dir: Path, ledger: dict, block: dict) -> dict | None:
+    """The operation holding a claim it can no longer finish: it was killed, interrupted or
+    stopped without a result of its own. `chair resume` may re-clear such a step (a write
+    only after `chair reconcile`). An attempt that failed on AUTH again carries its own block."""
+    if block["status"] != "resolved":
+        return None
+    op = next((o for o in ledger["ops"] if o["id"] == block.get("replaced_by")), None)
+    if op is None or op["status"] == "done" or op.get("block"):
+        return None
+    if op["status"] == "running" and op_live(run_dir, op):
+        return None
+    return op
+
+
+def claim_block(run_dir: Path, ledger: dict, op: dict, block_id: str) -> None:
+    """A dispatch given --block replays exactly the cleared step and closes it. Runs in the
+    journaling transaction, so a step is claimed once and a replayed or superseded command fails."""
+    block = next((b for b in ledger.get("blocks", []) if b["id"] == block_id), None)
+    if block is None:
+        raise ChairError(f"No blocked step {block_id}; see `chair status`.")
+    if refusal := _claim_refusal(ledger, block):
+        raise ChairError(refusal)
+    def norm(opts: dict) -> dict:
+        return {k: os.path.normcase(str(Path(v).resolve())) if k in ("workspace", "backlog") else v
+                for k, v in opts.items()}
+
+    same = (block["kind"] == op["kind"] and block["member"] == op["member"] and block["brief_sha"] == op["brief_sha"]
+            and _same_path(block["workspace"], op["workspace"]) and _same_path(block["brief"], op["brief"])
+            and block.get("unit") == op.get("unit")
+            and norm(block["options"]) == norm(op["options"]) and block.get("backlog_sha") == op.get("backlog_sha")
+            and (op["kind"] != "task" or op.get("base_sha") == block.get("base_sha")))
+    if not same:
+        raise ChairError(f"This dispatch is not blocked step {block_id}; run the exact command `chair resume` "
+                         "printed.")
+    if not (refusal := block_input_refusal(run_dir, ledger, block)) and block.get("fingerprint") != op.get("fingerprint"):
+        refusal = "the staged change under review moved since the step was blocked"  # vs. the dispatch's snapshot
+    if refusal:
+        raise ChairError(f"Cannot resume {block_id}: {refusal}.")
+    block.update(status="resolved", replaced_by=op["id"], resolved_at=_timestamp())
+    op["resumes"] = block_id
+
+
+def release_claim(block: dict, op_id: str, how: str) -> None:
+    """Give a claimed step back (status cleared again), recording which claim was released."""
+    block["status"] = "cleared"
+    block.pop("replaced_by", None)
+    block.setdefault("released", []).append({"op": op_id, "at": _timestamp(), "how": how})
+
+
+def release_interrupted_read(ledger: dict, op: dict) -> None:
+    """A read-only dispatch that stopped in-process (its inputs moved before launch, Ctrl-C) gives
+    its claim back at once. A write keeps its claim until `chair reconcile` and `chair resume`."""
+    if op["kind"] == "task" or not op.get("resumes"):
+        return
+    for block in ledger.get("blocks", []):
+        if block["id"] == op["resumes"] and block["status"] == "resolved" and block.get("replaced_by") == op["id"]:
+            release_claim(block, op["id"], "interrupted")
 
 
 def preserve_artifact(path: Path, ledger: dict, op_id: str) -> None:
@@ -2064,6 +2591,8 @@ def member_availability(name: str, cfg: dict, state: dict) -> dict:
     except MemberUnavailable as exc:
         return dict(row, reason=str(exc))
     row["auth"] = "unknown" if name == "gemini" else "local-config"
+    if block := auth_block(name, state):
+        return dict(row, auth="expired", auth_since=block.get("since"), reason=auth_block_text(name, block))
     if usage["cooldown_remaining_s"]:
         return dict(row, reason=f"cooldown {usage['cooldown_remaining_s']}s ({usage['cooldown_reason']})")
     return dict(row, eligible=True)
@@ -2113,6 +2642,13 @@ def chair_command(run_dir: Path, action: str, extra: str) -> str:
     return f'python "{HERE / "council.py"}" chair {action} --dir "{run_dir}" {extra}'
 
 
+def _needs_resume(run_dir: Path, ledger: dict, block: dict) -> bool:
+    """Open; cleared under an earlier chair epoch (that printed command is stale and the current
+    chair reissues it); or claimed by a dispatch that never finished."""
+    return block["status"] == "open" or stuck_claim(run_dir, ledger, block) is not None or (
+        block["status"] == "cleared" and (block.get("cleared") or {}).get("epoch") != ledger["epoch"])
+
+
 def _next_commands(run_dir: Path, ledger: dict, candidates: list[dict]) -> list[str]:
     owner = f"--chairman {ledger['chair']} --epoch {ledger['epoch']}"
     if ledger["offer"]:
@@ -2122,7 +2658,9 @@ def _next_commands(run_dir: Path, ledger: dict, candidates: list[dict]) -> list[
     out = [chair_command(run_dir, "reconcile", f'{owner} --op {op["id"]} --note "<what you found>" '
                                                "--workers-stopped")
            for op in pending_reconcile(run_dir, ledger)]
-    ready = next((c["name"] for c in candidates if c["eligible"] and c["name"] != ledger["chair"]), None)
+    out += [chair_command(run_dir, "resume", f"{owner} --block {b['id']}")
+            for b in ledger.get("blocks", []) if _needs_resume(run_dir, ledger, b)]
+    ready =next((c["name"] for c in candidates if c["eligible"] and c["name"] != ledger["chair"]), None)
     if ready:
         out.append(chair_command(run_dir, "offer", f"{owner} --to {ready} --user-confirmed"))
     return out
@@ -2134,6 +2672,161 @@ def _matches_input(path: str, fingerprint: str) -> bool:
         return source.is_file() and _sha(source.read_bytes()) == fingerprint
     except OSError:
         return False
+
+
+def _chair_dispatch(run_dir: Path, args, config) -> int:
+    """Run the dispatch `chair resume` stored for a cleared step, through the normal parser.
+    The claim itself (once, inputs unchanged) happens when that dispatch journals."""
+    ledger = load_ledger(run_dir)
+    authorize(ledger, args)
+    block = next((b for b in ledger.get("blocks", []) if b["id"] == args.block), None)
+    if block is None:
+        raise ChairError(f"No blocked step {args.block}; see `chair status`.")
+    if refusal := _claim_refusal(ledger, block):
+        raise ChairError(refusal)
+    # Replay only what the ledger itself implies; a stored argv that differs at all is refused.
+    # The launcher path (argv[:2]) may differ after Council is reinstalled; the arguments may not.
+    canonical = dispatch_argv(ledger, block)
+    if block["cleared"]["argv"][2:] != canonical[2:]:
+        raise ChairError(f"The stored command for {block['id']} does not match the step; drop it with "
+                         "`chair resume --supersede \"<why>\"` and dispatch the step again.")
+    argv = canonical[2:]
+    try:
+        parsed = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        raise ChairError(f"The stored command for {block['id']} no longer parses.") from exc
+    return dispatch(parsed, config)
+
+
+def dispatch_argv(ledger: dict, block: dict) -> list[str]:
+    """The normal dispatch that repeats a blocked step and claims it (--block)."""
+    opts, kind = block["options"], block["kind"]
+    # Every value travels as one --option=value token, so a value starting with "-" still parses.
+    pairs = [("member", block["member"]), ("brief", block["brief"]), ("workspace", opts["workspace"]),
+             ("backlog", opts.get("backlog"))]
+    if kind == "task":
+        pairs += [("task-id", opts.get("task_id")), ("base", None if block.get("continued") else block["base_sha"])]
+    pairs += [(key, opts.get(key)) for key in ("tier", "model", "effort", "timeout")]
+    argv = ["python", str(HERE / "council.py"), kind,
+            *(f"--{key}={value}" for key, value in pairs if value is not None)]
+    if kind == "task" and block.get("continued"):
+        argv.append("--continue")
+    if opts.get("ignore_quota"):
+        argv.append("--ignore-quota")
+    return argv + [f"--block={block['id']}", f"--chairman={ledger['chair']}", f"--epoch={ledger['epoch']}"]
+
+
+def _probe_logins(members: list[str], config: dict) -> dict:
+    members = [m for m in members if m in config["members"]]
+    deadline = time.monotonic() + PROBE_TIMEOUT
+    with ThreadPoolExecutor(max_workers=max(1, len(members))) as pool:
+        futures = {m: pool.submit(_quota_snapshot, m, config["members"][m], deadline=deadline) for m in members}
+        fresh = {m: f.result().get("auth") or auth_evidence(m, "none", "not_checked") for m, f in futures.items()}
+    note_auth(fresh.values())
+    return fresh
+
+
+def login_decision(block: dict, fresh: dict, state: dict, acknowledge: str | None) -> tuple[list[dict], list[str]]:
+    """Whether each member that blocked the step may be trusted again. A fresh expiry always
+    refuses; a fresh success counts unless a newer expiry was recorded; when the probe cannot
+    tell, a recovery recorded after the block counts, and otherwise only the user's recorded
+    acknowledgement, never over an expiry recorded after the block."""
+    accepted, problems = [], []
+    for member in block["blocking"]:
+        ev = fresh.get(member) or auth_evidence(member, "member not configured", "not_checked")
+        since = max((r["observed_at"] for r in block["reasons"] if r["member"] == member), default=0.0)
+        stored = state.get("auth", {}).get(member)
+        if ev["state"] == "expired":
+            problems.append(f"AUTH: {_auth_refusal(ev)}")
+        elif ev["state"] == "ok":
+            if stored and stored["state"] == "expired" and stored["observed_at"] > ev["observed_at"]:
+                problems.append(f"{member}: an expiry was recorded after this login check. "
+                                f"{_login_instruction(member)}")
+            else:
+                accepted.append(_block_reason(ev))
+        elif stored and stored["observed_at"] > since:
+            if stored["state"] == "ok":
+                accepted.append(_block_reason({**stored, "member": member}))
+            else:
+                problems.append(f"{member}: its login expired again after the step was blocked. "
+                                f"{_login_instruction(member)}")
+        elif acknowledge:
+            accepted.append({"member": member, "reason_code": "acknowledged", "source": "chair resume",
+                             "observed_at": time.time()})
+        else:
+            problems.append(f"{member}: no positive login evidence yet (probe {ev['reason_code']}). "
+                            f"{_login_instruction(member)} If the CLI cannot confirm a login the user has "
+                            "checked, pass --acknowledge \"<what they checked>\".")
+    return accepted, problems
+
+
+def _chair_resume(run_dir: Path, args, config) -> int:
+    if args.acknowledge is not None and not args.acknowledge.strip():
+        raise ChairError("--acknowledge needs a note saying how the login was checked.")
+    if args.supersede is not None and (not args.supersede.strip() or args.acknowledge is not None):
+        raise ChairError("--supersede takes a note and does not combine with --acknowledge.")
+
+    def find(ledger: dict) -> dict:
+        authorize(ledger, args)
+        block = next((b for b in ledger.get("blocks", []) if b["id"] == args.block), None)
+        if block is None:
+            raise ChairError(f"No blocked step {args.block}; see `chair status`.")
+        cleared = block.get("cleared") or {}
+        reissue = block["status"] == "cleared" and cleared.get("epoch") != ledger["epoch"]
+        stuck = stuck_claim(run_dir, ledger, block) is not None
+        if not (block["status"] == "open" or reissue or stuck
+                or (args.supersede is not None and block["status"] == "cleared")):
+            by = f" by {block['replaced_by']}" if block.get("replaced_by") else ""
+            raise ChairError(f"Blocked step {block['id']} is already {block['status']}{by}.")
+        return block
+
+    if args.supersede is not None:
+        with ledger_txn(run_dir) as ledger:
+            block = find(ledger)
+            block.update(status="superseded", superseded={"epoch": ledger["epoch"], "chair": ledger["chair"],
+                                                          "at": _timestamp(), "note": args.supersede.strip()})
+            save_ledger(run_dir, ledger)
+        print(f"blocked step {block['id']} superseded; it will not be resumed")
+        return 0
+
+    probed = find(load_ledger(run_dir))
+    fresh = _probe_logins(probed["blocking"], config)  # outside the lock: probes take seconds
+    state_path = _state_file()
+    # Both locks (ledger, then auth state, the order used everywhere) are held from the decision
+    # through the clearance, so no expiry recorded meanwhile is overwritten or missed.
+    with ledger_txn(run_dir) as ledger, _file_lock(state_path.with_suffix(".lock"), required=True):
+        block = find(ledger)  # under the lock: a concurrent resume or claim wins once
+        if block_identity(block) != block_identity(probed):
+            raise ChairError(f"Blocked step {block['id']} changed while its logins were checked; run resume again.")
+        state = _read_state_unlocked(state_path)
+        accepted, problems = login_decision(block, fresh, state, args.acknowledge)
+        if problems:
+            raise ChairError(f"Blocked step {block['id']} stays blocked:\n" + "\n".join(problems))
+        if refusal := block_input_refusal(run_dir, ledger, block):
+            raise ChairError(f"Cannot resume {block['id']}: {refusal}. Dispatch a new step instead and "
+                             "drop this one with --supersede \"<why>\".")
+        if stuck_op := stuck_claim(run_dir, ledger, block):
+            release_claim(block, stuck_op["id"], "chair resume")  # its dispatch never finished
+        argv = dispatch_argv(ledger, block)
+        # The printed command names only the block: `chair dispatch` replays the stored argv
+        # through the parser, so no value is ever re-quoted for a shell.
+        command = chair_command(run_dir, "dispatch", f"--block {block['id']} --chairman {ledger['chair']} "
+                                                     f"--epoch {ledger['epoch']}")
+        acknowledged = [r["member"] for r in accepted if r["reason_code"] == "acknowledged"]
+        if acknowledged:  # dispatch preflight honours the user's word too
+            for member in acknowledged:
+                _note_auth_unlocked(state, auth_evidence(member, "chair resume acknowledgement", "user_vouched"))
+            _write_state_unlocked(state_path, state, required=True)
+        block.update(status="cleared", cleared={
+            "epoch": ledger["epoch"], "chair": ledger["chair"], "at": _timestamp(), "evidence": accepted,
+            "acknowledged": {"members": acknowledged, "note": args.acknowledge.strip()} if acknowledged else None,
+            "argv": argv, "command": command})
+        checkpoint(run_dir, ledger, next_action=f"resume blocked step {block['id']} ({block['kind']} "
+                                                f"{block['member']})")
+        save_ledger(run_dir, ledger)
+    evidence = ", ".join(f"{r['member']}: {r['reason_code']}" for r in accepted)
+    print(f"blocked step {block['id']} cleared ({evidence}).\nRun it now; it claims the step once:\nnext: {command}")
+    return 0
 
 
 def cmd_chair(args, config) -> int:
@@ -2151,8 +2844,19 @@ def _cmd_chair(args, config) -> int:
             raise ChairError(f"Unknown member: {args.member}")
         if args.minutes is not None and args.minutes <= 0:
             raise ChairError("--minutes must be positive.")
-        seconds = args.minutes * 60 if args.minutes else int(config.get("quota_cooldown_seconds", 3600))
         path = _state_file()
+        if args.reason == "auth":
+            if args.minutes is not None:
+                raise ChairError("--minutes does not apply to auth: a login block lasts until the login is fixed.")
+            with _file_lock(path.with_suffix(".lock"), required=True):
+                state = _read_state_unlocked(path)
+                _note_auth_unlocked(state, auth_evidence(args.member, "user report", "user_reported"))
+                _write_state_unlocked(path, state, required=True)
+            print(f"{args.member}: blocked until its login is fixed. {_login_instruction(args.member)} "
+                  f"Next: chair status --dir <run>; after logging in, check --chairman <chair> confirms it "
+                  f"(or check --clear-cooldown {args.member}).")
+            return 0
+        seconds = args.minutes * 60 if args.minutes else int(config.get("quota_cooldown_seconds", 3600))
         with _file_lock(path.with_suffix(".lock"), required=True):
             state = _read_state_unlocked(path)
             state["cooldowns"][args.member] = {"until": round(time.time() + seconds, 2),
@@ -2213,6 +2917,10 @@ def _cmd_chair(args, config) -> int:
 
     if ledger_for(run_dir) is None:
         raise ChairError(f"{run_dir} has no chair ledger; opt in with `chair init`.")
+    if action == "resume":
+        return _chair_resume(run_dir, args, config)
+    if action == "dispatch":
+        return _chair_dispatch(run_dir, args, config)
     if action in ("status", "candidates"):
         ledger = load_ledger(run_dir)
         candidates = successor_candidates(ledger, config)
@@ -2232,6 +2940,13 @@ def _cmd_chair(args, config) -> int:
             "operations": [{k: o.get(k) for k in ("id", "kind", "member", "status", "epoch", "workspace",
                                                   "brief", "allowed_paths", "artifacts")}
                            for o in ledger["ops"]],
+            "blocked": [{**{k: b.get(k) for k in ("id", "kind", "member", "blocking", "phase", "status",
+                                                  "epoch", "op")},
+                         "login": [_login_instruction(m) for m in b["blocking"]],
+                         "needs_reissue": _needs_resume(run_dir, ledger, b) and b["status"] != "open",
+                         **{k: (b.get("cleared") or {}).get(k) for k in ("argv", "command")}}
+                        for b in ledger.get("blocks", [])
+                        if b["status"] in ("open", "cleared") or stuck_claim(run_dir, ledger, b)],
             "candidates": candidates, "wait": wait_reason(ledger, candidates),
             "next_commands": _next_commands(run_dir, ledger, candidates),
         }
@@ -2245,6 +2960,11 @@ def _cmd_chair(args, config) -> int:
             print(f"offer pending -> {ledger['offer']['to']}")
         for op in report["operations"]:
             print(f"op {op['id']} {op['kind']} {op['member']} {op['status']} e{op['epoch']} {op['workspace']}")
+        for b in report["blocked"]:
+            waiting = ("its claim did not finish or its chair changed; reissue with chair resume" if b["needs_reissue"]
+                       else f"cleared, run: {b['command']}" if b["status"] == "cleared"
+                       else f"waiting on {', '.join(b['blocking'])} login. {' '.join(b['login'])}")
+            print(f"blocked {b['id']} {b['kind']} {b['member']} ({b['phase']}): {waiting}")
         for line in report["drift"]:
             print(f"drift {line}")
         for c in candidates:
@@ -2380,7 +3100,13 @@ def add_chair_commands(sub) -> None:
     p.add_argument("--op", required=True)
     p.add_argument("--note", required=True)
     p.add_argument("--workers-stopped", action="store_true")
-    p = actions.add_parser("report", help="record a user-reported or confirmed member outage")
+    p = command("resume", "after a login is fixed, clear a blocked step and print its dispatch command")
+    p.add_argument("--block", required=True, help="blocked step id (see status)")
+    p.add_argument("--acknowledge", help="the user confirmed the login but the CLI cannot: say how; recorded")
+    p.add_argument("--supersede", help="drop the blocked step instead (its inputs changed): say why; recorded")
+    p = command("dispatch", "run the dispatch chair resume stored for a cleared step (claims it once)")
+    p.add_argument("--block", required=True, help="blocked step id (see status)")
+    p = actions.add_parser("report",help="record a user-reported or confirmed member outage")
     p.add_argument("--member", required=True)
     p.add_argument("--reason", required=True, choices=REPORT_REASONS)
     p.add_argument("--minutes", type=int)
@@ -2389,24 +3115,26 @@ def add_chair_commands(sub) -> None:
 # ---------------------------------------------------------------------------
 # CLI commands: check, consult/ask/review, gate, task, cleanup, install
 # ---------------------------------------------------------------------------
-def _quota_unavailable(status: str, reason: str) -> dict:
-    return {"status": status, "reason": reason, "observed_at": None, "source": None, "buckets": []}
+def _quota_unavailable(status: str, reason: str, member: str = "") -> dict:
+    return {"status": status, "reason": reason, "observed_at": None, "source": None, "buckets": [],
+            "auth": auth_evidence(member, "none", "not_checked")}
 
 
-def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executable: str | None = None) -> dict:
+def _quota_snapshot(name: str, cfg: dict, model: str | None = None, *, executable: str | None = None,
+                    deadline: float | None = None) -> dict:
     if not cfg.get("enabled"):
-        return _quota_unavailable("skipped", "disabled")
+        return _quota_unavailable("skipped", "disabled", name)
     catalog = executable is not None
     if executable is None:
         adapter = ADAPTERS[name](cfg)
         try:
             executable = adapter.executable()
-            adapter.check_auth()
         except MemberUnavailable:
-            return _quota_unavailable("unavailable", "CLI or subscription auth unavailable")
+            return _quota_unavailable("unavailable", "CLI unavailable", name)
     configured = (resolve_tier(cfg, tier)[0] for tier in (None, *TIERS))
     models = sorted({item for item in (model, *configured) if isinstance(item, str) and item})
-    return probe_quota(name, executable, scrubbed_env(), models=models, catalog=catalog, observe_default=catalog)
+    return probe_quota(name, executable, scrubbed_env(), deadline=deadline, models=models,
+                       catalog=catalog, observe_default=catalog)
 
 
 def _quota_pinned_model(cfg: dict, model: str | None) -> str | None:
@@ -2530,15 +3258,60 @@ def _admit_quota(scope, name: str, model: str | None, snapshot: dict, assessment
         print("Quota lease unavailable. Continuing with the live quota assessment.", file=sys.stderr)
 
 
-def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0) -> None:
+def _auth_refusal(evidence: AuthEvidence) -> str:
+    member = evidence["member"]
+    reason = {"signed_out": "no local subscription login",
+              "user_reported": "login reported expired by the user"}.get(
+        evidence["reason_code"], "subscription credentials were rejected")
+    return f"{member}: {reason}. {_login_instruction(member)}"
+
+
+def _dispatch_preflight_options(args) -> tuple[bool, bool]:
+    # Programmatic callers use quota=False to keep provider subprocesses offline.
+    if not getattr(args, "quota", False):
+        return False, False
+    return not getattr(args, "ignore_quota", False), not getattr(args, "ignore_auth", False)
+
+
+class AuthPreflightError(ChairError):
+    """Dispatch was refused with confirmed subscription auth evidence."""
+
+    def __init__(self, evidence: list[AuthEvidence], prefix: str = "", suffix: str = ""):
+        self.evidence, self.prefix = tuple(evidence), prefix
+        super().__init__((prefix + "\n" if prefix else "")
+                         + "\n".join(f"AUTH: {_auth_refusal(item)}" for item in self.evidence)
+                         + "\nAfter logging in, `check --chairman <chair>` confirms it (or `check --clear-cooldown "
+                           "<member>` when the CLI cannot); `--ignore-auth` skips this check once."
+                         + ("\n" + suffix if suffix else ""))
+
+
+def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0,
+                     *, quota: bool = True, auth: bool = True) -> None:
     targets = {name: model} if name in config["members"] else {}
     targets.update({peer: resolve_tier(config["members"][peer])[0] for peer in reviewers})
     if not targets:
         return
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        snapshots = {member: pool.submit(_quota_snapshot, member, config["members"][member], choice)
+    deadline = time.monotonic() + PROBE_TIMEOUT
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        snapshots = {member: pool.submit(_quota_snapshot, member, config["members"][member], choice,
+                                         deadline=deadline)
                      for member, choice in targets.items()}
         snapshots = {member: future.result() for member, future in snapshots.items()}
+    note_auth(snapshot.get("auth") for snapshot in snapshots.values())
+    expired = {}
+    if auth:
+        state = load_state()
+        for member in targets:
+            if found := effective_auth_block(member, snapshots.get(member, {}).get("auth"), state):
+                expired[member] = found
+        blockers = [m for m in dict.fromkeys([name, *sorted(required)]) if m in expired]
+        out = [m for m in reviewers if m in expired]
+        if out and len(reviewers) - len(out) < votes:
+            blockers += [m for m in out if m not in blockers]
+        if blockers:
+            raise AuthPreflightError([expired[m] for m in blockers])
+    if not quota:
+        return
     # A probe observes its own current directory. Dispatch flags and worktree
     # defaults can differ, so only a pinned model can enforce a scoped limit.
     targets = {member: _quota_pinned_model(config["members"][member], choice)
@@ -2548,13 +3321,21 @@ def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewer
     if name in exhausted:
         raise ChairError(_quota_refusal(name, assessments[name]) + ". Use --ignore-quota to override Council preflight.")
     exhausted_reviewers = exhausted.intersection(reviewers)
-    blocked = exhausted_reviewers.intersection(required)
-    if exhausted_reviewers and len(reviewers) - len(exhausted_reviewers) < votes:
+    required_exhausted = exhausted_reviewers.intersection(required)
+    # Reviewers lost to auth and to quota together must leave enough votes.
+    logged_out = set(expired).intersection(reviewers)
+    short_by_quota = len(reviewers) - len(exhausted_reviewers) < votes
+    short_together = len(reviewers) - len(exhausted_reviewers | logged_out) < votes
+    blocked = set(required_exhausted)
+    if exhausted_reviewers and short_together:
         blocked |= exhausted_reviewers
     if blocked:
         details = ", ".join(_quota_refusal(peer, assessments[peer]) for peer in sorted(blocked))
-        raise ChairError(f"Required review capacity exhausted. {details}. "
-                         "Use --ignore-quota to override Council preflight.")
+        message = f"Required review capacity exhausted. {details}. Use --ignore-quota to override Council preflight."
+        if logged_out and short_together and not short_by_quota and not required_exhausted:
+            # The logins made the difference: keep their typed evidence for callers (resume needs it).
+            raise AuthPreflightError([expired[m] for m in sorted(logged_out)], prefix=message)
+        raise ChairError(message)
     if name in assessments:
         target = assessments[name]
         if target["status"] in ("near", "critical"):
@@ -2576,6 +3357,7 @@ def cmd_check(args, config):
     now = time.time()
     member_rows = []
     ready_executables = {}
+    live = getattr(args, "quota", False)
     for name, cfg in config["members"].items():
         usage = usage_summary(name, state, now)
         if not cfg.get("enabled"):
@@ -2586,10 +3368,13 @@ def cmd_check(args, config):
         adapter = ADAPTERS[name](cfg)
         try:
             exe = adapter.executable()
-            auth = adapter.check_auth()
-            ready_executables[name] = exe
+            if live:
+                # Probe even when the local check fails, so a sign-out is typed and recorded.
+                ready_executables[name] = exe
+            # Local auth-mode checks (e.g. API-key billing) apply in both modes.
+            local = adapter.check_auth()
+            detail = exe if live else f"{exe} — {local}"
             status = "cooldown" if usage["cooldown_remaining_s"] > 0 else "ready"
-            detail = f"{exe} — {auth}"
             if usage["cooldown_remaining_s"] > 0:
                 detail += f" (cooldown {usage['cooldown_remaining_s']}s)"
             member_rows.append({"name": name, "role_kind": role_kind, "status": status,
@@ -2598,16 +3383,39 @@ def cmd_check(args, config):
             member_rows.append({"name": name, "role_kind": role_kind, "status": "NOT READY",
                                 "detail": str(exc), "usage": usage})
     live_quota = {}
-    if getattr(args, "quota", False):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {name: pool.submit(_quota_snapshot, name, config["members"][name], executable=exe)
+    if ready_executables:
+        deadline = time.monotonic() + PROBE_TIMEOUT
+        with ThreadPoolExecutor(max_workers=len(ready_executables)) as pool:
+            futures = {name: pool.submit(_quota_snapshot, name, config["members"][name], executable=exe,
+                                         deadline=deadline)
                        for name, exe in ready_executables.items()}
             live_quota = {name: future.result() for name, future in futures.items()}
+    note_auth(snapshot.get("auth") for snapshot in live_quota.values())
+    state = load_state()
     for row in member_rows:
-        row["dispatch_ready"] = row["status"] == "ready"
-        status = "unavailable" if getattr(args, "quota", False) and row["status"] == "NOT READY" else "skipped"
+        status = "unavailable" if live and row["status"] == "NOT READY" else "skipped"
         reason = {"unavailable": "CLI or subscription auth unavailable", "skipped": "quota probe skipped"}[status]
-        row["quota"] = live_quota.get(row["name"], _quota_unavailable(status, reason))
+        row["quota"] = live_quota.get(row["name"], _quota_unavailable(status, reason, row["name"]))
+        evidence = row["quota"].get("auth") or auth_evidence(row["name"], "none", "not_checked")
+        row["auth"] = evidence
+        block = auth_block(row["name"], state) if row["status"] != "disabled" else None
+        row["auth_block"] = block
+        decided = effective_auth_block(row["name"], evidence, state) if row["status"] != "disabled" else None
+        if (row["status"] == "cooldown" and not decided and evidence["state"] == "ok"
+                and _legacy_auth_cooldown(state.get("cooldowns", {}).get(row["name"]))):
+            # Fresh confirmed login whose save failed: agree with dispatch, which admits the member.
+            row.update(status="ready", detail=row["detail"].split(" (cooldown ")[0])
+        # Fresh evidence may have just cleared a legacy AUTH cooldown; report the state after it.
+        row["usage"] = usage_summary(row["name"], state, now)
+        if row["status"] == "cooldown" and not row["usage"]["cooldown_remaining_s"]:
+            row.update(status="ready", detail=row["detail"].split(" (cooldown ")[0])
+        if decided and decided is evidence:
+            row.update(status="auth-expired", detail=_auth_refusal(evidence))
+        elif evidence["reason_code"] == "non_subscription":
+            row.update(status="NOT READY", detail="Subscription auth is not configured.")
+        elif decided:
+            row.update(status="auth-expired", detail=auth_block_text(row["name"], block or decided))
+        row["dispatch_ready"] = row["status"] == "ready"
         row["profiles"], row["models"] = _quota_profiles(config["members"][row["name"]], row["quota"])
 
     delegate_rows = []
@@ -2667,8 +3475,9 @@ def cmd_check(args, config):
             stats = f" [Council dispatches 5h:{u['runs_5h']} 24h:{u['runs_24h']}]" if r["status"] != "disabled" else ""
             print(f"{r['name']:8} {r['status']:10} {r['detail']}{stats}{tag}")
             if r["status"] != "disabled":
-                for line in quota_lines(r["quota"]):
-                    print(f"          {line}")
+                if r["quota"]["status"] != "auth":
+                    for line in quota_lines(r["quota"]):
+                        print(f"          {line}")
                 profiles = ", ".join(f"{tier}={profile['model'] or 'CLI default'}/"
                                      f"{profile['effort'] or 'CLI default'}"
                                      for tier, profile in r["profiles"].items() if tier != "default")
@@ -2696,6 +3505,20 @@ def cmd_check(args, config):
         if not ready_peers:
             print("No voting peer is ready.")
     return 0 if chair_ready and ready_peers else 1
+
+
+def _read_brief(brief: Path) -> tuple[bytes | None, str | None]:
+    """Read the brief once: the prompt, the journal and any blocked-step record use these bytes.
+    A missing brief is reported after preflight, as before."""
+    try:
+        data = brief.read_bytes()
+    except OSError:
+        return None, None
+    return data, _sha(data)
+
+
+def _brief_text(data: bytes) -> str:
+    return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")  # as read_text() did
 
 
 def _guarded(handler, *params) -> int:
@@ -2789,20 +3612,43 @@ def _cmd_run(args, config, kind: str, scope):
     model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
                                  effort=getattr(args, "effort", None))
     ledger_dir, op = run_ledger(out_dir, args, home_checkout(workspace)), None
-    if getattr(args, "quota", False):
-        if ledger_dir:
-            authorize(load_ledger(ledger_dir), args)
-        _quota_preflight(scope, config, args.member, model)
+    if getattr(args, "block", None) and not ledger_dir:
+        raise ChairError("--block resumes a blocked step of a chair-ledgered run; this run has no ledger.")
     if ledger_dir:
-        pinned = pin_workspace(load_ledger(ledger_dir), workspace)
-        op = scope.enter_context(chair_operation(ledger_dir, args, kind, args.member, pinned, brief,
-                                                 **backlog_details))
+        ledger = load_ledger(ledger_dir)
+        authorize(ledger, args)
+        pinned = pin_workspace(ledger, workspace)
+    brief_bytes, brief_sha = _read_brief(brief)
+    options = dispatch_options(args, kind, workspace)
+    quota, auth = _dispatch_preflight_options(args)
+    if quota or auth:
+        try:
+            _quota_preflight(scope, config, args.member, model, quota=quota, auth=auth)
+        except AuthPreflightError as exc:
+            if not ledger_dir or brief_bytes is None:
+                raise
+            if getattr(args, "block", None):
+                raise _retry_claim_error(exc, args.block) from exc
+            details = {"fingerprint": diff_fingerprint(workspace)} if review else {}
+            raise record_preflight_block(ledger_dir, args, kind, args.member, pinned, brief, brief_sha, options,
+                                         exc, **details, **backlog_details) from exc
+    if brief_bytes is None:
+        raise ChairError(f"Cannot read the brief {brief}.")
+    # Taken before journaling: a resumed review claims its step only for this exact change.
     input_fingerprint = diff_fingerprint(workspace) if review else None
+    if ledger_dir:
+        op = scope.enter_context(chair_operation(
+            ledger_dir, args, kind, args.member, pinned, brief, brief_sha, options=options,
+            **({"fingerprint": input_fingerprint} if review else {}), **backlog_details))
     role = "Backlog prioritization reviewer." if backlog_details else cfg.get("role", "")
-    prompt = f"You are a council member. Your role: {role}\n\n" + brief.read_text(encoding="utf-8")
+    prompt = f"You are a council member. Your role: {role}\n\n" + _brief_text(brief_bytes)
     if review:
         diff_file = out_dir / f"{args.member}.staged.diff"
         diff_file.write_text(git(workspace, "diff", "--cached", "--binary"), encoding="utf-8")
+        if op and op.get("resumes") and diff_fingerprint(workspace) != input_fingerprint:
+            # The change moved between the claim and the snapshot the reviewer reads.
+            raise ChairError(f"The staged change moved while resuming {op['resumes']}; nothing was sent and the "
+                             "step stays cleared. Run the same command again once the change is settled.")
         prompt += (f"\n\nThe staged diff under review is saved at {diff_file}. Read it there; "
                    "you can also read any file in the repository for context.\n")
         prompt += "\n" + REVIEW_INSTRUCTIONS
@@ -2821,6 +3667,7 @@ def _cmd_run(args, config, kind: str, scope):
                         model=model, effort=effort)
     record_usage(args.member, kind, result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
+    confirm_runtime_auth(args, config, result)
 
     answer_path = out_dir / f"{args.member}.md"
     if op:
@@ -2838,6 +3685,9 @@ def _cmd_run(args, config, kind: str, scope):
         op.update(status="done" if result.ok else "failed", artifacts=[str(answer_path)],
                   next_action=f"{kind} by {args.member} {'finished' if result.ok else 'failed'}; "
                               + ("run the gate" if review else "read the notes and synthesize"))
+        if not result.ok and result.failure_status == "AUTH":
+            block = runtime_block(ledger, op, result, **({"fingerprint": input_fingerprint} if review else {}))
+            result.notes.append(block_hint(ledger_dir, ledger, block))
     answer_path.write_text(result.text or "(no answer)\n" + "\n".join(result.notes), encoding="utf-8")
     meta = {k: v for k, v in result.__dict__.items() if k != "text"}
     meta.update(backlog_details)
@@ -2852,15 +3702,15 @@ def _cmd_run(args, config, kind: str, scope):
         if diff_fingerprint(workspace) != input_fingerprint:
             result.notes.append("The change moved during the review; this verdict will be stale.")
         verdict_path = out_dir / f"{args.member}.verdict.json"
-        if op and not result.ok and _blocks_same_change(verdict_path, verdict):
-            result.notes.append("Kept the earlier blocking verdict on this same change.")
+        if not result.ok and _keeps_real_verdict(verdict_path, verdict):
+            # A failed retry (an expired login, say) is no verdict: keep the real one on this change.
+            result.notes.append("Kept the earlier verdict on this same change.")
         else:
             verdict_path.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
         meta["verdict"] = verdict["verdict"]
     (out_dir / f"{args.member}.meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    status = "ok" if result.ok else ("QUOTA" if result.quota_hit else
-                                     "AUTH" if result.auth_problem else "FAILED")
+    status = "ok" if result.ok else result.failure_status
     line = f"{args.member}: {status} in {result.seconds}s -> {answer_path}"
     if review:
         line += f" | verdict={meta['verdict']}"
@@ -2870,13 +3720,14 @@ def _cmd_run(args, config, kind: str, scope):
     return 0 if result.ok else 1
 
 
-def _blocks_same_change(path: Path, new: dict) -> bool:
-    """Whether `path` holds a real non-pass verdict on the same diff and epoch as the failed run `new`."""
+def _keeps_real_verdict(path: Path, new: dict) -> bool:
+    """Whether `path` holds a real verdict (pass or blocking) on the same diff, and the same run and
+    epoch when ledgered, as the failed run `new`, so the failure must not replace it."""
     try:
         old = json.loads(path.read_text(encoding="utf-8"))
-        return (old["verdict"] in ("revise", "reject", "unparseable")
-                and all(old[k] == new[k] for k in ("fingerprint", "run_id", "epoch")))
-    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return (old["verdict"] in ("pass", "revise", "reject", "unparseable")
+                and all(old.get(k) == new.get(k) for k in ("fingerprint", "run_id", "epoch")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return False
 
 
@@ -3037,6 +3888,15 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         for m in eligible:
             if m not in missing and m not in by_member:
                 missing.append(m)
+    # Policy eligibility is unchanged; name the review capacity a login outage removed (ledgered or
+    # not, enforced or not). A pass already bound to this diff still counts after a login expires.
+    auth_state = load_state()
+    owing = [*missing, *(v["member"] for v in verdicts if v["member"] in required
+                         and (is_stale(v) or v["verdict"] == "unavailable"))]
+    auth_lost = [auth_block_text(m, block) for m in dict.fromkeys(owing)
+                 if (block := auth_block(m, auth_state))]
+    if auth_lost and ledger:
+        paused.append("review capacity lost to expired logins: " + "; ".join(auth_lost))
     gate = {
         "decision": decision,
         "members": {m: vs[0]["verdict"] if len(vs) == 1 else combine(vs)
@@ -3049,6 +3909,8 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         "findings": [dict(f, member=v["member"]) for v in verdicts for f in v.get("findings", [])],
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    if auth_lost:
+        gate["expired_logins"] = auth_lost
     owner = {}
     if ledger:
         owner = {"run": str(out_dir), "run_id": ledger["run_id"], "epoch": ledger["epoch"]}
@@ -3074,6 +3936,7 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
           + f" | findings: {counts}" + (f" | stale: {stale}" if stale else "")
           + (f" | missing: {missing}" if missing else "")
           + (f" | PAUSED: {'; '.join(paused)}" if paused else "")
+          + (f" | expired logins: {'; '.join(auth_lost)}" if auth_lost and not ledger else "")
           + (f" | chair review ignored: {gate['chair_review_ignored']}" if gate.get("chair_review_ignored") else ""))
     return 0 if decision == "pass" else 1
 
@@ -3299,6 +4162,23 @@ def _cmd_task(args, config, scope):
               "committed to the main checkout.", file=sys.stderr)
         return 2
     ledger_dir, op = run_ledger(run_dir, args, repo), None
+    if getattr(args, "block", None) and not ledger_dir:
+        raise ChairError("--block resumes a blocked step of a chair-ledgered run; this run has no ledger.")
+    brief_bytes, brief_sha = _read_brief(brief)
+    options = dispatch_options(args, "task", repo)
+    if ledger_dir:
+        admission = load_ledger(ledger_dir)
+        if args.member in admission["policy"]["reviewers"]:
+            # It would become an author, and the run's fixed reviewer requirement could never be met.
+            # (Best effort: a concurrent `gate --require` naming this worker is a known gap.)
+            raise ChairError(f"{args.member} is a required reviewer of this run and cannot author its work; "
+                             "assign the task to another worker.")
+        left = _enabled_reviewers(config, {args.member, *barred_reviewers(admission)})
+        if len(left) < admission["policy"]["votes"]:
+            # The fixed policy pauses rather than lowers (see Chair failover); say so before the work.
+            print(f"Note: with {args.member} as an author only {len(left)} eligible reviewer(s) remain "
+                  f"({', '.join(left) or 'none'}) for the run's {admission['policy']['votes']} required "
+                  "vote(s); the gate will pause unless the user accepts a different standard.", file=sys.stderr)
     tier = getattr(args, "tier", None)
     model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
                                  effort=getattr(args, "effort", None))
@@ -3318,8 +4198,9 @@ def _cmd_task(args, config, scope):
         return 2
     else:
         base = getattr(args, "base", None) or git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
-        base_sha = git(repo, "rev-parse", base, check=True).strip()
-    if getattr(args, "quota", False):
+        base_sha = git(repo, "rev-parse", f"{base}^{{commit}}", check=True).strip()  # a tag names its commit
+    quota, auth = _dispatch_preflight_options(args)
+    if quota or auth:
         try:
             chairman = resolve_chairman(getattr(args, "chairman", None) or "auto")
         except ValueError as exc:
@@ -3336,13 +4217,30 @@ def _cmd_task(args, config, scope):
         elif chairman:
             reviewers = required = _enabled_reviewers(config, {chairman, args.member})
             votes = len(reviewers)
-        _quota_preflight(scope, config, args.member, model, reviewers, required, votes)
+        try:
+            _quota_preflight(scope, config, args.member, model, reviewers, required, votes,
+                             quota=quota, auth=auth)
+        except AuthPreflightError as exc:
+            if not ledger_dir or brief_bytes is None:
+                raise
+            if getattr(args, "block", None):
+                raise _retry_claim_error(exc, args.block) from exc
+            # Nothing ran: no worktree, author entry or verdict, only the record of the step.
+            raise record_preflight_block(ledger_dir, args, "task", args.member, wt, brief, brief_sha, options, exc,
+                                         unit=unit, task_id=task_id, branch=branch, continued=resuming,
+                                         base_sha=git(wt, "rev-parse", "HEAD").strip() if resuming
+                                         else base_sha) from exc
+    if brief_bytes is None:
+        raise ChairError(f"Cannot read the brief {brief}.")
+    brief_text = _brief_text(brief_bytes)
+    # The commit the worker starts from: the new worktree's base, or the continued worktree's HEAD.
+    expected_sha = git(wt, "rev-parse", "HEAD").strip() if resuming else base_sha
 
     def journal():
         # Before any write: the author and worktree are on record even if we die mid-task.
         return scope.enter_context(chair_operation(
-            ledger_dir, args, "task", args.member, wt, brief, unit=unit, task_id=task_id, branch=branch,
-            allowed_paths=allowed_paths(brief.read_text(encoding="utf-8"))))
+            ledger_dir, args, "task", args.member, wt, brief, brief_sha, options=options, unit=unit,
+            task_id=task_id, branch=branch, allowed_paths=allowed_paths(brief_text), base_sha=expected_sha))
 
     op = journal() if ledger_dir else None
     # Sticky: edits made in the worktree between rounds are not this worker's alone, so a later
@@ -3353,15 +4251,25 @@ def _cmd_task(args, config, scope):
         wt.parent.mkdir(parents=True, exist_ok=True)
         git(repo, "worktree", "add", "-b", branch, str(wt), base_sha, check=True)
     start_sha = git(wt, "rev-parse", "HEAD").strip()
+    def check_resumed_launch():
+        # Right before the worker starts: a resumed step runs only on its own branch and commit.
+        if not (op and op.get("resumes")):
+            return
+        now = (git(wt, "rev-parse", "--abbrev-ref", "HEAD").strip(), git(wt, "rev-parse", "HEAD").strip())
+        if now != (branch, expected_sha):
+            raise ChairError(f"{wt} moved to {now[0]} at {now[1][:12]} while resuming {op['resumes']}; the worker "
+                             "did not start. Reconcile this operation, then `chair resume` reissues the step.")
+
+    check_resumed_launch()
     gitfile = (wt / ".git").read_bytes() if (wt / ".git").is_file() else b""
 
-    brief_text = brief.read_text(encoding="utf-8")
     allowed = allowed_paths(brief_text)
     timeout = getattr(args, "timeout", None) or config["timeout_seconds"]
 
     ignored_before = set(ignored_files(wt))
     before = snapshot(repo)
     if is_delegate and args.member == "ollama":
+        check_resumed_launch()
         result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model)
     else:
         prompt = (f"You are a council member doing a task. Your role: {cfg.get('role', '')}\n\n"
@@ -3370,11 +4278,15 @@ def _cmd_task(args, config, scope):
                       shell_note=SHELL_NOTE[args.member]))
         prompt_file = run_dir / f"{unit}.task-prompt.md"
         prompt_file.write_text(prompt, encoding="utf-8")
+        check_resumed_launch()
+        # Provider setup (login checks, a PTY retry) can take seconds: check again at each spawn.
         result = run_member(args.member, prompt_file, wt, run_dir, cfg, timeout,
-                            write=True, model=model, effort=effort, unit=unit)
+                            write=True, model=model, effort=effort, unit=unit,
+                            **({"before_spawn": check_resumed_launch} if op and op.get("resumes") else {}))
     after = snapshot(repo)
     record_usage(args.member, "task", result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
+    confirm_runtime_auth(args, config, result)
 
     violations = [f"main checkout {key} changed during the run"
                   for key in ("head", "branch", "index", "worktree", "untracked", "ignored",
@@ -3425,7 +4337,7 @@ def _cmd_task(args, config, scope):
     elif result.denied:
         status = "DENIED"
     else:
-        status = "QUOTA" if result.quota_hit else "AUTH" if result.auth_problem else "FAILED"
+        status = result.failure_status
     report = run_dir / f"{unit}.md"
     record_path = run_dir / f"{unit}.task.json"
     if op:
@@ -3441,6 +4353,12 @@ def _cmd_task(args, config, scope):
                   next_action=f"{unit} {status}: " + (
                       "review the staged diff, run tests, then review and gate" if state == "done"
                       else "inspect its worktree before any further write"))
+        if current and not result.ok and result.failure_status == "AUTH":
+            # Even when it is also a VIOLATION: the CLI may have written before its login failed,
+            # so the worktree is reconciled before anything writes there again.
+            block = runtime_block(ledger, op, result, unit=unit, task_id=task_id, branch=branch,
+                                  continued=True, base_sha=start_sha)
+            result.notes.append(block_hint(ledger_dir, ledger, block))
     report.write_text(result.text or "(no report)\n" + "\n".join(result.notes), encoding="utf-8")
     record = {
         "member": args.member, "task_id": task_id, "status": status, "branch": branch,
@@ -3559,9 +4477,7 @@ def _cmd_cleanup(args, config, scope):
     return 0
 
 
-def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Council member & local worker runner")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -3617,22 +4533,22 @@ def main() -> int:
     chk.add_argument("--no-quota", dest="quota", action="store_false",
                      help="report readiness and local counters without subscription quota probes")
     for p in (*(sub.choices[n] for n in ("ask", "consult", "review")), t):
-        p.add_argument("--ignore-quota", dest="quota", action="store_false",
+        p.set_defaults(quota=True)
+        p.add_argument("--ignore-quota", action="store_true",
                        help="skip Council quota preflight and let the provider enforce its limits")
+        p.add_argument("--ignore-auth", action="store_true",
+                       help="skip Council auth preflight (the worker still checks login at startup)")
     for p in (t, c):
         p.add_argument("--chairman", help="active chair (required for a run with a chair ledger)")
+    for p in (*(sub.choices[n] for n in ("ask", "consult", "review")), t):
+        p.add_argument("--block", help="claim the blocked step this dispatch resumes (printed by chair resume)")
 
     add_chair_commands(sub)
     council_install.add_commands(sub)
+    return parser
 
-    args = parser.parse_args()
-    if args.cmd in ("install", "update", "uninstall", "build-release"):
-        return council_install.run(args, SKILL_ROOT, _file_lock, _write_utf8_atomic, DEFAULT_CONFIG)
-    try:
-        config = load_config()
-    except (OSError, ValueError) as exc:
-        print(exc, file=sys.stderr)
-        return 2
+
+def dispatch(args, config) -> int:
     if args.cmd == "check":
         return cmd_check(args, config)
     if args.cmd == "chair":
@@ -3644,6 +4560,20 @@ def main() -> int:
     if args.cmd == "cleanup":
         return cmd_cleanup(args, config)
     return cmd_gate(args, config)
+
+
+def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    args = build_parser().parse_args()
+    if args.cmd in ("install", "update", "uninstall", "build-release"):
+        return council_install.run(args, SKILL_ROOT, _file_lock, _write_utf8_atomic, DEFAULT_CONFIG)
+    try:
+        config = load_config()
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    return dispatch(args, config)
 
 
 if __name__ == "__main__":
