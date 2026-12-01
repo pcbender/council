@@ -4,9 +4,10 @@
 # Markdown headings, which git would otherwise strip as comment lines:
 #   git tag -a --cleanup=verbatim -F notes.md v0.3.0 <merge-commit> && git push origin v0.3.0
 #
-# On pull requests that touch the code, tests, VERSION or this workflow, the same checks
-# run as a dry run (tests on Windows and Linux, build, install the ZIP into a scratch
-# home). Nothing is published.
+# On pull requests that touch the code, tests or this workflow, the same checks run as a
+# dry run (tests on Windows and Linux, build, install the ZIP into a scratch home). Nothing
+# is published. A VERSION-only pull request runs nothing: the tag run tests the release
+# commit and checks VERSION against the tag before publishing.
 name: Release
 
 on:
@@ -14,7 +15,6 @@ on:
     tags: ["v*"]
   pull_request:
     paths:
-      - VERSION
       - SKILL.md
       - council.config.json
       - scripts/**
