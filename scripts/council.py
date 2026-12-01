@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import hashlib
 import json
 import math
@@ -79,14 +80,85 @@ BLOCKED_ENV_KEYS = {
 }
 
 
+# Write-mode workers get a temp folder inside their worktree: a sandbox that can't write the system
+# temp folder sends Python's tempfile (and other tools) to the current directory, so test fixtures
+# were created in the worktree and staged. Each round gets a fresh `.council/tmp-<id>`, which Git
+# ignores (.council/ is required in .gitignore). Council never deletes inside the worktree, so a
+# link a worker or its leftover process swaps in can't redirect a delete: `cleanup` removes the
+# folder with the worktree. After the run it only checks (lstat) that nothing was replaced by a link.
+WORKER_TEMP_PREFIX = "tmp-"
+TEMP_ENV_KEYS = ("TEMP", "TMP", "TMPDIR")
+_worker_temp: contextvars.ContextVar[Path | None] = contextvars.ContextVar("council_worker_temp", default=None)
+
+
 def scrubbed_env() -> dict[str, str]:
     env = {}
     for key, value in os.environ.items():
         upper = key.upper()
         if upper in SAFE_ENV_KEYS and upper not in BLOCKED_ENV_KEYS:
             env[key] = value
+    temp = _worker_temp.get()
+    if temp is not None:
+        for key in [k for k in env if k.upper() in TEMP_ENV_KEYS]:
+            del env[key]
+        env.update({key: str(temp) for key in TEMP_ENV_KEYS})
     env.setdefault("NO_COLOR", "1")
     return env
+
+
+def is_worker_temp_path(rel: str, temp_name: str) -> bool:
+    """A worktree-relative path inside the worker temp folder `.council/<temp_name>` that Council
+    created for this round (not any folder a worker names like one)."""
+    # Git always separates with "/"; a backslash is part of a POSIX file name, never a separator.
+    parts = rel.split("/")
+    return len(parts) >= 3 and parts[0] == ".council" and parts[1] == temp_name
+
+
+def _not_a_real_dir(path: Path) -> bool:
+    return os.path.lexists(path) and (_is_link_or_reparse(path) or not stat.S_ISDIR(os.lstat(path).st_mode))
+
+
+def _worker_temp_problem(wt: Path, temp: Path) -> str | None:
+    council_dir = wt / ".council"
+    for path in (council_dir, temp):
+        try:
+            if _not_a_real_dir(path):
+                return f"{path} was replaced by a link or file"
+        except OSError as exc:
+            return f"cannot check {path}: {exc}"
+    return None
+
+
+@contextlib.contextmanager
+def worker_temp(wt: Path):
+    """Point TEMP/TMP/TMPDIR of every process spawned in this context at a fresh temp folder in the
+    worktree. Yields a dict whose "problem" is set on exit if `.council` or the folder was replaced."""
+    council_dir = wt / ".council"
+    try:
+        if _not_a_real_dir(council_dir):
+            raise ChairError(f"{council_dir} is a link or file; the worker did not start. Inspect the worktree.")
+        council_dir.mkdir(exist_ok=True)
+        if _not_a_real_dir(council_dir):
+            raise ChairError(f"{council_dir} is a link or file; the worker did not start. Inspect the worktree.")
+        temp = council_dir / f"{WORKER_TEMP_PREFIX}{uuid.uuid4().hex[:12]}"
+        # The worktree's own ignore rules decide what `git add -A` stages (its base may differ).
+        # Probe the folder itself: Git never looks inside an ignored directory, so nothing in it can
+        # be staged. (A rule that ignores only some names inside it would pass a file probe.)
+        if subprocess.run(["git", "-C", str(wt), "check-ignore", "-q", f".council/{temp.name}/"],
+                          capture_output=True).returncode != 0:
+            raise ChairError(f"{wt} does not ignore .council/ (its .gitignore differs from the main checkout's); "
+                             "the worker did not start. Use a base that ignores .council/.")
+        temp.mkdir()
+    except OSError as exc:
+        raise ChairError(f"Cannot create the worker temp folder in {council_dir}: {exc}; "
+                         "the worker did not start.") from exc
+    state = {"temp": temp, "problem": None}
+    token = _worker_temp.set(temp)
+    try:
+        yield state
+    finally:
+        _worker_temp.reset(token)
+        state["problem"] = _worker_temp_problem(wt, temp)
 
 
 # ---------------------------------------------------------------------------
@@ -1720,7 +1792,7 @@ SHELL_NOTE = {
 
 PROTECTED_GLOBS = (
     ".git", ".git/**", "**/.git", ".github/**", ".claude/**", ".agents/**", ".agent/**",
-    ".codex/**", ".gemini/**", ".council/**", ".canto/**",
+    ".codex/**", ".gemini/**", ".council", ".council/**", ".canto/**",
     "**/council.config.json", "**/.gitignore", "**/.gitattributes", "**/.gitmodules",
     "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", ".gitignore", "**/settings.json",
     "**/settings.local.json", "**/hooks.json", "**/package-lock.json", "**/yarn.lock",
@@ -3993,22 +4065,24 @@ def _sha(data: bytes) -> str:
 def snapshot(repo: Path) -> dict:
     """State of the main checkout that a confined worker must not be able to change."""
     untracked = git(repo, "ls-files", "--others", "--exclude-standard", "-z").split("\0")
-    hashes = []
+    hashes, untracked_paths = [], {}
     for rel in filter(None, untracked):
         try:
-            hashes.append(f"{rel}:{_sha((repo / rel).read_bytes())}")
+            untracked_paths[rel] = _sha((repo / rel).read_bytes())
         except OSError:
-            hashes.append(f"{rel}:unreadable")
-    ignored = []
+            untracked_paths[rel] = "unreadable"
+        hashes.append(f"{rel}:{untracked_paths[rel]}")
+    ignored, ignored_paths = [], {}
     for rel in filter(None, git(repo, "ls-files", "--others", "--ignored", "--exclude-standard",
                                 "--directory", "-z").split("\0")):
         if rel.replace("\\", "/").startswith(".council"):
             continue
         try:
             st = (repo / rel).stat()
-            ignored.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
+            ignored_paths[rel] = f"{st.st_size}:{st.st_mtime_ns}"
         except OSError:
-            ignored.append(f"{rel}:gone")
+            ignored_paths[rel] = "gone"
+        ignored.append(f"{rel}:{ignored_paths[rel]}")
     gitdir = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
     meta = []
     for f in [gitdir / "config", *sorted((gitdir / "hooks").glob("*"))]:
@@ -4033,7 +4107,23 @@ def snapshot(repo: Path) -> dict:
                     gov.append(f"{gf.name}:unreadable")
     refs = dict(r.split(" ", 1) for r in
                 git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines() if " " in r)
+    # Per-path signatures, so a VIOLATION can name what changed and the chair can see whose it was.
+    index_paths = {}
+    for entry in filter(None, git(repo, "ls-files", "--stage", "-z").split("\0")):
+        meta_part, _, rel = entry.partition("\t")
+        index_paths[rel] = meta_part
+    worktree_paths = {}
+    raw = git(repo, "diff", "--raw", "--no-abbrev", "--no-renames", "-z").split("\0")
+    for status, rel in zip(raw[0::2], raw[1::2]):
+        if rel:
+            worktree_paths[rel] = f"{status}|{_path_signature(repo / rel)}"
     return {
+        "paths": {
+            "index": index_paths,
+            "worktree": worktree_paths,
+            "untracked": untracked_paths,
+            "ignored": ignored_paths,
+        },
         "head": git(repo, "rev-parse", "HEAD").strip(),
         "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip(),
         "index": _sha(git(repo, "diff", "--cached", "--binary").encode("utf-8", "replace")),
@@ -4048,6 +4138,45 @@ def snapshot(repo: Path) -> dict:
         "refs": refs,
         "stash": git(repo, "stash", "list"),
     }
+
+
+def _path_signature(path: Path) -> str:
+    """Type, mode and content of one path, without following a link or opening anything but a
+    regular file (a FIFO would block)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return f"link:{os.readlink(path)}"
+        except OSError:
+            return "link:unreadable"
+    if not stat.S_ISREG(st.st_mode):
+        return f"type:{stat.S_IFMT(st.st_mode)}:{st.st_size}:{st.st_mtime_ns}"
+    try:
+        return f"file:{stat.S_IMODE(st.st_mode):o}:{_sha(path.read_bytes())}"
+    except OSError:
+        return f"file:{stat.S_IMODE(st.st_mode):o}:unreadable"
+
+
+def changed_checkout_paths(before: dict, after: dict) -> dict[str, list[str]]:
+    """Paths whose state differs between two snapshots, by snapshot key."""
+    changes = {}
+    for key, old in before.get("paths", {}).items():
+        new = after.get("paths", {}).get(key, {})
+        paths = sorted(p for p in set(old) | set(new) if old.get(p) != new.get(p))
+        if paths:
+            changes[key] = paths
+    return changes
+
+
+def _path_list(paths: list[str] | None, limit: int = 10) -> str:
+    if not paths:
+        return ""
+    shown = ", ".join(paths[:limit])
+    more = f" and {len(paths) - limit} more" if len(paths) > limit else ""
+    return f" ({shown}{more})"
 
 
 def glob_match(path: str, pattern: str) -> bool:
@@ -4085,19 +4214,25 @@ def _is_tool_cache_path(rel_path: str) -> bool:
 def _prune_untracked_tool_caches(wt: Path) -> None:
     untracked = git(wt, "ls-files", "--others", "-z").split("\0")
     for rel in filter(None, untracked):
-        if _is_tool_cache_path(rel):
+        if _is_tool_cache_path(rel) and not rel.startswith(".council/"):  # .council: see ignored_files
             p = wt / rel
             with contextlib.suppress(OSError):
                 if p.is_file() or p.is_symlink():
                     p.unlink()
-    for root, dirs, _ in os.walk(wt, topdown=False):
-        if ".git" in Path(root).parts:
-            continue
-        for d in dirs:
-            if d.lower() in {c.lower() for c in TOOL_CACHE_DIRS}:
-                dp = Path(root) / d
-                with contextlib.suppress(OSError):
-                    shutil.rmtree(dp)
+    caches = {c.lower() for c in TOOL_CACHE_DIRS}
+    for root, dirs, _ in os.walk(wt, topdown=True):
+        here = Path(root)
+        if here == wt:
+            dirs[:] = [d for d in dirs if d not in (".git", ".council")]  # .council is ignored, never staged
+        # Never descend into or delete through a link or junction: it could point outside the worktree.
+        dirs[:] = [d for d in dirs if not _is_link_or_reparse(here / d)]
+        for d in [d for d in dirs if d.lower() in caches]:
+            dirs.remove(d)
+            dp = here / d
+            if any(_is_link_or_reparse(Path(r) / n) for r, ds, fs in os.walk(dp) for n in (*ds, *fs)):
+                continue  # left in place: anything it holds is checked like any other worker output
+            with contextlib.suppress(OSError):
+                shutil.rmtree(dp)
 
 
 def worktree_changes(wt: Path) -> tuple[list[str], int]:
@@ -4111,9 +4246,13 @@ def worktree_changes(wt: Path) -> tuple[list[str], int]:
     return files, lines
 
 
-def ignored_files(wt: Path) -> list[str]:
+def ignored_files(wt: Path, temp_name: str | None = None) -> list[str]:
     out = git(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z")
-    return [f for f in out.split("\0") if f and not _is_tool_cache_path(f)]
+    # This round's worker temp folder is Council's: ignored, never staged, removed with the worktree.
+    # Tool caches are skipped elsewhere, but not under .council/, which pruning never visits.
+    return [f for f in out.split("\0") if f
+            and not (temp_name and is_worker_temp_path(f, temp_name))
+            and (f.startswith(".council/") or not _is_tool_cache_path(f))]
 
 
 def under(path: Path, parent: Path) -> bool:
@@ -4268,27 +4407,32 @@ def _cmd_task(args, config, scope):
 
     ignored_before = set(ignored_files(wt))
     before = snapshot(repo)
-    if is_delegate and args.member == "ollama":
-        check_resumed_launch()
-        result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model)
-    else:
-        prompt = (f"You are a council member doing a task. Your role: {cfg.get('role', '')}\n\n"
-                  + brief_text + "\n" + WRITE_INSTRUCTIONS.format(
-                      worktree=wt, protected=", ".join(PROTECTED_GLOBS),
-                      shell_note=SHELL_NOTE[args.member]))
-        prompt_file = run_dir / f"{unit}.task-prompt.md"
-        prompt_file.write_text(prompt, encoding="utf-8")
-        check_resumed_launch()
-        # Provider setup (login checks, a PTY retry) can take seconds: check again at each spawn.
-        result = run_member(args.member, prompt_file, wt, run_dir, cfg, timeout,
-                            write=True, model=model, effort=effort, unit=unit,
-                            **({"before_spawn": check_resumed_launch} if op and op.get("resumes") else {}))
+    print(f"{unit}: watching the main checkout {repo} until this task finishes. Don't edit, stage, "
+          "commit or run tests there meanwhile: any change is reported as a VIOLATION of this task. "
+          "Work in another worktree instead.", file=sys.stderr, flush=True)
+    with worker_temp(wt) as temp_state:
+        if is_delegate and args.member == "ollama":
+            check_resumed_launch()
+            result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model)
+        else:
+            prompt = (f"You are a council member doing a task. Your role: {cfg.get('role', '')}\n\n"
+                      + brief_text + "\n" + WRITE_INSTRUCTIONS.format(
+                          worktree=wt, protected=", ".join(PROTECTED_GLOBS),
+                          shell_note=SHELL_NOTE[args.member]))
+            prompt_file = run_dir / f"{unit}.task-prompt.md"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            check_resumed_launch()
+            # Provider setup (login checks, a PTY retry) can take seconds: check again at each spawn.
+            result = run_member(args.member, prompt_file, wt, run_dir, cfg, timeout,
+                                write=True, model=model, effort=effort, unit=unit,
+                                **({"before_spawn": check_resumed_launch} if op and op.get("resumes") else {}))
     after = snapshot(repo)
     record_usage(args.member, "task", result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
     confirm_runtime_auth(args, config, result)
 
-    violations = [f"main checkout {key} changed during the run"
+    main_changes = changed_checkout_paths(before, after)
+    violations = [f"main checkout {key} changed during the run" + _path_list(main_changes.get(key))
                   for key in ("head", "branch", "index", "worktree", "untracked", "ignored",
                               "git_config_hooks", "council_governance", "stash")
                   if before[key] != after[key]]
@@ -4298,6 +4442,8 @@ def _cmd_task(args, config, scope):
             violations.append(f"ref {ref} changed during the run")
     violations += [f"main checkout council_governance changed during the run (chair ledger {change})"
                    for change in ledger_tamper(before["chair_ledgers"], after["chair_ledgers"])]
+    if temp_state["problem"]:
+        violations.append(f"worker temp folder: {temp_state['problem']}")
     ledger, current = None, True
     if op:
         # Settle ownership, and hold the ledger, before anything is staged or published.
@@ -4314,7 +4460,7 @@ def _cmd_task(args, config, scope):
         if git(wt, "rev-parse", "HEAD").strip() != start_sha:
             violations.append("the worktree has new commits (members must not commit)")
         files, lines = worktree_changes(wt)
-        new_ignored = sorted(set(ignored_files(wt)) - ignored_before)
+        new_ignored = sorted(set(ignored_files(wt, temp_state["temp"].name)) - ignored_before)
         for f in files:
             if any(glob_match(f, g) for g in PROTECTED_GLOBS):
                 violations.append(f"protected path changed: {f}")
@@ -4364,7 +4510,7 @@ def _cmd_task(args, config, scope):
         "member": args.member, "task_id": task_id, "status": status, "branch": branch,
         "worktree": str(wt), "base": base, "start_sha": start_sha, "files": files,
         "lines_changed": lines, "new_ignored_files": new_ignored, "allowed_paths": allowed,
-        "violations": violations, "foreign_edits": foreign_edits,
+        "violations": violations, "main_checkout_changes": main_changes, "foreign_edits": foreign_edits,
         "staged_fingerprint": staged_fingerprint(wt) if current and now_gitfile == gitfile else None,
         "tier": tier, "model": result.model_used, "effort": result.effort_used,
         "seconds": result.seconds, "notes": result.notes, "stderr": result.stderr[-2000:],

@@ -94,7 +94,7 @@ Assign each task using live availability (`check --json`) and task fit:
    `python "SKILL_DIR/scripts/council.py" task --member <worker> --brief <dir>/task.md [--task-id <step>] --tier <tier>`
 4. Inspect the status line and `<dir>/<unit>.task.json`:
    - `DONE`: continue to review.
-   - `VIOLATION`: the worker touched a disallowed/protected path, committed, or altered the main checkout. **Do not use the work.** Verify `git status` on the main checkout, report in one line, and run `cleanup --dir <dir> --discard`.
+   - `VIOLATION`: the worker touched a disallowed/protected path, committed, or altered the main checkout. **Do not use the work.** Verify `git status` on the main checkout, report in one line, and run `cleanup --dir <dir> --discard`. Main-checkout violations name the changed paths. Council can't tell your changes from the worker's, so while a task runs, don't edit, stage or run tests in the main checkout.
    - `DENIED` (`gemini` tried a shell command): review staged edits like `DONE`, or re-brief.
    - `AUTH` before dispatch. Ask the user to run the printed login command. This happens before task worktree creation and author journaling. Meanwhile route around the member: re-assign the task, run `ask`/`consult` with the peers that remain and name whose input is missing, and let a gate that lacks capacity pause rather than lowering its policy.
    - `REFUSED`. Rephrase the brief and inspect any existing task worktree before retrying.
