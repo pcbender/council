@@ -34,6 +34,7 @@ import math
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -1106,6 +1107,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                     cwd = Path(execution.enter_context(tempfile.TemporaryDirectory(prefix="council-backlog-")))
                 deadline = time.monotonic() + timeout
                 before_spawn()
+                result.started_at = time.time()
                 done = _run_plain(argv, stdin_text, cwd, timeout)
                 result.exit_code, result.stderr = done.returncode, done.stderr
                 stdout = done.stdout
@@ -1119,6 +1121,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                         remaining = _time_left(deadline, argv, timeout)
                         result.notes.append("Empty stdout on pipe; retried under a pseudo-terminal.")
                         before_spawn()
+                        result.started_at = time.time()
                         text, result.exit_code = _run_pty(argv, cwd, remaining)
                         result.used_pty = True
             except subprocess.TimeoutExpired:
@@ -1388,7 +1391,6 @@ SKIP_WALK_DIRS = {".git", "node_modules", ".venv", "venv", ".council", ".claude"
 
 
 def _split_test_argv(cmd: str) -> list[str]:
-    import shlex
     parts = shlex.split(cmd, posix=(os.name != "nt"))
     if os.name == "nt":
         parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p
@@ -1878,13 +1880,18 @@ def staged_fingerprint(repo: Path) -> str:
     return _staged_fingerprint(head, staged)
 
 
-def _diff_fingerprints(repo: Path) -> tuple[str, str]:
-    """Working and staged fingerprints derived from one set of git reads."""
+def _diff_snapshot(repo: Path) -> tuple[str, str, str]:
+    """Return the working fingerprint, staged fingerprint, and staged diff from one set of git reads."""
     head = _fingerprint_head(repo)
     staged = _fingerprint_git(repo, "diff", "--cached", "--binary")
     unstaged = _fingerprint_git(repo, "diff", "--binary")
     working = hashlib.sha256((head + "\0" + staged + "\0" + unstaged).encode("utf-8")).hexdigest()
-    return working, _staged_fingerprint(head, staged)
+    return working, _staged_fingerprint(head, staged), staged
+
+
+def _diff_fingerprints(repo: Path) -> tuple[str, str]:
+    working, staged, _ = _diff_snapshot(repo)
+    return working, staged
 
 
 def diff_fingerprint(repo: Path) -> str:
@@ -2379,6 +2386,9 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
                             and o["brief_sha"] == op["brief_sha"] for o in ledger["ops"]):
                         raise ChairError("This brief already completed under an earlier chair; reuse that work "
                                          "(--continue for another round in its worktree).")
+                    if member in ledger["policy"]["reviewers"]:
+                        raise ChairError(f"{member} is a required reviewer of this run and cannot author its work; "
+                                         "assign the task to another worker.")
                     ledger["authors"] = sorted({*ledger["authors"], member})
                 else:
                     if any(o["member"] == member and o["kind"] != "task" for o in live):
@@ -2710,8 +2720,17 @@ def wait_reason(ledger: dict, candidates: list[dict]) -> str:
     return ""
 
 
+def _literal_shell_path(path: Path) -> str:
+    literal = str(path)
+    if "'" not in literal:
+        return f"'{literal}'"
+    if os.name == "nt":
+        return "'" + literal.replace("'", "''") + "'"
+    return shlex.quote(literal)
+
+
 def chair_command(run_dir: Path, action: str, extra: str) -> str:
-    return f'python "{HERE / "council.py"}" chair {action} --dir "{run_dir}" {extra}'
+    return f'python {_literal_shell_path(HERE / "council.py")} chair {action} --dir {_literal_shell_path(run_dir)} {extra}'
 
 
 def _needs_resume(run_dir: Path, ledger: dict, block: dict) -> bool:
@@ -3707,7 +3726,9 @@ def _cmd_run(args, config, kind: str, scope):
     if brief_bytes is None:
         raise ChairError(f"Cannot read the brief {brief}.")
     # Taken before journaling: a resumed review claims its step only for this exact change.
-    input_fingerprint = diff_fingerprint(workspace) if review else None
+    input_fingerprint = None
+    if review:
+        input_fingerprint, _, staged_diff = _diff_snapshot(workspace)
     if ledger_dir:
         op = scope.enter_context(chair_operation(
             ledger_dir, args, kind, args.member, pinned, brief, brief_sha, options=options,
@@ -3716,9 +3737,9 @@ def _cmd_run(args, config, kind: str, scope):
     prompt = f"You are a council member. Your role: {role}\n\n" + _brief_text(brief_bytes)
     if review:
         diff_file = out_dir / f"{args.member}.staged.diff"
-        diff_file.write_text(git(workspace, "diff", "--cached", "--binary"), encoding="utf-8")
+        diff_file.write_text(staged_diff, encoding="utf-8", newline="\n")
         if op and op.get("resumes") and diff_fingerprint(workspace) != input_fingerprint:
-            # The change moved between the claim and the snapshot the reviewer reads.
+            # The change moved between capturing the review input and this post-claim check.
             raise ChairError(f"The staged change moved while resuming {op['resumes']}; nothing was sent and the "
                              "step stays cleared. Run the same command again once the change is settled.")
         prompt += (f"\n\nThe staged diff under review is saved at {diff_file}. Read it there; "
@@ -4309,7 +4330,6 @@ def _cmd_task(args, config, scope):
         admission = load_ledger(ledger_dir)
         if args.member in admission["policy"]["reviewers"]:
             # It would become an author, and the run's fixed reviewer requirement could never be met.
-            # (Best effort: a concurrent `gate --require` naming this worker is a known gap.)
             raise ChairError(f"{args.member} is a required reviewer of this run and cannot author its work; "
                              "assign the task to another worker.")
         left = _enabled_reviewers(config, {args.member, *barred_reviewers(admission)})
