@@ -545,6 +545,110 @@ class TaskModeTest(unittest.TestCase):
         task_op, = (op for op in council.load_ledger(self.run_dir)["ops"] if op["kind"] == "task")
         self.assertEqual(task_op["removed"]["epoch"], 1)
 
+    def test_cleanup_unregisters_and_deletes_branch_when_temp_subfolder_is_unreadable(self):
+        wt = self.cleanup_worktree()
+        stuck_dir = wt / ".council" / "tmp-sandbox" / "unreadable"
+        stuck_dir.mkdir(parents=True)
+        real_iterdir = Path.iterdir
+        real_git = council.git
+
+        def iterdir_with_access_denied(path):
+            if path == stuck_dir:
+                raise PermissionError("access denied")
+            return real_iterdir(path)
+
+        def forbid_git_worktree_remove(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                raise AssertionError("git worktree remove must not walk an uninspected tree")
+            return real_git(repo, *args, **kwargs)
+
+        with patch.object(Path, "iterdir", iterdir_with_access_denied), \
+                patch.object(council, "git", side_effect=forbid_git_worktree_remove):
+            code, out = self.cleanup("codex")
+        self.assertEqual(code, 1, out)
+        self.assertIsNone(council._worktree_registration(self.repo, wt))
+        self.assertFalse(self.has_worktree_branch())
+        could_not_remove = [line for line in out.splitlines() if line.startswith("could not remove ")]
+        self.assertEqual(len(could_not_remove), 1, out)
+        self.assertIn(str(stuck_dir), could_not_remove[0])
+
+    def test_cleanup_keeps_missing_git_without_discard_and_discards_malformed_git(self):
+        first = self.cleanup_worktree("codex")
+        first_ro = first / "readonly.txt"
+        first_ro.write_text("clean read-only")
+        sh(first, "git", "add", "readonly.txt")
+        sh(first, "git", "commit", "-qm", "add readonly")
+        sh(self.repo, "git", "merge", "--ff-only", "council/t1-codex")
+        first_ro.chmod(stat.S_IREAD)
+
+        second = self.cleanup_worktree("gemini")
+        dirty = second / "uncommitted.txt"
+        dirty.write_text("keep until discard")
+        (second / ".git").unlink()
+
+        for _ in range(2):
+            code, out = self.cleanup()
+            self.assertEqual(code, 0, out)
+            self.assertFalse(first.exists())
+            self.assertFalse(self.has_worktree_branch("codex"))
+            self.assertIn(f"kept {second}", out)
+            self.assertTrue(dirty.is_file())
+            self.assertIsNotNone(council._worktree_registration(self.repo, second))
+        # Malformed .git backlink plus a read-only file is cleanly discarded and unregistered.
+        (second / ".git").write_text("not a gitdir pointer\n")
+        ro = second / "readonly.txt"
+        ro.write_text("ro")
+        ro.chmod(stat.S_IREAD)
+        code, out = self.cleanup("gemini", discard=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"removed worktree {second}", out)
+        self.assertFalse(second.exists())
+        self.assertIsNone(council._worktree_registration(self.repo, second))
+        self.assertFalse(self.has_worktree_branch("gemini"))
+
+    def test_unregister_worktree_ignores_symlink_alias_and_unreadable_gitdir(self):
+        first = self.cleanup_worktree("codex")
+        second = self.cleanup_worktree("gemini")
+        # Turn `second` on disk into a link/junction pointing at `first`, so resolving `second`
+        # would alias `first`, while `second`'s `.git/worktrees/<id>/gitdir` still names `second`.
+        self.assertTrue(council._cleanup_tree(second))
+        linked = False
+        try:
+            os.symlink(first, second, target_is_directory=True)
+            linked = True
+        except OSError:
+            if os.name == "nt":
+                import _winapi
+                with contextlib.suppress(OSError):
+                    _winapi.CreateJunction(str(first), str(second))
+                    linked = True
+        # Also inject a transient read failure on an unrelated entry under `.git/worktrees/`.
+        bogus_adm = self.repo / ".git" / "worktrees" / "bogus-transient"
+        bogus_adm.mkdir(parents=True)
+        bogus_gitdir = bogus_adm / "gitdir"
+        bogus_gitdir.write_text("vanishing\n")
+        real_read_text = Path.read_text
+
+        def flaky_read_text(path, *args, **kwargs):
+            if path == bogus_gitdir:
+                raise OSError("concurrent removal")
+            return real_read_text(path, *args, **kwargs)
+
+        ro = first / "readonly.txt"
+        ro.write_text("ro")
+        ro.chmod(stat.S_IREAD)
+        with patch.object(Path, "read_text", flaky_read_text):
+            code, out = self.cleanup("codex", discard=True)
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(council._worktree_registration(self.repo, first))
+        if linked:
+            # `second`'s admin registration was NOT deleted as an alias of `first`.
+            self.assertTrue((self.repo / ".git" / "worktrees" / "t1-gemini").is_dir())
+            if getattr(second.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY:
+                os.rmdir(second)
+            else:
+                os.unlink(second)
+
     def test_review_dispatch_scales_utf8_diff_unless_timeout_is_explicit(self):
         config = council.DEFAULT_CONFIG
         for override, expected in ((None, 1800), (117, 117)):

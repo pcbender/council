@@ -1497,6 +1497,7 @@ class ChairHandoffTest(unittest.TestCase):
         self.assertEqual(self.ledger()["policy"]["votes"], 1)
         wt = self.codex_task()
         self.ok(*self.review_in("claude", wt))
+        self.refused("--require cannot name the chair (claude)", *self.gate_in(wt, "--require", "claude"))
         self.ok(*self.gate_in(wt))
         gate = json.loads((self.run_dir / "gate.json").read_text(encoding="utf-8"))
         self.assertEqual((gate["decision"], gate["members"]), ("pass", {"claude": "pass"}))
