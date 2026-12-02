@@ -264,7 +264,7 @@ class ChairContinuityTest(unittest.TestCase):
 
     def hand_to_pi(self):
         self.ok(*self.chair("offer", *self.own("gemini", 1), "--to", "pi", "--user-confirmed"))
-        return self.chair("accept", *self.own("pi", 1), "--user-confirmed")
+        return self.chair("accept", *self.own("pi", 1), "--offer", self.ledger()["offer"]["id"], "--user-confirmed")
 
     # -- the drill ---------------------------------------------------------
     def test_quota_dead_gemini_chair_hands_to_pi_from_neutral_terminal(self):
@@ -281,8 +281,7 @@ class ChairContinuityTest(unittest.TestCase):
             self.assertNotIn("pi", c["reviewers"])
         self.assertIn("[chair host only]", self.ok(*self.chair("status")))
 
-        self.ok(*self.chair("offer", *self.own("gemini", 1), "--to", "pi", "--user-confirmed"))
-        self.ok(*self.chair("accept", *self.own("pi", 1), "--user-confirmed"))
+        self.ok(*self.hand_to_pi())
 
         ledger = self.ledger()
         self.assertEqual((ledger["chair"], ledger["epoch"]), ("pi", 2))
@@ -301,24 +300,109 @@ class ChairContinuityTest(unittest.TestCase):
                      *self.own("pi", 2))
         self.ok(*self.chair("checkpoint", *self.own("pi", 2), "--phase", "consult", "--next", "review"))
 
-    @unittest.expectedFailure  # step 2: accept while workers drain
     def test_takeover_while_two_workers_run(self):
         self.dead_gemini_chair()
-        ledger = self.ledger()
-        ops = [{"id": f"live{member}", "kind": "task", "member": member, "unit": member, "task_id": None,
-                "workspace": str(self.repo / ".council" / "worktrees" / f"c1-{member}"),
-                "brief": str(self.run_dir / "task.md"), "brief_sha": "0" * 64, "status": "running",
-                "started_at": "2026-12-02T00:00:00Z", "epoch": 1, "artifacts": []}
-               for member in ("codex", "claude")]
-        ledger["ops"] += ops
-        ledger["authors"] = sorted({*ledger["authors"], "codex", "claude"})
-        council.save_ledger(self.run_dir, ledger)
-        with contextlib.ExitStack() as workers:  # both workers hold their liveness locks
-            for op in ops:
-                workers.enter_context(council._file_lock(self.run_dir / f"op-{op['id']}.oplock", required=True))
-            self.assertEqual(sorted(self.status()["running"]), ["liveclaude", "livecodex"])
-            self.ok(*self.hand_to_pi())
+        old, new = self.own("gemini", 1), self.own("pi", 2)
+        task, brief = self.run_dir / "task.md", self.run_dir / "brief.md"
+        third = self.run_dir / "new-task.md"
+        third.write_text(task.read_text() + "\nA distinct task.\n")
+        original_record = self.run_dir / "codex.task.json"
+        original_record.write_text('{"status":"DONE"}')
+        progress = None
+
+        def run_task(member, owner=old, source=task, *extra):
+            return ("task", "--member", member, "--brief", source, *owner, *extra)
+
+        def check_superseded(member):
+            op = next(o for o in self.ledger()["ops"] if o["member"] == member and o["epoch"] == 1)
+            self.assertEqual(op["status"], "superseded")
+            report, record = map(Path, op["artifacts"])
+            self.assertTrue(report.is_file())
+            record = json.loads(record.read_text(encoding="utf-8"))
+            self.assertEqual((record["status"], record["epoch"], record["violations"]), ("SUPERSEDED", 1, []))
+            self.assertIsNone(record["staged_fingerprint"])
+            self.assertEqual(council.git(Path(op["workspace"]), "diff", "--cached"), "")
+            self.assertEqual({Path(p).name for p in op["private_artifacts"]},
+                             {f"op-{op['id']}.raw.md", f"op-{op['id']}.task-prompt.md"})
+            self.assertEqual(self.ledger()["progress"], progress)
+            return op["id"]
+
+        def during(name, prompt_file, workspace, out_dir, cfg, timeout, write=False, **kwargs):
+            nonlocal progress
+            if write:
+                (workspace / "src").mkdir()
+                (workspace / "src" / "change.py").write_text("value = 1\n")
+            if write and workspace.name == "c1-codex":
+                code, out = self.cli(*run_task("claude"))
+                self.assertEqual(code, 1, out)
+                self.assertIn("SUPERSEDED", out)
+                check_superseded("claude")
+            elif write and workspace.name == "c1-claude":
+                live = set(self.status()["running"])
+                self.assertEqual(len(live), 2)
+                accept = self.hand_to_pi()
+                changed = self.repo / "changed-during-offer.txt"
+                changed.write_text("main checkout change")
+                self.refused("--accept-drift", *accept)
+                changed.unlink()
+                self.ok(*accept)
+                status = self.status()
+                self.assertEqual({o["id"] for o in status["adopted"]}, live)
+                self.assertTrue(all(o["live"] and o["id"] in o["reconcile"] for o in status["adopted"]))
+                for cmd in (("review", "--member", "gemini", "--brief", brief, *new),
+                            ("gate", "--dir", self.run_dir, *new),
+                            ("cleanup", "--dir", self.run_dir, *new)):
+                    self.assertTrue(all(i in self.refused("Adopted operations", *cmd) for i in live))
+                self.refused("Adopted operations", *run_task("claude", new, task, "--continue"))
+                self.refused("Adopted operations", "ask", "--member", "codex", "--brief", brief,
+                             "--workspace", workspace, *new)
+                op_id = next(iter(live))
+                self.refused("still running", *self.chair("reconcile", *new, "--op", op_id,
+                                                          "--note", "early", "--workers-stopped"))
+                self.ok("ask", "--member", "codex", "--brief", brief, *new)
+                self.ok("consult", "--member", "claude", "--brief", brief, *new)
+                self.ok(*run_task("codex", new, third, "--task-id", "next"))
+                self.ok(*self.chair("checkpoint", *new, "--next", "inspect old worktrees"))
+                progress = self.ledger()["progress"]
+            raw = out_dir / f"{kwargs['unit']}.raw.md"
+            raw.write_text(workspace.name if write else "successor answer")
+            return self.fake_member(name, prompt_file, workspace, out_dir, cfg, timeout)
+
+        with patch.object(council, "run_member", side_effect=during):
+            code, out = self.cli(*run_task("codex"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("SUPERSEDED", out)
         self.assertEqual(self.ledger()["chairs"], ["gemini", "pi"])
+        self.assertEqual(original_record.read_text(), '{"status":"DONE"}')
+        self.assertEqual((self.run_dir / "codex.raw.md").read_text(), "successor answer")
+        for name in ("claude.task.json", "codex.task-prompt.md", "gate.json"):
+            self.assertFalse((self.run_dir / name).exists())
+        self.assertFalse(list(self.run_dir.glob("*.verdict.json")))
+        self.assertFalse((self.repo / ".council" / "approved.json").exists())
+        ids = [check_superseded(member) for member in ("codex", "claude")]
+        self.assertEqual({o["id"] for o in self.status()["needs_reconcile"]}, set(ids))
+        for op_id in ids:
+            self.refused(op_id, "review", "--member", "gemini", "--brief", brief, *new)
+            self.ok(*self.chair("reconcile", *new, "--op", op_id, "--note", "inspected", "--workers-stopped"))
+        self.assertEqual(self.status()["adopted"], [])
+        self.assertEqual(self.status()["needs_reconcile"], [])
+        progress_artifacts = set(self.ledger()["progress"]["artifacts"])
+        for op in self.ledger()["ops"]:
+            if op["id"] in ids:
+                self.assertTrue(progress_artifacts.isdisjoint(Path(p).name for p in op["artifacts"]))
+
+    def test_quota_dead_gemini_takeover_command_from_neutral_terminal(self):
+        for successor in ("pi", "claude"):
+            with self.subTest(successor=successor):
+                self.assertIsNone(council.detect_chairman())
+                self.dead_gemini_chair()
+                self.ok(*self.chair("takeover", *self.own("gemini", 1), "--to", successor, "--user-confirmed"))
+                ledger = self.ledger()
+                self.assertEqual((ledger["chair"], ledger["epoch"], ledger["offer"]), (successor, 2, None))
+                offer, accept = ledger["chair_events"]
+                self.assertEqual((offer["action"], accept["action"], offer["id"]),
+                                 ("offer", "accept", accept["id"]))
+                (self.run_dir / "chair.json").unlink()
 
     # -- refusals: pi never votes, reviews or runs work -----------------------
     def test_pi_is_refused_wherever_work_is_dispatched_or_counted(self):
@@ -329,9 +413,13 @@ class ChairContinuityTest(unittest.TestCase):
         self.refused("chair host only", "task", "--member", "pi", "--brief", task)
         self.assertFalse((self.repo / ".council" / "worktrees").exists())
         self.refused("chair host only", "gate", "--dir", self.run_dir, "--require", "pi")
+        self.refused("chair host only", "gate", "--dir", self.run_dir, "--require", "PI")
         self.refused("chair host only", "gate", "--dir", self.run_dir, "--author", "codex,pi")
+        self.refused("chair host only", "gate", "--dir", self.run_dir, "--author", "PI")
         self.refused("chair host only", *self.chair("init", "--chairman", "claude", "--reviewers", "pi"))
+        self.refused("chair host only", *self.chair("init", "--chairman", "claude", "--reviewers", "PI"))
         self.refused("chair host only", *self.chair("init", "--chairman", "claude", "--author", "pi"))
+        self.refused("chair host only", *self.chair("init", "--chairman", "claude", "--author", "PI"))
         self.refused("never reviews", *self.chair("init", "--chairman", "pi", "--chair-review"))
         self.assertFalse((self.run_dir / "chair.json").exists())
 
@@ -386,6 +474,8 @@ class ChairContinuityTest(unittest.TestCase):
         row = council.probe_members(self.config)["pi"]
         # Council never checks pi's credentials: auth stays unknown, the reported block still bars it.
         self.assertEqual((row["eligible"], row["auth"], row["auth_blocked"]), (False, "unknown", True))
+        check = json.loads(self.cli("check", "--chairman", "pi", "--json", "--no-quota")[1])
+        self.assertTrue(check["chair_hosts"][0]["auth_blocked"])
         self.ok("check", "--clear-cooldown", "pi", "--no-quota")
         self.assertTrue(council.probe_members(self.config)["pi"]["eligible"])
         self.refused("Unknown member", "chair", "report", "--member", "nobody", "--reason", "quota")
@@ -402,6 +492,7 @@ class ChairContinuityTest(unittest.TestCase):
         self.assertEqual([h["name"] for h in check["chair_hosts"]], ["pi"])
         self.assertEqual((check["chair_hosts"][0]["status"], check["chair_hosts"][0]["role_kind"]),
                          ("ready", "chairman"))
+        self.assertFalse(check["chair_hosts"][0]["auth_blocked"])
         self.assertEqual(set(check["voting_members"]), set(council.CLOUD_MEMBERS))
         self.assertNotIn("pi", [m["name"] for m in check["members"]])
 
