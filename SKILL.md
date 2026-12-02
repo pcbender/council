@@ -9,7 +9,11 @@ You are the **Chairman** — whichever coding CLI the user is currently driving 
 
 All orchestration goes through `scripts/council.py`. Keep what you show the user short (the user may be following from their phone via Remote Control).
 
-`SKILL_DIR` below means the folder containing this `SKILL.md`, `CHAIR` means your identity (`gemini`, `claude`, or `codex`), and `python` means Python 3 (`python` on Windows, often `python3` on macOS/Linux). Run folders live in `.council/runs/<yyyymmdd-hhmm>-<short-slug>/` in the repo root (`.council/` must be in `.gitignore`; `task` refuses to run otherwise).
+`SKILL_DIR` below means the folder containing this `SKILL.md`, `CHAIR` means your identity (`gemini`, `claude`, `codex`, or `pi`), and `python` means Python 3 (`python` on Windows, often `python3` on macOS/Linux). Run folders live in `.council/runs/<yyyymmdd-hhmm>-<short-slug>/` in the repo root (`.council/` must be in `.gitignore`; `task` refuses to run otherwise).
+
+**Pi (`pi`)** is a supported chair only when the user opts in and starts it with `chair launch pi` (see Chair failover). It is OpenRouter-billed, chair-only (never a worker, reviewer or author), and runs with the restricted typed Council tools instead of a shell. Everything below applies to it with `CHAIR=pi`.
+
+**Ledgered commands.** In the workflow below every run gets a chair ledger (`chair init`, right after the folder is created). On a ledgered run, each work command (`consult`, `ask`, `review`, `task`, `gate`, `cleanup`) and each ownership-checked chair action (`checkpoint`, `offer`, `resume`, `dispatch`, `reconcile`, `takeover`, `accept`, ...) takes `--chairman CHAIR --epoch N`; read both from `chair status --dir <dir>` (N is 1 right after `init`). The templates below show them. `init` takes only `--chairman`; `status`, `candidates`, `report` and `launch` take their own arguments (see Chair failover). Compatibility: a run folder with no ledger (older runs, or runs started straight from the CLI) still works as before, with `--chairman CHAIR` and no `--epoch`, and `check` never takes `--epoch`.
 
 > **Chairman sandbox & timeout rules:**
 > - **Antigravity (`agy`)**: Its default command sandbox blocks localhost (`127.0.0.1:11434` for Ollama), network access for cloud CLIs, and `.git` ref updates. Always invoke `council.py` and git branch/worktree/merge commands with `BypassSandbox: true`.
@@ -26,7 +30,7 @@ Trigger syntax varies slightly by CLI:
 - **Antigravity (`agy`)**: `council <mode> ...` (plain prompt without `/`, since `/` is reserved for built-in UI commands)
 
 Modes:
-- `council check` — Run `python "SKILL_DIR/scripts/council.py" check --chairman CHAIR`. Report roster readiness, provider-reported five-hour and weekly quota, and local Ollama model availability. Use `--no-quota` for a readiness-only check.
+- `council check` — Run `python "SKILL_DIR/scripts/council.py" check --chairman CHAIR` (no ledger or `--epoch`). Report roster readiness, provider-reported five-hour and weekly quota, and local Ollama model availability. Use `--no-quota` for a readiness-only check.
 - `council approach <problem>` — **Consult & plan**: convene the 2 voting council members, synthesize the best approach + worker/tier assignments, and **wait for the user's go-ahead**.
 - `council rank backlog <document>` — **Rank backlog**: convene the voting peers to recommend an execution order for outstanding work in a UTF-8 backlog document.
 - `council implement <problem>` (or when the user says "go ahead" after `approach`) — **End-to-end**: run consult (if not already done), execute the adaptive task plan across workers, cross-review, and merge passing branches into your work branch.
@@ -38,13 +42,14 @@ Modes:
 
 1. Check live availability if you haven't yet in this session:
    `python "SKILL_DIR/scripts/council.py" check --chairman CHAIR --json`
-2. Make the run folder `.council/runs/<yyyymmdd-hhmm>-<slug>/`. Write `brief.md`: the problem, constraints, what has been tried, and files to start from (point at paths instead of pasting files).
+2. Make the run folder `.council/runs/<yyyymmdd-hhmm>-<slug>/` and, **before any dispatch**, initialize its ledger (see Chair failover for `--votes`, `--reviewers`, `--author`):
+   `python "SKILL_DIR/scripts/council.py" chair init --dir <dir> --chairman CHAIR`
+   Then write `brief.md`: the problem, constraints, what has been tried, and files to start from (point at paths instead of pasting files).
 3. Write **your own** independent plan to `<dir>/chairman.md` *before* reading theirs.
-4. Run the **other two** voting cloud members in parallel (pass `--tier standard`, or `--tier deep` for hard architecture):
-   `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --member <peerA> --brief <dir>/brief.md --tier standard`
-   `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --member <peerB> --brief <dir>/brief.md --tier standard`
-   *(For `/council <question>`, use `ask` instead of `consult`.)* If a peer stops with `AUTH`, relay its login command to the user and continue with the remaining peer; label the synthesis partial and name whose input is missing.
-5. Read `<dir>/<peerA>.md` and `<dir>/<peerB>.md`. Write `<dir>/synthesis.md` containing:
+4. Run **every enabled voting cloud peer** (the non-chair members that `check`/`chair status` list as available) in parallel (pass `--tier standard`, or `--tier deep` for hard architecture):
+   `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --epoch N --member <peer> --brief <dir>/brief.md --tier standard`
+   *(Repeat for each peer. For `/council <question>`, use `ask` instead of `consult`.)* If a peer stops with `AUTH`, relay its login command to the user and continue with the remaining peers; label the synthesis partial and name whose input is missing.
+5. Read `<dir>/<peer>.md` for each peer you dispatched. Write `<dir>/synthesis.md` containing:
    - **Recommended plan** (crediting what came from whom and resolving the key disagreement).
    - **Adaptive task plan**: keep cohesive jobs as a **single task**; split larger jobs into sub-tasks (`step1`, `step2`, ...) only when pieces genuinely fit different workers (e.g., boilerplate/tests to `ollama`, tricky core logic to a cloud agent).
    - **Worker & tier assignments** chosen using the routing rules below.
@@ -54,9 +59,9 @@ Modes:
 
 ### Rank backlog
 
-1. Check peer readiness as in Consult. In a fresh run folder, copy the requested backlog to `backlog.md` so the chair and both peers review the same version. In `brief.md`, record the original path and any priorities, deadlines or constraints the user gave.
-2. Write your independent ranking in `chairman.md` before dispatching the other voting members in parallel. For each peer, run:
-   `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --member <peer> --brief <dir>/brief.md --backlog <dir>/backlog.md --tier standard`
+1. Check peer readiness as in Consult. In a fresh run folder (initialize its ledger right away, as in Consult), copy the requested backlog to `backlog.md` so the chair and every peer review the same version. In `brief.md`, record the original path and any priorities, deadlines or constraints the user gave.
+2. Write your independent ranking in `chairman.md` before dispatching the other voting members in parallel. For each enabled peer, run:
+   `python "SKILL_DIR/scripts/council.py" consult --chairman CHAIR --epoch N --member <peer> --brief <dir>/brief.md --backlog <dir>/backlog.md --tier standard`
 3. Reconcile successful peer notes against the backlog. Write `synthesis.md` with a single numbered execution order, a short rationale and dependencies for each item, and the conditions for waiting or recurring work. Account for each distinct outstanding item and explain disagreements that affect the order. Name participating peers and any failures. Label the report partial with one peer ranking and chair-only with none.
 4. Share the top items and link to `synthesis.md`. The report is the deliverable. Keep the source document and project files read-only.
 
@@ -83,6 +88,7 @@ Assign each task using live availability (`check --json`) and task fit:
 
 ## 3. Task mode (write execution)
 
+0. In a new run folder (a direct `task` without a prior consult), run `chair init` immediately after creating it, before dispatch. A folder reused from consult already has its ledger.
 1. For each task (use `--task-id <step>` when a run has multiple sub-tasks), write `<dir>/task.md` (or `<dir>/task-<step>.md`) under ~20K chars containing:
    - Goal, agreed plan context, acceptance criteria, and the threat model (what inputs and failures the change must handle, and what is out of scope). Choose the design with the least surface before review.
    - `## Allowed paths` with `- glob` bullets (e.g., `- src/parser/**`)
@@ -90,11 +96,12 @@ Assign each task using live availability (`check --json`) and task fit:
 2. **Concurrency**:
    - Sub-tasks with **disjoint `Allowed paths`** assigned to **different workers** (e.g., `codex` + `ollama`) may run in parallel worktrees.
    - Dependent sub-tasks, or multiple tasks assigned to `ollama`, run **sequentially** (merge step 1 into your work branch before starting step 2, or pass `--base`).
+   - **Feasibility before dispatch.** Run `chair status --dir <dir>` and check that the planned author leaves enough eligible reviewers for the recorded `--votes`/`--reviewers`. Former chairs and every author (including those already recorded on a reused consult ledger) never count. If the policy could no longer be met, ask the user before dispatching: pick a different worker, or accept a smaller fixed `--votes` only if they explicitly agree (it cannot change after `init`, so use a fresh run folder). Otherwise the gate pauses.
 3. Dispatch:
-   `python "SKILL_DIR/scripts/council.py" task --member <worker> --brief <dir>/task.md [--task-id <step>] --tier <tier>`
+   `python "SKILL_DIR/scripts/council.py" task --chairman CHAIR --epoch N --member <worker> --brief <dir>/task.md [--task-id <step>] --tier <tier>`
 4. Inspect the status line and `<dir>/<unit>.task.json`:
    - `DONE`: continue to review.
-   - `VIOLATION`: the worker touched a disallowed/protected path, committed, or altered the main checkout. **Do not use the work.** Verify `git status` on the main checkout, report in one line, and run `cleanup --dir <dir> --discard`. Main-checkout violations name the changed paths. Council can't tell your changes from the worker's, so while a task runs, don't edit, stage or run tests in the main checkout.
+   - `VIOLATION`: the worker touched a disallowed/protected path, committed, or altered the main checkout. **Do not use the work.** Verify `git status` on the main checkout, report in one line, and run `cleanup --dir <dir> --chairman CHAIR --epoch N --discard`. Main-checkout violations name the changed paths. Council can't tell your changes from the worker's, so while a task runs, don't edit, stage or run tests in the main checkout.
    - `DENIED` (`gemini` tried a shell command): review staged edits like `DONE`, or re-brief.
    - `AUTH` before dispatch. Ask the user to run the printed login command. This happens before task worktree creation and author journaling. Meanwhile route around the member: re-assign the task, run `ask`/`consult` with the peers that remain and name whose input is missing, and let a gate that lacks capacity pause rather than lowering its policy.
    - `REFUSED`. Rephrase the brief and inspect any existing task worktree before retrying.
@@ -103,22 +110,23 @@ Assign each task using live availability (`check --json`) and task fit:
 5. Review the staged diff (`git -C <worktree> diff --cached`) and run targeted tests in `<worktree>` (see **Bounded review rounds** for the full suite).
 6. **Cross-review & Gate**:
    - Write `<dir>/review.md` describing the goal and acceptance criteria.
-   - **If a voting cloud member wrote the code**: run `review` with the **remaining 1** voting council member (`--workspace <worktree> --chairman CHAIR`), then `gate --dir <dir> --workspace <worktree> --chairman CHAIR --author <worker>`. The author never reviews its own work. When that member is unavailable, a run opted in with `chair init --chair-review` can use `review --member CHAIR` instead (see Chair failover).
-   - **If `ollama` or you wrote the code**: run `review` with **both** voting council members in parallel (`--workspace <worktree> --chairman CHAIR`), then `gate --dir <dir> --workspace <worktree> --chairman CHAIR`. *(For small <50-line low-risk `ollama` edits with passing tests in repos without `.council/enforce-commit-gate`, you may review with 1 voting member via `--require <peer>` and note that you did.)*
+   - **Reviewers are derived, not fixed names.** Run `chair status --dir <dir> --json` for the recorded votes, required reviewers, chair history and authors. (Plain `chair status` shows reviewer sets for hypothetical successors, not the current chair's.) Eligible reviewers = the enabled roster excluding chair history and every author of the run (the task's worker included); add a headless chair vote only if the run opted in and the worktree qualifies. The ledger's vote count stays fixed; capacity can shrink after a transfer or a cloud-authored task, and with Pi as chair (up to three enabled cloud peers) it can still exceed one.
+   - **If a voting cloud member wrote the code**: run `review` with **each eligible reviewer** (`--workspace <worktree> --chairman CHAIR --epoch N`), in parallel, then `gate --dir <dir> --workspace <worktree> --chairman CHAIR --epoch N --author <worker>`. The author never reviews its own work. If the eligible votes cannot satisfy the recorded policy, the gate pauses: do not lower it. Where the user has agreed and the run was opted in with `chair init --chair-review`, `review --member CHAIR` can supply one independent vote on an eligible worktree (see Chair failover); it never replaces a required reviewer.
+   - **If `ollama` or you wrote the code**: run `review` with **every eligible voting council member** in parallel (`--workspace <worktree> --chairman CHAIR --epoch N`), then `gate --dir <dir> --workspace <worktree> --chairman CHAIR --epoch N`. *(One-vote sign-off on a ledgered run is a policy the user explicitly agreed to **before** `chair init --votes 1`; it still honors required reviewers and the enforced commit gate. The standalone `gate --require <peer>` shortcut, for small <50-line low-risk `ollama` edits with passing tests in repos without `.council/enforce-commit-gate`, applies only to unledgered runs; note that you used it.)*
+   - **After a transfer**, reconcile adopted or interrupted operations first (see Chair failover); then run fresh reviews. Older verdicts and approvals are void.
 7. **Merge & Cleanup**:
-   - **PASS**: once the full suite passes on the exact staged change (see **Bounded review rounds**), commit inside the worktree (`git -C <worktree> commit -m "<summary> (by <worker>)"`), merge into your feature branch (`git merge --no-ff council/<run>-<unit>`), and clean up (`python "SKILL_DIR/scripts/council.py" cleanup --dir <dir>`).
+   - **PASS**: once the full suite passes on the exact staged change (see **Bounded review rounds**), commit inside the worktree (`git -C <worktree> commit -m "<summary> (by <worker>)"`), merge into your feature branch (`git merge --no-ff council/<run>-<unit>`), and clean up (`python "SKILL_DIR/scripts/council.py" cleanup --dir <dir> --chairman CHAIR --epoch N`).
    - **REVISE**: append the findings to the task brief and run `task ... --continue` for at most one retry round, or fix them yourself. Re-review under **Bounded review rounds** below.
-   - **REJECT**: discard (`cleanup --dir <dir> --discard`) and re-plan.
+   - **REJECT**: discard (`cleanup --dir <dir> --chairman CHAIR --epoch N --discard`) and re-plan.
 8. Reply in **under 120 words**: what was done, by which worker(s)/tier, test & gate results, and the branch name.
 
 ## 4. Review mode (`/council review`)
 
 1. Stage the exact change to review (`git add <paths>` — never `git add -a`).
-2. Create `<dir>/brief.md` stating what the change does and its acceptance criteria.
-3. Run both voting council members in parallel:
-   `python "SKILL_DIR/scripts/council.py" review --chairman CHAIR --member <peerA> --brief <dir>/brief.md`
-   `python "SKILL_DIR/scripts/council.py" review --chairman CHAIR --member <peerB> --brief <dir>/brief.md`
-4. Run `python "SKILL_DIR/scripts/council.py" gate --dir <dir> --chairman CHAIR`.
+2. Create the run folder, run `chair init` on it before dispatch, then create `<dir>/brief.md` stating what the change does and its acceptance criteria. Check with `chair status` that the eligible reviewers can satisfy the recorded policy; if not, ask the user (see Chair failover) rather than lowering it.
+3. Run each eligible voting council member in parallel:
+   `python "SKILL_DIR/scripts/council.py" review --chairman CHAIR --epoch N --member <peer> --brief <dir>/brief.md`
+4. Run `python "SKILL_DIR/scripts/council.py" gate --dir <dir> --chairman CHAIR --epoch N`.
 5. **PASS**: report clear to commit. **REVISE / REJECT**: list blocker/major findings (one line each with member name), fix agreed issues, note any disagreements, re-stage, and re-run under **Bounded review rounds**.
 
 ### Bounded review rounds
@@ -129,19 +137,19 @@ Applies to every reviewed change in task and review mode, including test and eva
 - Before each follow-up round, update the review brief with the previous findings, what changed since the last reviewed snapshot, and the narrowed scope; the reviewer still receives the full staged diff. Follow-up rounds only confirm the previous findings were fixed and look for blockers and majors in the changed lines. Log new minors and pre-existing issues instead of fixing them in the round. For harness code, a major is a defect that misgrades a bundled case.
 - After two rounds on the same change, stop and ask the user whether to merge with the remaining findings logged, or to redesign. Merging with findings logged is a Tier 2 action that needs the user's explicit approval, hook or not. Never lower the gate policy to get a PASS. Where `.council/enforce-commit-gate` is set, it requires a `COUNCIL_SKIP=1` commit, which the hook asks the user to approve. Record the open findings in the commit message and the backlog.
 
-## 5. Chair failover (opt-in, per run)
+## 5. Chair failover (per run)
 
-Use this when the user wants a run to survive the current chair running low on quota or its session ending. Runs without a ledger behave as above. Chair failover still uses local availability for successor eligibility. The chair can use `check` to read provider quota separately.
+A run survives the current chair running low on quota or its session ending. Runs without a ledger (older folders) behave as before. Chair failover still uses local availability for successor eligibility. The chair can use `check` to read provider quota separately. The chair-only host `pi` (OpenRouter-billed, restricted typed Council tools, never a worker, reviewer or author) is an opt-in successor: the user enables `chair_hosts.pi` in `council.config.json`, and `chair status` marks it `[chair host only]`.
 
-**Opt in** right after creating the run folder (`<checkout>/.council/runs/<id>/`):
+**Initialize** right after creating the run folder (`<checkout>/.council/runs/<id>/`), before any dispatch:
 `python "SKILL_DIR/scripts/council.py" chair init --dir <dir> --chairman CHAIR [--votes N] [--reviewers a,b] [--author a,b]`
 
-`--votes` (independent passing reviews) and required reviewers are **fixed for the run**. The default is every enabled non-chair member (normally 2). Former chairs and authors can never count, so after a transfer or a cloud-authored task at most 1 reviewer remains: ask the user which standard they want, and use `--votes 1` only if they accept it. Otherwise the gate pauses. A `--require` passed to `gate` is added to the fixed list permanently (a former chair or author is refused). A stale or unavailable review from an optional reviewer is ignored once enough fresh eligible reviewers pass; fresh revise/reject still blocks, required reviewers must be fresh passes, and an enforced commit gate still needs every eligible reviewer. `init` works only in the main checkout, and `review`/`gate` accept only that checkout or task worktrees the run recorded.
+`--votes` (independent passing reviews) and required reviewers are **fixed for the run**. The default is every enabled non-chair member (normally 2). Former chairs and authors can never count, so a transfer or a cloud-authored task can leave fewer eligible reviewers than the fixed count: ask the user which standard they want, and use a smaller `--votes` (for example `--votes 1`) only if they explicitly accept it. A transfer never changes the quorum. Otherwise the gate pauses. A `--require` passed to `gate` is added to the fixed list permanently (a former chair or author is refused). A stale or unavailable review from an optional reviewer is ignored once enough fresh eligible reviewers pass; fresh revise/reject still blocks, required reviewers must be fresh passes, and an enforced commit gate still needs every eligible reviewer. `init` works only in the main checkout, and `review`/`gate` accept only that checkout or task worktrees the run recorded.
 
-**Headless chair review** (`init --chair-review`): your own model may review from a separate headless session (`review --member CHAIR --workspace <worktree>`) and count toward `--votes` only, on another member's DONE task worktree that still holds exactly that worker's output. `--reviewers` accepts only non-chair members. Editing the worktree (or touching it between `--continue` rounds) voids it for that task; so does authoring anything in the run (a task to yourself, or `--author CHAIR`) and any chair transfer. If you fix the work yourself, a non-chair member must review it. Use one run folder per reviewable change so authors don't accumulate.
+**Headless chair review** (`init --chair-review`): your own model may review from a separate headless session (`review --chairman CHAIR --epoch N --member CHAIR --workspace <worktree> --brief <dir>/brief.md`) as **one independent vote**, counting toward `--votes` only, on another member's DONE task worktree that still holds exactly that worker's output. Use it only where the user agreed to the run's vote count. `--reviewers` accepts only non-chair members, so it never satisfies a required reviewer. Editing the worktree (or touching it between `--continue` rounds) voids it for that task; so does authoring anything in the run (a task to yourself, or `--author CHAIR`). **It ends at any chair transfer**: the new chair's headless review does not inherit it, and `pi` never reviews. If the remaining eligible votes (peers plus an eligible headless chair vote) cannot meet the recorded policy, pause and tell the user instead of lowering it. If you fix the work yourself, a non-chair member must review it. Use one run folder per reviewable change so authors don't accumulate.
 
 **Normal work in a ledgered run:**
-- Add `--chairman CHAIR --epoch N` to every `consult`, `ask`, `review`, `task`, `gate` and `cleanup` on this run (`chair status` shows N). Run them from this checkout. On a "Stale" or "pending" refusal, stop; never guess a newer epoch or another chair name.
+- Every `consult`, `ask`, `review`, `task`, `gate` and `cleanup` on this run carries `--chairman CHAIR --epoch N` (`chair status` shows both). Run them from this checkout. On a "Stale" or "pending" refusal, stop; never guess a newer epoch or another chair name.
 - Save progress at phase boundaries (after the synthesis, before each task, before merging), with no secrets or transcripts:
   `... chair checkpoint --dir <dir> --chairman CHAIR --epoch N --phase task --next "dispatch step2 from <dir>/task-step2.md"`
 - After a transfer, review again: older verdicts and approvals are void.
@@ -149,14 +157,26 @@ Use this when the user wants a run to survive the current chair running low on q
 **Low headroom or failure:** when the user reports it, or a run confirms quota, auth or startup failure:
 `... chair report --member <name> --reason low-headroom|quota|auth|startup [--minutes N]`
 
-**Transfer** (ask the user before both steps; `--user-confirmed` records their yes):
+**Transfer** (the **user** owns the confirmation: ask before any transfer step; `--user-confirmed` records their yes, and a chair never passes it on its own). Transfer commands are refused inside a Pi session.
 1. `... chair status --dir <dir>`: ranked successors, why the run must wait, and the next command.
-2. Current chair: `... chair offer --dir <dir> --chairman CHAIR --epoch N --to <successor> --user-confirmed`. No new work starts while the offer is pending (`chair cancel` withdraws it).
-3. The user opens the successor CLI in the **same checkout**, which runs `... chair accept --dir <dir> --chairman <successor> --epoch N --user-confirmed`, then `chair status`, and continues with epoch N+1 from the recorded briefs, artifacts, worktrees and next action. Reuse matching consult notes and completed task work.
+2. **Single step (recommended, especially to Pi or when the old session is gone):** the **human** runs, from a neutral terminal in the **same checkout**:
+   `... chair takeover --dir <dir> --chairman <outgoing> --epoch <current> --to <successor> --user-confirmed`
+   (`--chairman` is the outgoing chair, `--epoch` the current one; it offers and accepts under one lock.) The human then directs the successor to read `chair status` before acting under the new epoch N+1. For Pi, start the successor with `chair launch pi` from that checkout (a Pi session cannot transfer).
+3. **Two steps:** the current chair runs `... chair offer --dir <dir> --chairman CHAIR --epoch N --to <successor> --user-confirmed` (no new work starts while the offer is pending; `chair cancel` withdraws it). The user opens the successor in the **same checkout**, which runs `... chair accept --dir <dir> --chairman <successor> --epoch N --offer <offer-id> --user-confirmed` (the offer ID and the old epoch N, both from `chair offer` or `chair status`), then `chair status`. **When either chair is Pi, the human runs both `offer` and `accept`** from a neutral terminal in the same checkout (Pi refuses both in-session). Keep `--offer <id>` and the outgoing epoch on `accept`, then have the successor read `chair status` before dispatching anything.
+4. The successor continues with epoch N+1 from the recorded briefs, artifacts, worktrees and next action. Reuse matching consult notes and completed task work.
 
-**Recovery when the old session is gone:** from any terminal, the user runs the same `status`, then `offer` (naming the recorded current chair) and `accept`. `accept` refuses while a council operation is still running. If one stopped part-way, check that no worker or test process remains, then pass `--workers-stopped`. If Git changed since the last checkpoint, show the user the differences before passing `--accept-drift`.
+**Transfer while workers drain.** A running operation no longer blocks a transfer. `accept`/`takeover` classifies each running operation:
+- **Live (draining):** its worker process still holds the operation lock. It is *adopted*: it finishes in its **original epoch**, reports `SUPERSEDED`, and keeps its worktree, author and records. Nothing is staged, published or approved from it; no verdict or `approved.json` carries over. No `--workers-stopped` is needed for it.
+- **Interrupted:** running in the ledger but no live process (the old session died). Confirm no worker or test process remains, then pass `--workers-stopped`; the operation becomes `interrupted`.
+- **Checkout drift:** `chair status` reports the main checkout or a recorded non-draining worktree changing since the last checkpoint (changes inside a live draining task worktree are expected and excluded). Have the user inspect the drift in the main checkout **and** in those recorded worktrees; pass `--accept-drift` only once the changes have settled.
 
-**Interrupted writes** keep their worktree, author and state and are never re-dispatched automatically. Inspect the worktree, then run `... chair reconcile --dir <dir> --chairman <chair> --epoch N --op <id> --note "<finding>" --workers-stopped`; only then `task --continue` or `cleanup`. A task that failed under the outgoing chair also needs `--workers-stopped` at `accept`, unless `cleanup` already removed its worktree. A `SUPERSEDED` task staged and published nothing; the active chair inspects it the same way. Approval-gated actions (Tier 2) still need approval after a transfer.
+While adopted operations are live, the new chair may run `status`, `checkpoint`, `ask`/`consult` on its own inputs, and a new `task` on a **disjoint worktree and inputs with a distinct brief**. Dispatch with a distinct brief and disjoint worktree and inputs as chair requirements; the CLI's brief-hash check skips live adopted operations, so a duplicate brief could start on another worktree while the adopted worker runs. Once that prior task stops and awaits reconciliation, the same-hash brief is rejected. Reconcile the original operation before retrying the same brief. Council refuses `review`, `gate` and `cleanup` on the run, `task --continue` of an adopted operation, anything that touches an adopted worktree or its inputs, and `chair reconcile` of an operation that is still running (`Adopted operations block ...`). Wait for each to finish, inspect its worktree, run `chair reconcile` for it, and only then review. Do not edit or test in an adopted worktree meanwhile.
+
+**After reconciling:** run **fresh** `review`s from the eligible reviewers for the new epoch (earlier verdicts are void), then `gate`. Headless chair review ends at the transfer. If the fixed vote count or required reviewers cannot be met by the remaining eligible members, the gate **pauses**; Council does not lower the quorum, and a transfer does not change it. Tell the user and wait (or have them enable another member).
+
+**Recovery when the old session is gone:** the human runs `status`, then `takeover` (or `offer` naming the recorded current chair, then `accept --offer <id>`) from any terminal in the checkout, adding `--workers-stopped` / `--accept-drift` only as the cases above require.
+
+**Interrupted writes** keep their worktree, author and state and are never re-dispatched automatically. Inspect the worktree, then run `... chair reconcile --dir <dir> --chairman <chair> --epoch N --op <id> --note "<finding>" --workers-stopped`; only then `task --continue` or `cleanup`. A task that failed under the outgoing chair also needs `--workers-stopped` at `accept`, unless `cleanup` already removed its worktree. An adopted `SUPERSEDED` task is inspected and reconciled the same way once its worker has stopped. Approval-gated actions (Tier 2) still need approval after a transfer.
 
 **Blocked steps (expired logins):** an `AUTH` refusal or failure in a ledgered run is recorded as a blocked step; `chair status` lists it with the login command to relay to the user. A task that failed on `AUTH` mid-run may have written, so it needs `chair reconcile` like an interrupted write. After the user logs in: `... chair resume --dir <dir> --chairman CHAIR --epoch N --block <id>`. It re-checks the login, refuses if the brief, backlog, reviewed diff or task base changed, marks the step cleared, and prints `... chair dispatch --dir <dir> --block <id> --chairman CHAIR --epoch N`, which replays the stored dispatch; run it yourself (nothing is re-dispatched automatically). It claims the step once: a replay, or a dispatch whose inputs moved since, is refused. If the login lapsed again before it started, the same command is the retry. If a resumed step stopped without finishing (killed, interrupted, or its worktree moved before launch), `chair status` says so: reconcile a write first, then `chair resume` reissues it. A plain dispatch without `--block` claims nothing. If the CLI cannot confirm a login the user checked, ask them, then add `--acknowledge "<what they checked>"` (recorded; never over an expiry seen after the block). After a chair transfer, a cleared step's command is stale: the new chair runs `chair resume` again to reissue it. If the inputs changed, dispatch a fresh step and drop the old one with `--supersede "<why>"`.
 
@@ -166,7 +186,7 @@ Follow these tiers whether or not `scripts/policy_gate.py` is installed as a hoo
 
 - **Tier 0 — Do it.** Read the repo; run any council mode; manage `.council/worktrees/` and `council/*` branches; dispatch workers in write mode; run tests/builds in worktrees; commit on `council/*` or your own feature branch (`claude/*`, `codex/*`, `agy/*`, `gemini/*`).
 - **Tier 1 — Do it, then say so.** Merge a worker branch (≤ 400 changed lines) into your feature branch after a gate PASS; push your own feature branch (never `main`/`master`, never forced) after a gate PASS; open a **draft** PR.
-- **Tier 2 — User approves first.** Any commit, merge, push, rebase, or reset on `main`/`master`; marking a PR ready, merging, or closing it; pushing unowned branches; force-push/rebase/`reset --hard` on pushed branches; deleting non-council branches, tags, worktrees, or tracked directories; merges > 400 lines; overruling a gate (`COUNCIL_SKIP=1`); offering, accepting or cancelling a chair transfer; editing config/governance (`settings.json`, `hooks.json`, `.claude/`, `.agents/`, `.codex/`, `.gemini/`, `council.config.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/`, `.gitignore`, lockfiles, `.env`); installing/upgrading dependencies.
+- **Tier 2 — User approves first.** Any commit, merge, push, rebase, or reset on `main`/`master`; marking a PR ready, merging, or closing it; pushing unowned branches; force-push/rebase/`reset --hard` on pushed branches; deleting non-council branches, tags, worktrees, or tracked directories; merges > 400 lines; overruling a gate (`COUNCIL_SKIP=1`); offering, accepting, cancelling or taking over a chair transfer; editing config/governance (`settings.json`, `hooks.json`, `.claude/`, `.agents/`, `.codex/`, `.gemini/`, `council.config.json`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.github/`, `.gitignore`, lockfiles, `.env`); installing/upgrading dependencies.
 - **Never.** Sandbox-bypass flags (`danger-full-access`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-skip-permissions`, `--yolo`, `bypassPermissions`); letting a worker commit, push, or write outside its worktree; hand-editing `*.verdict.json`, `gate.json`, `.council/approved.json`, or a run's `chair.json` / `chair.lock` / `*.oplock`; reading or copying CLI credentials (`~/.codex/auth.json`, `oauth_creds.json`, `.credentials.json`).
 
 ## Troubleshooting Failures

@@ -30,15 +30,15 @@ from pathlib import Path
 
 MERGE_ASK_LINES = 400
 PROTECTED_BRANCHES = {"main", "master"}
-OWN_BRANCH_PREFIXES = ("council/", "claude/", "codex/", "agy/", "gemini/")
+OWN_BRANCH_PREFIXES = ("council/", "claude/", "codex/", "agy/", "gemini/", "pi/")
 
 NEVER_FLAGS = ("danger-full-access", "--dangerously-bypass-approvals-and-sandbox",
                "--dangerously-skip-permissions", "--yolo", "bypasspermissions")
-AGENT_CLIS = {"codex", "agy", "claude", "gemini", "ollama"}
+AGENT_CLIS = {"codex", "agy", "claude", "gemini", "ollama", "pi"}
 CONFIG_NAMES = {"settings.json", "settings.local.json", "hooks.json", "council.config.json",
                 "claude.md", "agents.md", "gemini.md", ".gitignore", "package-lock.json",
                 "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock", "cargo.lock"}
-CONFIG_DIRS = {".claude", ".github", ".canto", ".agents", ".agent", ".codex", ".gemini"}
+CONFIG_DIRS = {".claude", ".github", ".canto", ".agents", ".agent", ".codex", ".gemini", ".pi"}
 SHELLS = {"bash", "sh", "zsh", "pwsh", "powershell", "cmd"}
 PREFIX_WORDS = {"env", "command", "sudo", "exec", "time", "nohup", "&", ".", "call", "builtin"}
 WRITE_VERBS = {"set-content", "sc", "out-file", "add-content", "ac", "tee", "tee-object", "cp",
@@ -127,8 +127,9 @@ def is_forgery(path: Path) -> bool:
 def is_secret(path: Path) -> bool:
     lowered = parts_lower(path)
     name = path.name.lower()
-    return (name == "auth.json" and ".codex" in lowered) or name in ("oauth_creds.json",
-                                                                       ".credentials.json")
+    return ((name == "auth.json" and ".codex" in lowered)
+            or (name in ("auth.json", "mcp-auth.json") and ".pi" in lowered)
+            or name in ("oauth_creds.json", ".credentials.json"))
 
 
 def is_config(path: Path) -> bool:
@@ -141,7 +142,7 @@ def is_config(path: Path) -> bool:
         managed = None
     return (name in CONFIG_NAMES or name.startswith(".env") or any(d in lowered for d in CONFIG_DIRS)
             or (".git" in lowered and "hooks" in lowered)
-            or managed in {(), ("app",), ("app.previous",), ("install.json",)}
+            or managed in {(), ("app",), ("app.previous",), ("install.json",), ("pi-policy",)}
             or (name == "config" and lowered[-2:-1] == [".git"]))
 
 
@@ -994,17 +995,18 @@ def _fingerprint_git(repo: Path, *args) -> str:
     return done.stdout
 
 
-def _fingerprint_head(repo: Path) -> str:
+def _fingerprint_head(repo: Path, git_read=None) -> str:
+    git_read = git_read or _fingerprint_git
     try:
-        return _fingerprint_git(repo, "rev-parse", "--verify", "HEAD").strip()
+        return git_read(repo, "rev-parse", "--verify", "HEAD").strip()
     except subprocess.CalledProcessError as exc:
         # Only a symbolic HEAD whose ref does not exist is unborn. Repository,
         # object and other git errors must propagate rather than use the marker.
-        ref = _fingerprint_git(repo, "symbolic-ref", "--quiet", "HEAD").strip()
+        ref = git_read(repo, "symbolic-ref", "--quiet", "HEAD").strip()
         if not ref.startswith("refs/heads/"):
             raise exc
         try:
-            _fingerprint_git(repo, "show-ref", "--verify", "--quiet", ref)
+            git_read(repo, "show-ref", "--verify", "--quiet", ref)
         except subprocess.CalledProcessError as missing:
             if missing.returncode == 1:
                 return "unborn HEAD"
@@ -1016,21 +1018,22 @@ def _staged_fingerprint(head: str, staged: str) -> str:
     return hashlib.sha256((head + "\0" + staged).encode("utf-8")).hexdigest()
 
 
-def staged_fingerprint(repo: Path) -> str:
-    head = _fingerprint_head(repo)
-    staged = _fingerprint_git(repo, "diff", "--cached", "--binary")
+def staged_fingerprint(repo: Path, git_read=None) -> str:
+    git_read = git_read or _fingerprint_git
+    head = _fingerprint_head(repo, git_read)
+    staged = git_read(repo, "diff", "--cached", "--binary")
     return _staged_fingerprint(head, staged)
 
 
-def commit_gate(cwd: Path, args, flags, pos, command: str, *, cwd_known: bool = True):
+def commit_gate(cwd: Path, args, flags, pos, command: str, *, cwd_known: bool = True, git_read=None):
     if not cwd_known:
         return UNKNOWN_REPO
+    git_read = git_read or _fingerprint_git
     try:
         # The permissive repo helpers fall back to cwd on errors. Here that could
         # hide an enforcement marker in a parent checkout or the main worktree.
-        top = Path(_fingerprint_git(cwd, "rev-parse", "--show-toplevel").strip())
-        common = Path(_fingerprint_git(cwd, "rev-parse", "--path-format=absolute",
-                                       "--git-common-dir").strip())
+        top = Path(git_read(cwd, "rev-parse", "--show-toplevel").strip())
+        common = Path(git_read(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
     except (OSError, subprocess.SubprocessError):
         return UNKNOWN_REPO
     markers = (top / ".council" / "enforce-commit-gate",
@@ -1046,7 +1049,7 @@ def commit_gate(cwd: Path, args, flags, pos, command: str, *, cwd_known: bool = 
         return "ask", "COUNCIL_SKIP=1 bypasses the council commit gate; the user decides (Tier 2)."
     stamp = top / ".council" / "approved.json"
     try:
-        fingerprint = staged_fingerprint(top)
+        fingerprint = staged_fingerprint(top, git_read)
     except (OSError, subprocess.SubprocessError):
         return "deny", "Council gate: cannot read repository state. Re-run /council review."
     if not stamp.is_file():
@@ -1415,7 +1418,7 @@ def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, c
                 return "ask", "Changing the user's Council installation needs approval (Tier 2)."
         for i, word in enumerate(lowered):
             if base_name(word) == "council.py" and lowered[i + 1:i + 2] == ["chair"] \
-                    and lowered[i + 2:i + 3] in (["offer"], ["accept"], ["cancel"]):
+                    and lowered[i + 2:i + 3] in (["offer"], ["accept"], ["cancel"], ["takeover"]):
                 return "ask", "Transferring the council chair needs the user's confirmation (Tier 2)."
 
     path_words = words[1:] + [word.raw for word in lexed if re.match(r"^[A-Za-z]:\\", word.raw)]
