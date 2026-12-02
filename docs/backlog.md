@@ -9,6 +9,7 @@ Outstanding bugs, features, and decisions across Council. Each item describes th
 | Open | The listed work is outstanding. |
 | Partly done | A foundation has shipped and the remaining work is listed here. |
 | Decision needed | A product or policy choice comes before implementation. |
+| Decided | The choice is made and recorded where it applies; no implementation remains. |
 | Waiting on host support | An external CLI capability needs to be verified first. |
 | Recurring | Revisit when the listed event occurs. |
 
@@ -24,8 +25,8 @@ Outstanding bugs, features, and decisions across Council. Each item describes th
 | Let the chair take over a worker task | Open | Preserve partial worker changes, record the chair as author, and give cleanup, review, and reconciliation a supported way to handle the takeover. See [task takeover requirements](#task-takeover-requirements). |
 | Allow reduced review quorum during a member outage | Open | Keep the author out of review, require evidence that the third member is unavailable, and record the reduced quorum. See [reduced quorum requirements](#reduced-quorum-requirements). |
 | Add an OpenRouter worker | Open | Add an opt-in non-voting delegate that reuses Ollama's confined tool loop. Route eligible bounded tasks to it after Ollama and before cloud subscription workers. See [OpenRouter requirements](#openrouter-requirements). |
-| Scope eval-harness re-reviews | Decision needed | Decide whether default follow-up review briefs for test-harness code should focus on blocker or major findings that misgrade bundled cases. The original eval work went through repeated reviews for newly found trace shapes. [Eval PR](https://github.com/pcbender/council/pull/7) |
-| Bound review rounds for all changes | Decision needed | Batch A (worker temp folder) took five review rounds, each mostly finding edge cases in the previous round's fix, and running a 9-minute full suite before every round. Proposed rule for `SKILL.md`: state the threat model in the first brief; choose the design with the least surface before review; run targeted tests while iterating and the full suite once alongside the final review; scope follow-up rounds to confirming the previous findings and to blockers and majors in the changed lines; after two rounds, ask the user whether to merge with the rest logged or to redesign. Generalizes the eval-harness item above. |
+| Scope eval-harness re-reviews | Decided | Folded into **Bound review rounds for all changes**: harness code follows the general rule, and for harness code a major is a defect that misgrades a bundled case. [Eval PR](https://github.com/pcbender/council/pull/7) |
+| Bound review rounds for all changes | Decided | Adopted in `SKILL.md` as **Bounded review rounds**: state the threat model in the first brief; choose the design with the least surface before review; run targeted tests while iterating and the full suite once alongside the final review; scope follow-up rounds to confirming the previous findings and to blockers and majors in the changed lines; after two REVISE rounds, ask the user whether to merge with the rest logged or to redesign. Origin: Batch A took five review rounds, each mostly finding edge cases in the previous round's fix. |
 | Speed up the test suite | Open | The full suite (281 tests) takes about 9 minutes on Windows, mostly Git subprocesses and worktree setup in task and chair tests. Profile it, share fixture repositories across tests, and consider a fast subset for iteration. |
 
 ### Task takeover requirements
@@ -87,7 +88,7 @@ Updated from the v0.2.1 Council backlog ranking (`20261201-1102-rank-backlog`), 
 | 4 | Close the auth-recovery race gaps | Shipped in PR #22 (see below). Unblocks #15 and #16. Follow-up: document the shells printed `chair` commands support. | |
 | 5 | Make cleanup tolerate a half-removed worktree | Shipped (see below). Unblocks paired takeover cleanup in #14. | B |
 | 6 | Scale review timeouts and reconsider naming the chair as reviewer | Shipped (see below). Review timeouts scale up to 3x with diff size, and `chair init` / `gate --require` refuse naming the chair as a required reviewer. Unblocks #16. | B |
-| 7 | Scope eval-harness re-reviews | Decision only. Can be settled any time during #3–#6 (or generalized via **Bound review rounds for all changes**), and must land before #11 and #12. | |
+| 7 | Scope eval-harness re-reviews | Decided: folded into **Bound review rounds for all changes**, now in `SKILL.md` as **Bounded review rounds**. Unblocks #11 and #12. | |
 | 8 | Capture the baseline for the current skill | Run the stub suite and a budgeted live subset after #1–#3 so trials aren't misgraded. Record invalid or unavailable trials. | |
 | 9 | Reject a linked `references/` directory at release build time | Small packaging fix; prevent silently incomplete release bundles before moving more instructions into packaged references in #18. | C |
 | 10 | Simplify and harden policy-gate shell parsing | Modularize the shell lexer/splitter (updating installer packaging alongside #9), preserve known checkouts across benign `if ($?)` blocks, close indirect command/env edge cases, and guard `main()`. Review parser changes separately. | C |
@@ -105,7 +106,6 @@ Updated from the v0.2.1 Council backlog ranking (`20261201-1102-rank-backlog`), 
 Batches: **A** = one PR for the task-finish VIOLATION fixes (foundation shipped in PR #18); **B** = one small PR for run salvage and review resilience; **C** = one PR for the installer and policy gate.
 
 Added after the `20261201-1102-rank-backlog` run (not yet placed in the sequence):
-- **Bound review rounds for all changes** (decision needed; generalizes #7 above)
 - **Speed up the test suite**
 - **Contain processes that outlive a worker run**
 
