@@ -18,6 +18,7 @@ Usage:
   python council.py task    --member ollama --brief .council/runs/<id>/task.md [--task-id step1] [--tier fast]
   python council.py cleanup --dir .council/runs/<id> [--member ollama] [--task-id step1]
   python council.py chair   init|status|checkpoint|offer|cancel|accept|takeover|reconcile|resume|dispatch|report ...
+  python council.py chair   launch pi [--dry-run] [-- <pi arguments>]
   python council.py install [--with-hooks] [--force]
 
 In a run opted in with `chair init`, consult/ask/review/task/gate/cleanup also need
@@ -51,11 +52,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Restricted chairs invoke this entry point in Python isolated mode.
+HERE = Path(__file__).resolve().parent
+if sys.flags.isolated:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(HERE))
+
 import council_install
 from council_quota import assess_quota, quota_lines
 from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
 
-HERE = Path(__file__).resolve().parent
 SKILL_ROOT = HERE.parent
 CONFIG_PATH = SKILL_ROOT / "council.config.json"
 STATE_PATH = Path(os.environ.get("COUNCIL_STATE_PATH") or (Path.home() / ".council" / "state.json"))
@@ -145,7 +151,7 @@ def worker_temp(wt: Path):
         # The worktree's own ignore rules decide what `git add -A` stages (its base may differ).
         # Probe the folder itself: Git never looks inside an ignored directory, so nothing in it can
         # be staged. (A rule that ignores only some names inside it would pass a file probe.)
-        if subprocess.run(["git", "-C", str(wt), "check-ignore", "-q", f".council/{temp.name}/"],
+        if subprocess.run([_git_executable(), "-C", str(wt), "check-ignore", "-q", f".council/{temp.name}/"],
                           capture_output=True).returncode != 0:
             raise ChairError(f"{wt} does not ignore .council/ (its .gitignore differs from the main checkout's); "
                              "the worker did not start. Use a base that ignores .council/.")
@@ -222,7 +228,7 @@ DEFAULT_CONFIG = {
     },
     # Chair-only hosts: may take over a ledgered run, never vote, review or run work.
     "chair_hosts": {
-        "pi": {"enabled": False, "executable": "pi"},
+        "pi": {"enabled": False, "executable": "pi", "model": None, "thinking": None},
     },
 }
 
@@ -1125,7 +1131,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
             return ""
         if (gitfile.read_bytes() if gitfile.is_file() else b"missing") != pointer:
             return "\0pointer changed"
-        return "".join(subprocess.run(["git", "-C", str(workspace), *cmd], capture_output=True,
+        return "".join(subprocess.run([_git_executable(), "-C", str(workspace), *cmd], capture_output=True,
                                       text=True, encoding="utf-8", errors="replace").stdout
                        for cmd in (["status", "--porcelain"], ["diff", "HEAD"]))
     before_state = tree_state() if write else ""
@@ -1428,7 +1434,7 @@ def _ollama_tools(has_test_cmd: bool) -> list[dict]:
 
 TOOL_CACHE_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis"}
 SKIP_WALK_DIRS = {".git", "node_modules", ".venv", "venv", ".council", ".claude", ".agents",
-                  ".agent", ".codex", ".gemini", ".github", ".canto", *TOOL_CACHE_DIRS}
+                  ".agent", ".codex", ".gemini", ".pi", ".github", ".canto", *TOOL_CACHE_DIRS}
 
 
 def _split_test_argv(cmd: str) -> list[str]:
@@ -1670,7 +1676,7 @@ def run_ollama_task(brief_text: str, wt: Path, allowed: list[str], cfg: dict,
     if fallback_note:
         result.notes.append(fallback_note)
 
-    test_cmd = parse_test_command(brief_text)
+    test_cmd = None if os.environ.get("COUNCIL_PI_RESTRICTED") else parse_test_command(brief_text)
     tools = _ollama_tools(has_test_cmd=bool(test_cmd))
     max_steps = int(cfg.get("max_steps") or 25)
     test_timeout = float(cfg.get("test_timeout_seconds") or 120)
@@ -1835,7 +1841,7 @@ SHELL_NOTE = {
 
 PROTECTED_GLOBS = (
     ".git", ".git/**", "**/.git", ".github/**", ".claude/**", ".agents/**", ".agent/**",
-    ".codex/**", ".gemini/**", ".council", ".council/**", ".canto/**",
+    ".codex/**", ".gemini/**", ".pi/**", ".council", ".council/**", ".canto/**",
     "**/council.config.json", "**/.gitignore", "**/.gitattributes", "**/.gitmodules",
     "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", ".gitignore", "**/settings.json",
     "**/settings.local.json", "**/hooks.json", "**/package-lock.json", "**/yarn.lock",
@@ -1887,7 +1893,7 @@ def combine(verdicts: list[dict]) -> str:
 # Diff stamp — keep identical to policy_gate.py
 # ---------------------------------------------------------------------------
 def _fingerprint_git(repo: Path, *args) -> str:
-    argv = ["git", "-C", str(repo), *args]
+    argv = [_git_executable(), "-C", str(repo), *args]
     done = subprocess.run(argv, text=True, encoding="utf-8", errors="replace",
                           capture_output=True, check=False, timeout=20)
     if done.returncode:
@@ -3183,8 +3189,208 @@ def _chair_resume(run_dir: Path, args, config) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# chair launch pi: a pi chair session with typed Council tools
+# ---------------------------------------------------------------------------
+PI_TOOL_SCRIPT = HERE / "pi_chair_tools.py"
+POLICY_GATE_SCRIPT = HERE / "policy_gate.py"
+PI_EXTENSION_NAME = "pi_chair.js"
+# The only pi options a chair launch passes on (from chair_hosts.pi.extra_args or after "--").
+# Everything else is refused: options that load code, skills, tools or other settings (-e, --skill,
+# --tools, --agent-dir, --approve, ...), pick the model (that comes from config), or export data.
+PI_VALUE_OPTIONS = {"--thinking", "--name", "-n", "--session", "--session-id", "--tui-mode"}
+PI_SWITCHES = {"--continue", "-c", "--resume", "-r", "--no-session", "--verbose", "--offline",
+               "--no-context-files", "-nc"}
+# pi subcommands manage packages, settings or logins instead of starting a session.
+PI_SUBCOMMANDS = {"install", "remove", "uninstall", "update", "list", "config", "auth", "mcp"}
+PI_SETTING = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]*", re.ASCII)
+BATCH_UNSAFE = set('"%!^&|<>()\r\n')
+CHAIR_TRANSFER_ACTIONS = ("offer", "accept", "cancel", "takeover")
+
+
+def pi_args_refusal(args: list[str]) -> str | None:
+    """Why a list of pi arguments is refused, or None. Arity-aware: only the options in
+    PI_VALUE_OPTIONS consume the next argument."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if "\0" in arg:
+            return "pi arguments cannot contain NUL"
+        if arg.startswith("-") and any(flag in arg.lower() for flag in SANDBOX_BYPASS):
+            return f"{arg} is a sandbox bypass"
+        if arg in PI_SWITCHES:
+            i += 1
+            continue
+        name, eq, value = arg.partition("=")
+        if name in PI_VALUE_OPTIONS and (not eq or name.startswith("--")):
+            if not eq:
+                if i + 1 >= len(args):
+                    return f"{arg} needs a value"
+                value = args[i + 1]
+            if not value or "\0" in value or value.startswith(("-", "@")):
+                return f"{name} needs a plain value, not {value!r}"
+            i += 1 if eq else 2
+            continue
+        if arg.startswith(("-", "@")):
+            return f"{arg} is not a pi option a Council chair launch passes on"
+        if arg.lower() in PI_SUBCOMMANDS:
+            return f"{arg} is a pi subcommand, not a chair session"
+        i += 1  # a plain message for the chair
+    return None
+
+
+def pi_policy_root() -> Path:
+    return Path.home() / ".council" / "pi-policy"
+
+
+def _pi_link_refusal(path: Path) -> bool:
+    st = path.lstat()
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def trusted_pi_policy() -> tuple[Path, Path]:
+    """Install an immutable-by-convention, content-addressed copy outside the checkout."""
+    from pi_chair_assets import EXTENSION_SOURCE
+
+    blobs = {
+        PI_TOOL_SCRIPT.name: PI_TOOL_SCRIPT.read_bytes(),
+        POLICY_GATE_SCRIPT.name: POLICY_GATE_SCRIPT.read_bytes(),
+        PI_EXTENSION_NAME: EXTENSION_SOURCE.encode("utf-8"),
+    }
+    digest = hashlib.sha256()
+    for name, data in sorted(blobs.items()):
+        digest.update(f"{name}\0{len(data)}\0".encode() + data)
+    root = pi_policy_root()
+    for directory in (root.parent, root):
+        directory.mkdir(exist_ok=True)
+        if _pi_link_refusal(directory) or not directory.is_dir():
+            raise ChairError(f"Unsafe pi policy directory {directory}; run in your own terminal.")
+    final = root / digest.hexdigest()
+    if not os.path.lexists(final):
+        staging = Path(tempfile.mkdtemp(prefix=".tmp-", dir=root))
+        try:
+            for name, data in blobs.items():
+                (staging / name).write_bytes(data)
+            try:
+                os.rename(staging, final)
+            except OSError:
+                if not os.path.lexists(final):
+                    raise
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
+    try:
+        intact = (not _pi_link_refusal(final) and final.is_dir()
+                  and set(os.listdir(final)) == blobs.keys())
+        for name, data in blobs.items():
+            if not intact:
+                break
+            path = final / name
+            st = path.lstat()
+            intact = (not _pi_link_refusal(path) and stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                      and st.st_size == len(data) and path.read_bytes() == data)
+    except OSError:
+        intact = False
+    if not intact:
+        raise ChairError(f"{final} does not hold exactly this Council's policy files; remove that folder "
+                         "in your own terminal and launch again.")
+    return final / PI_TOOL_SCRIPT.name, final / PI_EXTENSION_NAME
+
+
+def _split_pi_options(args: list[str]) -> list[str]:
+    normalized = []
+    for arg in args:
+        name, eq, value = arg.partition("=")
+        if eq and name in PI_VALUE_OPTIONS:
+            normalized.extend((name, value))
+        else:
+            normalized.append(arg)
+    return normalized
+
+
+def pi_launch_plan(config: dict, host: str, passthrough: list[str]) -> tuple[list[str], dict[str, str]]:
+    """The pi argv and the environment it adds. Raises ChairError when the launch is refused."""
+    if host not in HOST_ONLY_CHAIRS:
+        raise ChairError(f"chair launch supports {', '.join(HOST_ONLY_CHAIRS)} only, not {host}.")
+    cfg = (config.get("chair_hosts") or {}).get(host)
+    if not isinstance(cfg, dict) or not cfg.get("enabled"):
+        raise ChairError(f"chair_hosts.{host} is not enabled in council.config.json; enable it first.")
+    exe = host_executable(host, cfg)
+    if not exe:
+        raise ChairError(f"{host} not found as an executable: {cfg.get('executable') or host}")
+    extra = cfg.get("extra_args", [])
+    if not isinstance(extra, list) or not all(isinstance(a, str) for a in extra):
+        raise ChairError(f"chair_hosts.{host}.extra_args must be a list of strings.")
+    for source, args in ((f"chair_hosts.{host}.extra_args", extra), ("passthrough", passthrough)):
+        if why := pi_args_refusal(args):
+            raise ChairError(f"{source}: {why}; refused.")
+    options = []
+    for key in ("model", "thinking"):
+        value = cfg.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not PI_SETTING.fullmatch(value):
+            raise ChairError(f"chair_hosts.{host}.{key} must be a plain value such as "
+                             f"{'openrouter/vendor/model' if key == 'model' else 'high'}, not {value!r}.")
+        options += [f"--{key}", value]
+    for required in (PI_TOOL_SCRIPT, POLICY_GATE_SCRIPT, HERE / "pi_chair_assets.py", SKILL_ROOT / "SKILL.md"):
+        if not required.is_file():
+            raise ChairError(f"{required} is missing; reinstall Council.")
+    # Never the live files: from a source checkout the chair could edit its own policy.
+    helper, extension = trusted_pi_policy()
+    argv = [exe, "--no-builtin-tools", "--no-extensions", "-e", str(extension), "--no-mcp", "--no-skills", "--skill",
+            str(SKILL_ROOT), "--no-approve", *options, *_split_pi_options(extra), *_split_pi_options(passthrough)]
+    if os.name == "nt" and Path(exe).suffix.lower() in (".cmd", ".bat"):
+        # cmd.exe reads a batch shim's command line again; these characters could run other commands.
+        unsafe = next((a for a in argv[1:] if BATCH_UNSAFE.intersection(a)), None)
+        if unsafe is not None:
+            raise ChairError(f"{exe} is a batch shim and the argument {unsafe!r} contains a character cmd.exe "
+                             "would interpret; refused.")
+    env = {"COUNCIL_CHAIRMAN": host, "COUNCIL_PYTHON": sys.executable,
+           "COUNCIL_SCRIPT": str(HERE / "council.py"), "COUNCIL_PI_TOOLS": str(helper)}
+    return argv, env
+
+
+def cmd_chair_launch(args, config) -> int:
+    if "PI_CODING_AGENT" in os.environ:
+        raise ChairError("Launch pi from your own terminal.")
+    rest = list(args.rest or [])
+    if not rest or rest[0] not in HOST_ONLY_CHAIRS:
+        raise ChairError(f"chair launch needs a chair-only host first: {', '.join(HOST_ONLY_CHAIRS)}.")
+    host, rest = rest[0], rest[1:]
+    # Before the first "--", --dry-run is ours; everything else goes to pi (and is checked there).
+    split = rest.index("--") if "--" in rest else len(rest)
+    dry_run = args.dry_run or "--dry-run" in rest[:split]
+    passthrough = [a for a in rest[:split] if a != "--dry-run"] + rest[split + 1:]
+    cwd = repo_root(Path.cwd())  # the chair works in the checkout it was started from
+    main = main_checkout(cwd) or cwd
+    if pi_policy_root().resolve().is_relative_to(main):
+        raise ChairError("The trusted pi policy directory must be outside the checkout.")
+    argv, added = pi_launch_plan(config, host, passthrough)
+    if Path(argv[0]).resolve().is_relative_to(main):
+        raise ChairError("The pi executable must be outside the checkout.")
+    if not config["chair_hosts"][host].get("model"):
+        print(f"note: chair_hosts.{host}.model is not set; {host} uses its own default model. "
+              "Set a strong model for chairing.", file=sys.stderr)
+    if dry_run:
+        print(json.dumps({"argv": argv, "cwd": str(cwd), "env": added}, indent=2))
+        return 0
+    # pi owns the terminal; Ctrl+C belongs to it, not to this launcher.
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return subprocess.call(argv, cwd=cwd, env={**os.environ, **added})
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def cmd_chair(args, config) -> int:
     try:
+        if args.action == "launch":
+            return cmd_chair_launch(args, config)
+        if args.action in CHAIR_TRANSFER_ACTIONS and "PI_CODING_AGENT" in os.environ:
+            # pi exports PI_CODING_AGENT to every tool shell; the user's own terminal does not have it.
+            raise ChairError(f"chair {args.action} is never run from inside a pi session: run it in your own "
+                             "terminal.")
         return _cmd_chair(args, config)
     except (ChairError, ValueError, OSError, RuntimeError) as exc:
         print(f"chair: {exc}", file=sys.stderr)
@@ -3517,6 +3723,17 @@ def add_chair_commands(sub) -> None:
     p.add_argument("--supersede", help="drop the blocked step instead (its inputs changed): say why; recorded")
     p = command("dispatch", "run the dispatch chair resume stored for a cleared step (claims it once)")
     p.add_argument("--block", required=True, help="blocked step id (see status)")
+    p = actions.add_parser("launch", help="start a chair session in a chair-only host (pi) with typed Council tools",
+                           description="Start pi in this checkout with the Council tools extension and "
+                                       "skill (no other extensions, skills or MCP). Arguments after -- go to pi; "
+                                       "only session options (--thinking, --name, --continue, --resume, --session, "
+                                       "--session-id, --no-session, --tui-mode, --verbose, --offline, "
+                                       "--no-context-files) and plain messages are accepted.")
+    p.add_argument("--dry-run", action="store_true", help="print the command and added environment; start nothing")
+    # One REMAINDER parsed by cmd_chair_launch: a separate host positional would swallow the "--",
+    # and a "*" positional after an option is consumed empty by some argparse versions.
+    p.add_argument("rest", nargs=argparse.REMAINDER, metavar="pi [--dry-run] [-- PI_ARGS]",
+                   help=f"host ({', '.join(HOST_ONLY_CHAIRS)}), then pi arguments after --")
     p = actions.add_parser("report",help="record a user-reported or confirmed member outage")
     p.add_argument("--member", required=True)
     p.add_argument("--reason", required=True, choices=REPORT_REASONS)
@@ -4409,8 +4626,14 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
 # ---------------------------------------------------------------------------
 # Write mode: one worker (cloud member or local Ollama), one worktree
 # ---------------------------------------------------------------------------
+def _git_executable() -> str:
+    if os.environ.get("COUNCIL_PI_RESTRICTED"):
+        return os.environ["COUNCIL_PI_GIT"]
+    return "git"
+
+
 def git(repo: Path, *args, check: bool = False) -> str:
-    done = subprocess.run(["git", "-C", str(repo), *args], text=True, encoding="utf-8",
+    done = subprocess.run([_git_executable(), "-C", str(repo), *args], text=True, encoding="utf-8",
                           errors="replace", capture_output=True, check=False)
     if check and done.returncode:
         raise RuntimeError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
@@ -4418,7 +4641,7 @@ def git(repo: Path, *args, check: bool = False) -> str:
 
 
 def git_ok(repo: Path, *args) -> tuple[bool, str]:
-    done = subprocess.run(["git", "-C", str(repo), *args], text=True, encoding="utf-8",
+    done = subprocess.run([_git_executable(), "-C", str(repo), *args], text=True, encoding="utf-8",
                           errors="replace", capture_output=True, check=False)
     return done.returncode == 0, done.stdout
 
@@ -4691,7 +4914,7 @@ def _cmd_task(args, config, scope):
         print("Refusing to run write mode inside a temp folder: the sandbox can't confine it.",
               file=sys.stderr)
         return 2
-    if subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", ".council/x"],
+    if subprocess.run([_git_executable(), "-C", str(repo), "check-ignore", "-q", ".council/x"],
                       capture_output=True).returncode != 0:
         print("Add `.council/` to .gitignore first, so worktrees and run files never get "
               "committed to the main checkout.", file=sys.stderr)

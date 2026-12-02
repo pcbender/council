@@ -57,7 +57,7 @@ class PolicyGateTest(unittest.TestCase):
         home = self.repo.parent / "home"
         with patch.object(Path, "home", return_value=home):
             for relative in (".council", ".council/app/scripts/council.py", ".council/app.previous/VERSION",
-                             ".council/INSTALL.JSON"):
+                             ".council/INSTALL.JSON", ".council/pi-policy/hash/pi_chair_tools.py"):
                 self.assertEqual(self.edit(str(home / relative)), "ask")
             self.assertEqual(self.edit(".council/runs/current/brief.md"), "allow")
             self.assertEqual(self.bash('python "~/.council/app/scripts/council.py" update'), "ask")
@@ -137,6 +137,16 @@ class PolicyGateTest(unittest.TestCase):
                 self.assertEqual(self.bash(cmd), "deny")
         self.assertEqual(self.edit(str(self.repo / ".council" / "approved.json::$DATA")), "deny")
 
+    def test_pi_config_and_credentials(self):
+        pi = self.repo / ".Pi" / "agent"
+        for name in ("auth.json", "MCP-AUTH.JSON"):
+            with self.subTest(name=name):
+                self.assertTrue(policy_gate.is_secret(pi / name))
+        self.assertFalse(policy_gate.is_secret(self.repo / "auth.json"))
+        self.assertTrue(policy_gate.is_config(pi / "custom.json"))
+        self.assertIn("pi", policy_gate.AGENT_CLIS)
+        self.assertIn("pi/", policy_gate.OWN_BRANCH_PREFIXES)
+
     def test_review_round_false_positives_fixed(self):
         for cmd in ("git log -S 'danger-full-access'", "gh repo view", "gh workflow view build",
                     "gh secret list", "git config --global --get user.name",
@@ -200,6 +210,11 @@ class PolicyGateTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Git Bash drive mounts are specific to Windows")
     def test_commit_gate_after_git_bash_cd(self):
+        # Some sandboxes place temporary directories inside the real checkout.
+        # An ignored cd must leave this test outside its fixture repository.
+        ceiling = patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": self.repo.parent.parent.as_posix()})
+        ceiling.start()
+        self.addCleanup(ceiling.stop)
         subdir = self.repo / "subdir with spaces"
         subdir.mkdir()
         mount = f"/{subdir.drive[0].lower()}{subdir.as_posix()[2:]}"

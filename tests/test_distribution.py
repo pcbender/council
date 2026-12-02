@@ -40,6 +40,13 @@ class DistributionTest(unittest.TestCase):
     def bundle(self, version, dest):
         return installer.build_release(council.SKILL_ROOT, self.root / dest, version)
 
+    def test_pi_chair_releases_ship_only_python_sources(self):
+        release = self.bundle("1.2.3", "pi")
+        with zipfile.ZipFile(release) as archive:
+            files = set(archive.namelist())
+        self.assertTrue({"scripts/pi_chair_tools.py", "scripts/pi_chair_assets.py"} <= files)
+        self.assertFalse(any(name.endswith(".js") for name in files))
+
     def cli(self, script, *args):
         return subprocess.run([sys.executable, "-B", str(script), *args, "--home", str(self.home)],
                               cwd=self.project, capture_output=True, text=True, encoding="utf-8")
