@@ -7,11 +7,13 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
@@ -89,6 +91,14 @@ def sh(cwd, *args):
     subprocess.run(args, cwd=cwd, check=True, capture_output=True)
 
 
+class ReviewTimeoutTest(unittest.TestCase):
+    def test_timeout_scales_by_rounded_kilobytes_and_caps_at_triple_base(self):
+        for size, expected in ((10 * 1024 - 1, 900), (10 * 1024, 900),
+                               (10 * 1024 + 1, 930), (40 * 1024, 1800), (800 * 1024, 2700)):
+            with self.subTest(size=size):
+                self.assertEqual(council.review_timeout(900, size), expected)
+
+
 class TaskModeTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -137,7 +147,7 @@ class TaskModeTest(unittest.TestCase):
             exe.chmod(0o755)
         return str(exe)
 
-    def run_task(self, mode, member="codex"):
+    def run_task(self, mode, member="codex", **options):
         config = council.load_config()
         config["members"][member].update(enabled=True, executable=self.stub(mode), model=None,
                                          extra_args=[])
@@ -149,7 +159,7 @@ class TaskModeTest(unittest.TestCase):
             [self_.executable()], pf.read_text(encoding="utf-8"))
         try:
             args = argparse.Namespace(member=member, brief=str(self.run_dir / "task.md"), base=None,
-                                      workspace=None, timeout=60)
+                                      workspace=None, timeout=60, **options)
             code = council.cmd_task(args, config)
         finally:
             council.ADAPTERS[member].build = orig
@@ -372,6 +382,292 @@ class TaskModeTest(unittest.TestCase):
                                                workspace=None, discard=True), {})
         self.assertNotIn("council/t2-codex", subprocess.run(["git", "branch"], cwd=self.repo,
                                                             capture_output=True, text=True).stdout)
+
+    def cleanup_worktree(self, member="codex", *, registered=True):
+        wt = self.repo / ".council" / "worktrees" / f"t1-{member}"
+        sh(self.repo, "git", "worktree", "add", "-qb", f"council/t1-{member}", str(wt))
+        if not registered:
+            sh(self.repo, "git", "worktree", "remove", "--force", str(wt))
+            wt.mkdir()
+        return wt
+
+    def cleanup(self, member=None, *, discard=False, **options):
+        out = io.StringIO()
+        args = argparse.Namespace(dir=str(self.run_dir), workspace=None, member=member, discard=discard, **options)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = council.cmd_cleanup(args, {})
+        return code, out.getvalue()
+
+    def has_worktree_branch(self, member="codex"):
+        return bool(council.git(self.repo, "branch", "--list", f"council/t1-{member}").strip())
+
+    def test_cleanup_removes_unregistered_folder_with_read_only_files_and_merged_branch(self):
+        wt = self.cleanup_worktree(registered=False)
+        temp = wt / ".council" / "tmp-leftover"
+        temp.mkdir(parents=True)
+        for folder in (wt, temp):
+            path = folder / "read-only"
+            path.write_text("read me")
+            path.chmod(stat.S_IREAD)
+        code, out = self.cleanup("codex")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"removed leftover folder {wt}", out)
+        self.assertFalse(wt.exists())
+        self.assertFalse(self.has_worktree_branch())
+
+    def test_cleanup_recovers_after_git_unregisters_then_fails_and_continues(self):
+        wt = self.cleanup_worktree()
+        later = self.cleanup_worktree("gemini")
+        real_git = council.git
+
+        def git_with_partial_remove(repo, *args, **kwargs):
+            result = real_git(repo, *args, **kwargs)
+            if args == ("worktree", "remove", "--force", str(wt)):
+                wt.mkdir()
+                (wt / "leftover").write_text("held during git removal")
+                raise RuntimeError("git worktree remove failed: Directory not empty")
+            return result
+
+        with patch.object(council, "git", side_effect=git_with_partial_remove):
+            code, out = self.cleanup()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"removed leftover folder {wt}", out)
+        self.assertFalse(wt.exists())
+        self.assertFalse(later.exists())
+        self.assertFalse(self.has_worktree_branch())
+        self.assertFalse(self.has_worktree_branch("gemini"))
+
+    def test_cleanup_reports_git_failure_when_still_registered_and_continues(self):
+        wt = self.cleanup_worktree()
+        later = self.cleanup_worktree("gemini")
+        real_git = council.git
+
+        def git_with_failed_remove(repo, *args, **kwargs):
+            if args == ("worktree", "remove", "--force", str(wt)):
+                raise RuntimeError("git worktree remove failed: Access denied")
+            return real_git(repo, *args, **kwargs)
+
+        with patch.object(council, "git", side_effect=git_with_failed_remove):
+            code, out = self.cleanup()
+        self.assertEqual(code, 1, out)
+        self.assertIn("Access denied", out)
+        self.assertIn(str(wt), out)
+        self.assertTrue(wt.exists())
+        self.assertTrue(self.has_worktree_branch())
+        self.assertFalse(later.exists())
+        self.assertFalse(self.has_worktree_branch("gemini"))
+
+    def test_cleanup_unlinks_directory_link_without_touching_its_target(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        target = outside / "keep.txt"
+        target.write_text("keep")
+        for registered in (True, False):
+            with self.subTest(registered=registered):
+                wt = self.cleanup_worktree(registered=registered)
+                link = wt / "escape"
+                try:
+                    os.symlink(outside, link, target_is_directory=True)
+                except OSError:
+                    if os.name != "nt":
+                        self.skipTest("directory symlinks are unavailable")
+                    import _winapi
+                    try:
+                        _winapi.CreateJunction(str(outside), str(link))
+                    except OSError:
+                        self.skipTest("directory symlinks and junctions are unavailable")
+                if registered:
+                    sh(self.repo, "git", "worktree", "lock", str(wt))
+                    code, out = self.cleanup("codex", discard=True)
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("worktree is locked", out)
+                    self.assertTrue(wt.exists())
+                    self.assertTrue(os.path.lexists(link))
+                    sh(self.repo, "git", "worktree", "unlock", str(wt))
+                code, out = self.cleanup("codex", discard=registered)
+                self.assertEqual(code, 0, out)
+                self.assertFalse(wt.exists())
+                self.assertEqual(target.read_text(), "keep")
+
+    def test_cleanup_leaves_hard_link_and_preserves_outside_file(self):
+        wt = self.cleanup_worktree(registered=False)
+        outside = Path(self.tmp.name) / "outside.txt"
+        outside.write_text("keep")
+        outside.chmod(stat.S_IREAD)
+        original_mode = outside.stat().st_mode
+        link = wt / "hard-link"
+        try:
+            os.link(outside, link)
+        except OSError as exc:
+            self.skipTest(f"hard links are unavailable: {exc}")
+        code, out = self.cleanup("codex")
+        self.assertEqual(code, 1, out)
+        self.assertIn(str(link), out)
+        self.assertIn("hard-linked", out)
+        self.assertIn("manually", out)
+        self.assertTrue(link.samefile(outside))
+        self.assertEqual(outside.read_text(), "keep")
+        self.assertEqual(outside.stat().st_mode, original_mode)
+        self.assertFalse(self.has_worktree_branch())
+
+    def test_cleanup_reports_undeletable_path_and_keeps_it_in_the_ledger(self):
+        config = council.load_config()
+        args = council.build_parser().parse_args(["chair", "init", "--dir", str(self.run_dir),
+                                                   "--chairman", "claude", "--votes", "1"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(council.dispatch(args, config), 0)
+        _, record = self.run_task("good", chairman="claude", epoch=1)
+        wt = Path(record["worktree"])
+        sh(self.repo, "git", "worktree", "remove", "--force", str(wt))
+        wt.mkdir()
+        stuck = wt / "in-use"
+        stuck.touch()
+        real_unlink = os.unlink
+
+        def unlink_with_access_denied(path, *args, **kwargs):
+            if Path(path) == stuck:
+                raise PermissionError("access denied")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(council.os, "unlink", side_effect=unlink_with_access_denied):
+            code, out = self.cleanup("codex", chairman="claude", epoch=1)
+        self.assertEqual(code, 1, out)
+        self.assertIn(str(stuck), out)
+        self.assertIn("manually", out)
+        self.assertNotIn("Traceback", out)
+        self.assertFalse(self.has_worktree_branch())
+        self.assertTrue(stuck.exists())
+        task_op, = (op for op in council.load_ledger(self.run_dir)["ops"] if op["kind"] == "task")
+        self.assertNotIn("removed", task_op)
+        code, out = self.cleanup("codex", chairman="claude", epoch=1)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(wt.exists())
+        task_op, = (op for op in council.load_ledger(self.run_dir)["ops"] if op["kind"] == "task")
+        self.assertEqual(task_op["removed"]["epoch"], 1)
+
+    def test_cleanup_unregisters_and_deletes_branch_when_temp_subfolder_is_unreadable(self):
+        wt = self.cleanup_worktree()
+        stuck_dir = wt / ".council" / "tmp-sandbox" / "unreadable"
+        stuck_dir.mkdir(parents=True)
+        real_iterdir = Path.iterdir
+        real_git = council.git
+
+        def iterdir_with_access_denied(path):
+            if path == stuck_dir:
+                raise PermissionError("access denied")
+            return real_iterdir(path)
+
+        def forbid_git_worktree_remove(repo, *args, **kwargs):
+            if args[:2] == ("worktree", "remove"):
+                raise AssertionError("git worktree remove must not walk an uninspected tree")
+            return real_git(repo, *args, **kwargs)
+
+        with patch.object(Path, "iterdir", iterdir_with_access_denied), \
+                patch.object(council, "git", side_effect=forbid_git_worktree_remove):
+            code, out = self.cleanup("codex")
+        self.assertEqual(code, 1, out)
+        self.assertIsNone(council._worktree_registration(self.repo, wt))
+        self.assertFalse(self.has_worktree_branch())
+        could_not_remove = [line for line in out.splitlines() if line.startswith("could not remove ")]
+        self.assertEqual(len(could_not_remove), 1, out)
+        self.assertIn(str(stuck_dir), could_not_remove[0])
+
+    def test_cleanup_keeps_missing_git_without_discard_and_discards_malformed_git(self):
+        first = self.cleanup_worktree("codex")
+        first_ro = first / "readonly.txt"
+        first_ro.write_text("clean read-only")
+        sh(first, "git", "add", "readonly.txt")
+        sh(first, "git", "commit", "-qm", "add readonly")
+        sh(self.repo, "git", "merge", "--ff-only", "council/t1-codex")
+        first_ro.chmod(stat.S_IREAD)
+
+        second = self.cleanup_worktree("gemini")
+        dirty = second / "uncommitted.txt"
+        dirty.write_text("keep until discard")
+        (second / ".git").unlink()
+
+        for _ in range(2):
+            code, out = self.cleanup()
+            self.assertEqual(code, 0, out)
+            self.assertFalse(first.exists())
+            self.assertFalse(self.has_worktree_branch("codex"))
+            self.assertIn(f"kept {second}", out)
+            self.assertTrue(dirty.is_file())
+            self.assertIsNotNone(council._worktree_registration(self.repo, second))
+        # Malformed .git backlink plus a read-only file is cleanly discarded and unregistered.
+        (second / ".git").write_text("not a gitdir pointer\n")
+        ro = second / "readonly.txt"
+        ro.write_text("ro")
+        ro.chmod(stat.S_IREAD)
+        code, out = self.cleanup("gemini", discard=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"removed worktree {second}", out)
+        self.assertFalse(second.exists())
+        self.assertIsNone(council._worktree_registration(self.repo, second))
+        self.assertFalse(self.has_worktree_branch("gemini"))
+
+    def test_unregister_worktree_ignores_symlink_alias_and_unreadable_gitdir(self):
+        first = self.cleanup_worktree("codex")
+        second = self.cleanup_worktree("gemini")
+        # Turn `second` on disk into a link/junction pointing at `first`, so resolving `second`
+        # would alias `first`, while `second`'s `.git/worktrees/<id>/gitdir` still names `second`.
+        self.assertTrue(council._cleanup_tree(second))
+        linked = False
+        try:
+            os.symlink(first, second, target_is_directory=True)
+            linked = True
+        except OSError:
+            if os.name == "nt":
+                import _winapi
+                with contextlib.suppress(OSError):
+                    _winapi.CreateJunction(str(first), str(second))
+                    linked = True
+        # Also inject a transient read failure on an unrelated entry under `.git/worktrees/`.
+        bogus_adm = self.repo / ".git" / "worktrees" / "bogus-transient"
+        bogus_adm.mkdir(parents=True)
+        bogus_gitdir = bogus_adm / "gitdir"
+        bogus_gitdir.write_text("vanishing\n")
+        real_read_text = Path.read_text
+
+        def flaky_read_text(path, *args, **kwargs):
+            if path == bogus_gitdir:
+                raise OSError("concurrent removal")
+            return real_read_text(path, *args, **kwargs)
+
+        ro = first / "readonly.txt"
+        ro.write_text("ro")
+        ro.chmod(stat.S_IREAD)
+        with patch.object(Path, "read_text", flaky_read_text):
+            code, out = self.cleanup("codex", discard=True)
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(council._worktree_registration(self.repo, first))
+        if linked:
+            # `second`'s admin registration was NOT deleted as an alias of `first`.
+            self.assertTrue((self.repo / ".git" / "worktrees" / "t1-gemini").is_dir())
+            if getattr(second.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY:
+                os.rmdir(second)
+            else:
+                os.unlink(second)
+
+    def test_review_dispatch_scales_utf8_diff_unless_timeout_is_explicit(self):
+        config = council.DEFAULT_CONFIG
+        for override, expected in ((None, 1800), (117, 117)):
+            with self.subTest(override=override):
+                args = council.build_parser().parse_args([
+                    "review", "--member", "codex", "--brief", str(self.run_dir / "task.md"),
+                    "--ignore-quota", "--ignore-auth", *(["--timeout", str(override)] if override else []),
+                ])
+                stderr = io.StringIO()
+                result = council.RunResult(member="codex", ok=True, text="VERDICT: PASS", exit_code=0)
+                with patch.object(council, "resolve_chairman", return_value="claude"), \
+                        patch.object(council, "_diff_snapshot", return_value=("", "", "é" * (20 * 1024))), \
+                        patch.object(council, "run_member", return_value=result) as dispatch, \
+                        contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(council.cmd_run(args, config, "review"), 0)
+                self.assertEqual(dispatch.call_args.args[5], expected)
+                self.assertEqual(stderr.getvalue(), "" if override is not None else
+                                 "codex: review timeout 1800s (scaled for a 40 KB diff); "
+                                 "set any outer command timeout above it.\n")
 
     def test_review_round_runner_checks(self):
         # Rewriting an already-modified file in the main checkout is caught by content hash.

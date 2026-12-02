@@ -1474,8 +1474,12 @@ class ChairHandoffTest(unittest.TestCase):
         self.init("--votes", "1")
         self.refused("active chairman", *self.run_cmd("review", "claude"))
 
-    def test_chair_cannot_be_a_required_reviewer_without_opt_in(self):
-        self.refused("--reviewers drawn from", *self.chair("init", "--chairman", "claude", "--reviewers", "claude"))
+    def test_chair_cannot_be_a_required_reviewer(self):
+        message = ("--reviewers cannot name the chair (claude): its review stops counting once it authors work, "
+                   "so the run could never pass. Use --chair-review to let it count toward --votes instead.")
+        for opt_in in ((), ("--chair-review",)):
+            with self.subTest(opt_in=opt_in):
+                self.refused(message, *self.chair("init", "--chairman", "claude", "--reviewers", "claude", *opt_in))
 
     def codex_task(self):
         self.ok(*self.task("codex"))
@@ -1488,11 +1492,12 @@ class ChairHandoffTest(unittest.TestCase):
         return (*self.gate(), "--workspace", wt, *extra)
 
     def test_chair_review_counts_for_work_another_member_wrote(self):
-        self.init("--votes", "1", "--reviewers", "claude", "--chair-review")
+        self.init("--votes", "1", "--chair-review")
         self.assertIs(self.ledger()["policy"]["chair_review"], True)
         self.assertEqual(self.ledger()["policy"]["votes"], 1)
         wt = self.codex_task()
         self.ok(*self.review_in("claude", wt))
+        self.refused("--require cannot name the chair (claude)", *self.gate_in(wt, "--require", "claude"))
         self.ok(*self.gate_in(wt))
         gate = json.loads((self.run_dir / "gate.json").read_text(encoding="utf-8"))
         self.assertEqual((gate["decision"], gate["members"]), ("pass", {"claude": "pass"}))

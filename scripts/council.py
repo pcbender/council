@@ -1096,7 +1096,8 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
             # Keep that file out of the run directory until it is safe to publish.
             provider_file = out_file
             if name == "codex":
-                private_dir = execution.enter_context(tempfile.TemporaryDirectory(prefix="council-answer-"))
+                private_dir = execution.enter_context(
+                    tempfile.TemporaryDirectory(prefix="council-answer-", ignore_cleanup_errors=True))
                 provider_file = Path(private_dir) / out_file.name
             argv, stdin_text = adapter.build(prompt_file, workspace, provider_file,
                                              write=write, model=model, effort=effort)
@@ -1104,7 +1105,8 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
             try:
                 cwd = workspace
                 if cwd is None:
-                    cwd = Path(execution.enter_context(tempfile.TemporaryDirectory(prefix="council-backlog-")))
+                    cwd = Path(execution.enter_context(
+                        tempfile.TemporaryDirectory(prefix="council-backlog-", ignore_cleanup_errors=True)))
                 deadline = time.monotonic() + timeout
                 before_spawn()
                 result.started_at = time.time()
@@ -2966,6 +2968,11 @@ def _cmd_chair(args, config) -> int:
                 and _same_path(repo_root(run_dir), run_dir.parents[2]) and main_checkout(run_dir) is None):
             raise ChairError("--dir must be an existing <checkout>/.council/runs/<id> folder in the main "
                              "checkout (not a linked worktree).")
+        reviewers = sorted({m.strip() for m in (args.reviewers or "").split(",") if m.strip()})
+        if chair in reviewers:
+            raise ChairError(f"--reviewers cannot name the chair ({chair}): its review stops counting once it "
+                             "authors work, so the run could never pass. Use --chair-review to let it count "
+                             "toward --votes instead.")
         chair_review = bool(getattr(args, "chair_review", False))
         given = {a.strip() for a in (args.author or "").split(",") if a.strip()}
         if chair_review and chair in given | _infer_task_authors(run_dir, None):
@@ -2974,11 +2981,9 @@ def _cmd_chair(args, config) -> int:
             raise ChairError(f"--chair-review: {chair} is disabled in council.config.json.")
         peers = [n for n, c in config["members"].items() if c.get("enabled") and n != chair]
         votes = len(peers) if args.votes is None else args.votes
-        if chair_review:
-            peers.append(chair)  # counts toward --votes/--reviewers bounds, never toward the default
-        reviewers = sorted({m.strip() for m in (args.reviewers or "").split(",") if m.strip()})
-        if not 1 <= votes <= len(peers) or not set(reviewers) <= set(peers):
-            raise ChairError(f"--votes must be 1..{len(peers)} and --reviewers drawn from {peers}.")
+        max_votes = len(peers) + int(chair_review)
+        if not 1 <= votes <= max_votes or not set(reviewers) <= set(peers):
+            raise ChairError(f"--votes must be 1..{max_votes} and --reviewers drawn from {peers}.")
         adopted = []  # worktrees of tasks that ran before opt-in, matched exactly to this run's records
         for record in sorted(run_dir.glob("*.task.json")):
             unit = record.name.removesuffix(".task.json")
@@ -3165,11 +3170,11 @@ def add_chair_commands(sub) -> None:
     p.add_argument("--chairman", required=True)
     p.add_argument("--votes", type=int, help="independent passing reviews the gate needs; fixed for the "
                                              "run (default: every enabled non-chair member)")
-    p.add_argument("--reviewers", help="comma-separated members that must pass, fixed for the run")
+    p.add_argument("--reviewers", help="comma-separated non-chair members that must pass, fixed for the run")
     p.add_argument("--author", help="comma-separated members that already authored work")
     p.add_argument("--chair-review", action="store_true",
-                   help="let the chair's own model review from a separate headless session while it has "
-                        "authored nothing in this run; ends at a chair transfer")
+                   help="let the chair's own model review from a separate headless session and count toward "
+                        "--votes only, while it has authored nothing in this run; ends at a chair transfer")
     p = command("status", "show owner, progress, drift, ranked successors and next commands", owner=False,
                 aliases=["candidates"])
     p.add_argument("--json", action="store_true")
@@ -3648,6 +3653,14 @@ def _gemini_file_manifest(workspace: Path, limit: int = MAX_GEMINI_MANIFEST) -> 
     return "".join(lines) if len(lines) > 1 else ""
 
 
+def _diff_kilobytes(diff_bytes: int) -> int:
+    return (diff_bytes + 1023) // 1024
+
+
+def review_timeout(base: int, diff_bytes: int) -> int:
+    return min(3 * base, base + 30 * max(0, _diff_kilobytes(diff_bytes) - 10))
+
+
 def _cmd_run(args, config, kind: str, scope):
     review = kind == "review"
     brief = Path(args.brief).resolve()
@@ -3755,8 +3768,18 @@ def _cmd_run(args, config, kind: str, scope):
     prompt_file.write_text(prompt, encoding="utf-8")
 
     member_workspace = None if args.member == "gemini" and backlog_details else workspace
-    result = run_member(args.member, prompt_file, member_workspace, out_dir, cfg,
-                        args.timeout or config["timeout_seconds"],
+    base_timeout = config["timeout_seconds"]
+    timeout = args.timeout or base_timeout
+    if review:
+        if not args.timeout:
+            diff_bytes = len(staged_diff.encode("utf-8"))
+            timeout = review_timeout(base_timeout, diff_bytes)
+            if timeout > base_timeout:
+                print(f"{args.member}: review timeout {timeout}s (scaled for a {_diff_kilobytes(diff_bytes)} KB "
+                      "diff); set any outer command timeout above it.", file=sys.stderr)
+        else:
+            timeout = args.timeout
+    result = run_member(args.member, prompt_file, member_workspace, out_dir, cfg, timeout,
                         model=model, effort=effort)
     record_usage(args.member, kind, result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
@@ -3891,6 +3914,9 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         if barred & set(requested):
             raise ChairError(f"--require {sorted(barred & set(requested))}: former chairs and authors can never "
                              "satisfy it; the run's fixed policy is unchanged.")
+        if ledger["chair"] in requested:
+            raise ChairError(f"--require cannot name the chair ({ledger['chair']}): its review stops counting once "
+                             "it authors work, so the run could never pass.")
         ledger["authors"] = sorted(authors)
         requested = sorted(set(ledger["policy"]["reviewers"]) | set(requested))
         ledger["policy"]["reviewers"] = requested
@@ -4557,11 +4583,138 @@ def cmd_cleanup(args, config):
     return _guarded(_cmd_cleanup, args, config)
 
 
+def _cleanup_path_gone(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass  # An inaccessible path may still be there.
+    return False
+
+
+def _cleanup_remaining(path: Path, reason: Exception) -> None:
+    print(f"could not remove {path}: {reason}. Remove it manually once nothing holds it.", file=sys.stderr)
+
+
+def _cleanup_has_failed_child(path: Path, failed: list[Path]) -> bool:
+    parts = path.parts
+    return any(len(item.parts) > len(parts) and item.parts[:len(parts)] == parts for item in failed)
+
+
+def _cleanup_needs_manual_walk(wt: Path) -> bool:
+    """True when `wt` has links, read-only files, hard links, or unreadable entries Git shouldn't walk cold."""
+    pending = [wt]
+    while pending:
+        path = pending.pop()
+        try:
+            info = path.lstat()
+            if _is_link_or_reparse(path):
+                return True
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(path.iterdir())
+            elif info.st_nlink != 1 or not stat.S_ISREG(info.st_mode) or not (info.st_mode & stat.S_IWRITE):
+                return True
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+    return False
+
+
+def _cleanup_tree(wt: Path) -> bool:
+    """Remove entries bottom-up without following links or hard links. Returns True when nothing failed."""
+    pending = [(wt, False)]
+    failed: list[Path] = []
+    while pending:
+        path, visited = pending.pop()
+        try:
+            info = path.lstat()
+            if _is_link_or_reparse(path):
+                if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_DIRECTORY:
+                    os.rmdir(path)  # Windows directory reparse point, including a junction.
+                else:
+                    os.unlink(path)
+            elif stat.S_ISDIR(info.st_mode):
+                if visited:
+                    if _cleanup_has_failed_child(path, failed):
+                        continue
+                    os.rmdir(path)
+                else:
+                    children = list(path.iterdir())
+                    pending.append((path, True))
+                    pending.extend((child, False) for child in children)
+            elif info.st_nlink != 1:
+                raise OSError("hard-linked file left in place")
+            else:
+                if stat.S_ISREG(info.st_mode) and not (info.st_mode & stat.S_IWRITE):
+                    os.chmod(path, info.st_mode | stat.S_IWRITE)
+                os.unlink(path)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if not (visited and _cleanup_has_failed_child(path, failed)):
+                _cleanup_remaining(path, exc)
+            failed.append(path)
+    return not failed
+
+
+def _same_worktree_path(a: str | Path, b: str | Path) -> bool:
+    """Compare worktree paths resolving ancestor directories (e.g. /tmp -> /private/tmp, 8.3 names)
+    without following a symlink or junction at the worktree leaf itself."""
+    pa, pb = Path(a), Path(b)
+    return _same_path(pa.parent, pb.parent) and os.path.normcase(pa.name) == os.path.normcase(pb.name)
+
+
+def _unregister_worktree(repo: Path, wt: Path) -> None:
+    """Remove only `wt`'s own `.git/worktrees/<id>` entry, leaving all other registrations untouched."""
+    try:
+        common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=True).strip())
+        worktrees_dir = common / "worktrees"
+        if _is_link_or_reparse(common) or _is_link_or_reparse(worktrees_dir) or not worktrees_dir.is_dir():
+            return
+        entries = list(worktrees_dir.iterdir())
+    except (OSError, RuntimeError) as exc:
+        _cleanup_remaining(wt, exc)
+        return
+    matches: list[Path] = []
+    for adm in entries:
+        try:
+            if _is_link_or_reparse(adm) or not adm.is_dir() or not _cleanup_path_gone(adm / "locked"):
+                continue
+            gitdir_file = adm / "gitdir"
+            if _is_link_or_reparse(gitdir_file) or not gitdir_file.is_file():
+                continue
+            lines = gitdir_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            if not lines or not lines[0].strip():
+                continue
+            raw = Path(lines[0].strip())
+            target = raw if raw.is_absolute() else (adm / raw)
+            if target.name == ".git" and _same_worktree_path(target.parent, wt):
+                matches.append(adm)
+        except OSError:
+            continue
+    if len(matches) == 1:
+        _cleanup_tree(matches[0])
+
+
+def _worktree_registration(repo: Path, wt: Path) -> list[str] | None:
+    listing = git(repo, "worktree", "list", "--porcelain", "-z", check=True)
+    for record in listing.split("\0\0"):
+        path, *details = record.split("\0")
+        if path.startswith("worktree ") and _same_worktree_path(path[9:], wt):
+            return details
+    return None
+
+
 def _cmd_cleanup(args, config, scope):
     run_dir = Path(args.dir).resolve()
     repo = repo_root(Path(args.workspace).resolve() if getattr(args, "workspace", None) else Path.cwd())
     slug = run_slug(run_dir)
     root = repo / ".council" / "worktrees"
+    if _is_link_or_reparse(root.parent) or _is_link_or_reparse(root):
+        print(f"refusing: {root} traverses a symlink or reparse point", file=sys.stderr)
+        return 2
     raw_task_id = getattr(args, "task_id", None)
     task_id = clean_slug(raw_task_id) if raw_task_id else None
     member_arg = getattr(args, "member", None)
@@ -4601,15 +4754,31 @@ def _cmd_cleanup(args, config, scope):
         if blocked:
             raise ChairError(f"Nothing removed: {blocked} are running or need `chair reconcile`.")
 
+    leftovers = False
     for unit in units:
         wt = root / f"{slug}-{unit}"
         branch = f"council/{slug}-{unit}"
-        if not under(wt, root):
+        if _is_link_or_reparse(wt):
+            print(f"refusing: {wt} is a symlink or reparse point", file=sys.stderr)
+            return 2
+        if unit != clean_slug(unit) or unit.endswith(".") or wt.parent != root or not under(wt, root):
             print(f"refusing: {wt} is not under {root}", file=sys.stderr)
             return 2
-        if wt.exists():
-            ok, status = git_ok(wt, "status", "--porcelain")
-            head_ok, head = git_ok(wt, "rev-parse", "HEAD")
+        present = not _cleanup_path_gone(wt)
+        branch_exists = bool(git(repo, "branch", "--list", branch).strip())
+        try:
+            registration = _worktree_registration(repo, wt) if present or branch_exists else None
+        except (OSError, RuntimeError) as exc:
+            _cleanup_remaining(wt, exc)
+            leftovers |= present
+            continue
+        valid_git = False
+        if registration is not None and present:
+            gitfile = wt / ".git"
+            has_gitfile = not _is_link_or_reparse(gitfile) and os.path.isfile(gitfile)
+            ok, status = git_ok(wt, "status", "--porcelain") if has_gitfile else (False, "")
+            valid_git = ok
+            head_ok, head = git_ok(wt, "rev-parse", "HEAD") if has_gitfile else (False, "")
             tip_ok, tip = git_ok(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
             protected = tip_ok and tip.strip() == head.strip() or (
                 head_ok and git_ok(repo, "merge-base", "--is-ancestor", head.strip(), "HEAD")[0])
@@ -4619,16 +4788,57 @@ def _cmd_cleanup(args, config, scope):
             if reason and not args.discard:
                 print(f"kept {wt}: {reason} (pass --discard to remove it anyway)")
                 continue
-            git(repo, "worktree", "remove", "--force", str(wt), check=True)
-            print(f"removed worktree {wt}")
-        if git(repo, "branch", "--list", branch).strip():
+        cleaned = False
+        if registration is not None:
+            if any(field == "locked" or field.startswith("locked ") for field in registration):
+                _cleanup_remaining(wt, RuntimeError("worktree is locked"))
+                leftovers = True
+                continue
+            # Git's recursive deleter can modify read-only hard-linked files, follow directory
+            # reparse points, or fail validation when `.git` is missing/malformed. Delete with
+            # the guarded walker instead and unregister only `wt`'s own `.git/worktrees/<id>`.
+            if present and (not valid_git or _cleanup_needs_manual_walk(wt)):
+                _cleanup_tree(wt)
+                cleaned = True
+                if _cleanup_path_gone(wt / ".git"):
+                    _unregister_worktree(repo, wt)
+                try:
+                    still_registered = _worktree_registration(repo, wt) is not None
+                except (OSError, RuntimeError) as list_error:
+                    _cleanup_remaining(wt, list_error)
+                    still_registered = True
+                if still_registered:
+                    leftovers = True
+                    continue
+                if _cleanup_path_gone(wt):
+                    print(f"removed worktree {wt}")
+            else:
+                try:
+                    git(repo, "worktree", "remove", "--force", str(wt), check=True)
+                except (OSError, RuntimeError) as exc:
+                    try:
+                        still_registered = _worktree_registration(repo, wt) is not None
+                    except (OSError, RuntimeError) as list_error:
+                        _cleanup_remaining(wt, list_error)
+                        still_registered = True
+                    if still_registered:
+                        _cleanup_remaining(wt, exc)
+                        leftovers |= not _cleanup_path_gone(wt)
+                        continue
+                else:
+                    print(f"removed worktree {wt}")
+        if not cleaned and not _cleanup_path_gone(wt) and _cleanup_tree(wt) and _cleanup_path_gone(wt):
+            print(f"removed leftover folder {wt}")
+        gone = _cleanup_path_gone(wt)
+        leftovers |= not gone
+        if branch_exists:
             merged = git_ok(repo, "merge-base", "--is-ancestor", branch, "HEAD")[0]
             if merged or args.discard:
                 git(repo, "branch", "-D", branch, check=True)
                 print(f"deleted branch {branch}" + ("" if merged else " (unmerged, discarded)"))
             else:
                 print(f"kept {branch}: not merged into HEAD (pass --discard to delete it)")
-        if ledger and not wt.exists():
+        if ledger and gone:
             # Recorded at once, so a deliberately removed worktree never needs reconciliation later.
             # Operations and authors stay on record.
             for old in ledger["ops"]:
@@ -4636,11 +4846,12 @@ def _cmd_cleanup(args, config, scope):
                     old["removed"] = {"epoch": ledger["epoch"], "at": _timestamp()}
             ledger["worktrees"] = [p for p in ledger.get("worktrees", []) if not _same_path(p, wt)]
             save_ledger(ledger_dir, ledger)
-    git(repo, "worktree", "prune")
     if ledger:
-        checkpoint(ledger_dir, ledger, next_action="cleanup done; continue with the next step")
+        next_action = ("address remaining worktree paths and retry cleanup" if leftovers else
+                       "cleanup done; continue with the next step")
+        checkpoint(ledger_dir, ledger, next_action=next_action)
         save_ledger(ledger_dir, ledger)
-    return 0
+    return int(leftovers)
 
 
 def build_parser() -> argparse.ArgumentParser:
