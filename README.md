@@ -132,23 +132,43 @@ Models can share an account or group quota. Antigravity's Claude and GPT group i
 
 ## Chair Failover (opt-in)
 
-A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility.
+A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility. When the council skill runs a consult, task or review, it initializes this ledger right after creating the run folder and before dispatching anything.
+
+### Hand a run to Pi
+
+Pi (`pi`) is an opt-in, **chair-only** host. It is billed through OpenRouter, never works, reviews or authors, and `chair launch pi` starts it with only the restricted, typed Council tools (no shell, other extensions, skills or MCP). Enable it first: set `chair_hosts.pi.enabled` (and a strong `model`) in `~/.council/council.config.json`. A user can also hand a run to a cloud member (`--to codex`) the same way.
+
+Prerequisites: a runnable `pi` executable installed outside this checkout (on `PATH`), OpenRouter access configured for it, and an explicit model in `chair_hosts.pi.model` such as `openrouter/<provider>/<model>`.
+
+This example assumes you have explicitly agreed to a fixed one-vote policy (`--votes 1`) before initialization; omit `--votes` to keep the default of every enabled non-chair member. Open PowerShell in the main checkout of this repository, then run:
 
 ```powershell
-$council = "$HOME/.council/app/scripts/council.py"
-$run = ".council/runs/20260101-1200-example"
-python $council chair init --dir $run --chairman claude --votes 1
-python $council consult --member codex --brief $run/brief.md --chairman claude --epoch 1
-python $council chair report --member claude --reason low-headroom
-python $council chair status --dir $run                       # ranked successors and the next command
-python $council chair offer --dir $run --chairman claude --epoch 1 --to codex --user-confirmed
-# In a new Codex terminal, in the same checkout:
-python $council chair accept --dir $run --chairman codex --epoch 1 --user-confirmed
+$ErrorActionPreference = "Stop"
+$run = Join-Path (Get-Location).ProviderPath (".council/runs/" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-pi-handoff")
+New-Item -ItemType Directory -Path $run | Out-Null   # fails if the folder already exists
+[System.IO.File]::WriteAllText((Join-Path $run "brief.md"), "Goal and constraints for this run.`n")
+python scripts/council.py chair init --dir $run --chairman claude --votes 1
+python scripts/council.py consult --member codex --brief "$run/brief.md" --chairman claude --epoch 1
+python scripts/council.py chair report --member claude --reason low-headroom
+python scripts/council.py chair status --dir $run
+# You, from a neutral terminal in the same checkout (not inside Pi or the outgoing chair's session):
+python scripts/council.py chair takeover --dir $run --chairman claude --epoch 1 --to pi --user-confirmed
+python scripts/council.py chair launch pi
 ```
 
-- Once initialized, `consult`, `ask`, `review`, `task`, `gate` and `cleanup` on that run require `--chairman` and `--epoch`. Stale requests, and all new work while an offer is pending, are refused. Folders without a ledger behave as before.
-- If the old session is gone, run `offer` and `accept` from any terminal. `accept` may ask for `--workers-stopped` (an operation did not finish) or `--accept-drift` (Git changed since the last checkpoint). Unfinished writes need `chair reconcile` before further writes or cleanup.
-- A step refused or stopped by an expired login is recorded as a blocked step (`chair status` shows it with the login command). After logging in, `chair resume --block <id>` re-checks the login and the step's inputs and prints a `chair dispatch --block <id>` command that replays the stored dispatch and claims the step once; a new chair, or a dispatch that stopped without finishing, gets a reissue from `chair resume`. `--acknowledge "<note>"` covers a CLI that cannot confirm the login, and `--supersede "<note>"` drops a step whose inputs changed. A task that failed on an expired login needs `chair reconcile` first, since it may have written.
+`$run` is a fresh absolute path under the current checkout, so `New-Item`, `WriteAllText` and Council all resolve the same folder even if PowerShell's location and the process working directory differ. `chair status` lists ranked successors and the next command. Transfer confirmation is yours: `--user-confirmed` records your approval, so the chair does not pass it for you. `takeover` is `offer` plus `accept` under one lock (`--chairman` is the outgoing chair and `--epoch` the current one). In Pi, tell the chair to run `chair status` before acting under epoch 2. To keep the two-step flow, use `chair offer --dir $run --chairman claude --epoch 1 --to pi --user-confirmed`, then `chair accept --dir $run --chairman pi --epoch 1 --offer <offer-id> --user-confirmed`; the offer ID comes from `chair offer` or `chair status`, and `--epoch` is the old epoch recorded when the offer was made.
+
+### When work can proceed after a handoff
+
+- **Workers still running.** A running operation no longer blocks a transfer. A live worker is *adopted*: its task finishes in its original epoch, reports `SUPERSEDED`, and keeps its worktree without staging or publishing anything or leaving an approval. Meanwhile the new chair can run `chair status`, `checkpoint`, `ask` and `consult`, and a new `task` on a disjoint worktree and inputs **with a distinct brief** (chair dispatch requirements). The CLI's brief-hash check skips live adopted operations, so a duplicate brief could start elsewhere while the adopted worker runs; once that task stops and awaits reconciliation, the same brief is refused. Reconcile the original operation before retrying the same brief. `review`, `gate`, `cleanup`, `task --continue` for an adopted task, and anything touching its worktree are refused until each adopted operation finishes and is reconciled with `chair reconcile`.
+- **Not live.** If the old session died, operations that were still marked running are *interrupted*: confirm no worker or test process remains, then pass `--workers-stopped` to `takeover`/`accept`. If `chair status` reports drift, inspect the changes in the main checkout and in the recorded non-draining worktrees, and pass `--accept-drift` only once they have settled. Changes inside a live draining task worktree do not count as drift.
+- **Review.** After reconciliation, request fresh reviews from the eligible reviewers; earlier verdicts and approvals are void. Optional headless chair review ends at the transfer. A transfer never changes the quorum: if the recorded votes or required reviewers cannot be met by the remaining eligible members, the gate pauses until they can (or you accept a new run with a different policy).
+
+### Reference
+
+- Once initialized, the work commands (`consult`, `ask`, `review`, `task`, `gate`, `cleanup`) and ownership-checked chair actions require `--chairman` and `--epoch`; `init` takes only `--chairman`, and `status`, `candidates`, `report` and `launch` have their own arguments. Stale requests, and all new work while an offer is pending, are refused. `check` and folders without a ledger behave as before.
+- If the old session is gone, run `takeover` (or `offer` then `accept`) from any terminal. Unfinished writes need `chair reconcile` before further writes or cleanup.
+- A step refused or stopped by an expired login is recorded as a blocked step (`chair status` shows it with the login command). After logging in, `chair resume --dir $run --chairman <chair> --epoch <N> --block <id>` re-checks the login and the step's inputs and prints a `chair dispatch --dir $run --block <id> --chairman <chair> --epoch <N>` command that replays the stored dispatch and claims the step once; a new chair, or a dispatch that stopped without finishing, gets a reissue from `chair resume`. `--acknowledge "<note>"` covers a CLI that cannot confirm the login, and `--supersede "<note>"` drops a step whose inputs changed. A task that failed on an expired login needs `chair reconcile` first, since it may have written.
 - Former chairs and task authors cannot review or satisfy the gate. The vote count and required reviewers fixed in the ledger do not drop; the gate pauses if they cannot be met. A transfer voids earlier verdicts and `approved.json` (the commit hook checks run, epoch, checkout and worktree). Stale or unavailable optional reviews do not block a fresh quorum, except where the enforced commit gate requires every eligible reviewer.
 - A ledger belongs to its main checkout: only that checkout and the exact task worktrees it recorded can be reviewed, gated or approved, and an outside run folder with the same name is refused. `cleanup` records removed worktrees so they never need reconciliation later.
 - Limitations: the ledger guards against mistakes, not a determined local user (the epoch is not a secret and files can be deleted from a shell). Liveness covers `council.py` processes, not worker CLIs that outlive them, hence the explicit confirmation. Git drift detection ignores ignored files. A run and its worktrees cannot be moved to another checkout.
@@ -167,9 +187,9 @@ Every `task` runs on a dedicated branch `council/<run>-[<step>-]<worker>` inside
 ## Review & Fail-Closed Gate Policy
 
 - `ollama` is a **non-voting delegate** and never participates in `gate` verdicts.
-- The active `--chairman` and any cloud `--author` of a task worktree are excluded from headless self-review:
-  - **Cloud-authored worktree**: cross-reviewed by the remaining voting council member + Chairman.
-  - **Ollama or Chairman work**: reviewed by both voting council members (with `--require` available for 1-reviewer sign-off on small <50-line Ollama tasks when `.council/enforce-commit-gate` is off).
+- Reviewers are derived, not fixed. For a ledgered run, `chair status --dir <dir> --json` shows the recorded votes, required reviewers, chair history and authors (plain `chair status` lists hypothetical successors, not the current chair's reviewers). Eligible reviewers are the enabled roster minus chair history and authors; a headless chair vote counts only when the run opted in (`init --chair-review`) and the worktree qualifies.
+  - The vote count fixed at `chair init` does not change. A one-vote policy must be agreed explicitly before `init --votes 1`, and still honors required reviewers and the enforced commit gate.
+  - The standalone `gate --require` shortcut for 1-reviewer sign-off on small <50-line Ollama tasks (when `.council/enforce-commit-gate` is off) applies only to unledgered runs.
 - Any `reject` → **REJECT**; any `revise`, `unparseable`, `unavailable`, stale diff fingerprint, or missing required reviewer → **REVISE** (and withdraws any prior `.council/approved.json`); `pass` with a `blocker` or `major` finding is downgraded to `revise`.
 
 ## Shared Project Context (`AGENTS.md`) & Policy Hook
