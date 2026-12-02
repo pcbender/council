@@ -122,7 +122,8 @@ class ChairHostUnitTest(unittest.TestCase):
             self.assertFalse(default["chair_hosts"]["pi"]["enabled"])
             path.write_text(json.dumps({"chair_hosts": {"pi": {"enabled": True, "executable": "pi.cmd"}}}))
             merged = REAL_LOAD_CONFIG(home)
-            self.assertEqual(merged["chair_hosts"]["pi"], {"enabled": True, "executable": "pi.cmd"})
+            self.assertEqual(merged["chair_hosts"]["pi"], {"enabled": True, "executable": "pi.cmd",
+                                                           "model": None, "thinking": None})
             self.assertEqual(set(merged["members"]), set(council.CLOUD_MEMBERS))
             for bad in ([], "pi", 1, None):
                 with self.subTest(chair_hosts=bad):
@@ -265,6 +266,20 @@ class ChairContinuityTest(unittest.TestCase):
     def hand_to_pi(self):
         self.ok(*self.chair("offer", *self.own("gemini", 1), "--to", "pi", "--user-confirmed"))
         return self.chair("accept", *self.own("pi", 1), "--offer", self.ledger()["offer"]["id"], "--user-confirmed")
+
+    def test_transfers_refuse_inside_a_pi_session(self):
+        self.dead_gemini_chair()
+        before = self.ledger()
+        with patch.dict(os.environ, {"PI_CODING_AGENT": "true"}):
+            for argv in (self.chair("offer", *self.own("gemini", 1), "--to", "pi", "--user-confirmed"),
+                         self.chair("accept", *self.own("pi", 1), "--offer", "x", "--user-confirmed"),
+                         self.chair("cancel", *self.own("gemini", 1), "--user-confirmed"),
+                         self.chair("takeover", *self.own("gemini", 1), "--to", "codex", "--user-confirmed")):
+                with self.subTest(action=argv[1]):
+                    self.refused("own terminal", *argv)
+            self.assertEqual(self.ledger(), before)
+            self.ok(*self.chair("status"))
+        self.ok(*self.chair("offer", *self.own("gemini", 1), "--to", "pi", "--user-confirmed"))
 
     # -- the drill ---------------------------------------------------------
     def test_quota_dead_gemini_chair_hands_to_pi_from_neutral_terminal(self):

@@ -36,7 +36,8 @@ RELEASE_REPO = "pcbender/council"
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
 RELEASE_FILES = ("README.md", "SKILL.md", "VERSION", "council.config.json",
-                 "scripts/council.py", "scripts/council_install.py", "scripts/policy_gate.py")
+                 "scripts/council.py", "scripts/council_install.py", "scripts/policy_gate.py",
+                 "scripts/pi_chair_tools.py", "scripts/pi_chair_assets.py")
 QUOTA_FILES = ("scripts/council_quota.py", "scripts/council_quota_probes.py")
 MAX_RELEASE_SIZE = 4 * 1024 * 1024
 
