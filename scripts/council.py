@@ -165,7 +165,11 @@ def worker_temp(wt: Path):
 # ---------------------------------------------------------------------------
 # Config & Chairman / Tier resolution
 # ---------------------------------------------------------------------------
-CLOUD_MEMBERS = ("codex", "gemini", "claude")
+CLOUD_MEMBERS = ("codex", "gemini", "claude")  # voting cloud members with adapters
+# Who may hold the chair. A host-only chair (pi) never votes, reviews or runs dispatched work;
+# it only owns a ledgered run, so the run survives when every subscription chair is out of quota.
+CHAIR_HOSTS = ("codex", "gemini", "claude", "pi")
+HOST_ONLY_CHAIRS = tuple(n for n in CHAIR_HOSTS if n not in CLOUD_MEMBERS)
 TIERS = ("fast", "standard", "deep")
 
 DEFAULT_CONFIG = {
@@ -216,6 +220,10 @@ DEFAULT_CONFIG = {
             "role": "Local implementation worker: execute bounded file edits and iterate against tests.",
         }
     },
+    # Chair-only hosts: may take over a ledgered run, never vote, review or run work.
+    "chair_hosts": {
+        "pi": {"enabled": False, "executable": "pi"},
+    },
 }
 
 
@@ -243,9 +251,15 @@ def load_config(home: Path | None = None) -> dict:
         try:
             user = json.loads(path.read_text(encoding="utf-8-sig"))
             if not isinstance(user, dict) or any(
-                user.get(name) is not None and not isinstance(user[name], dict) for name in ("members", "delegates")
-            ):
-                raise ValueError("configuration, members and delegates must be objects")
+                user.get(name) is not None and not isinstance(user[name], dict)
+                for name in ("members", "delegates")
+            ) or ("chair_hosts" in user and not isinstance(user["chair_hosts"], dict)):
+                raise ValueError("configuration, members, delegates and chair_hosts must be objects")
+            misplaced = sorted(n for group in ("members", "delegates") for n in (user.get(group) or {})
+                               if isinstance(n, str) and n.strip().lower() in HOST_ONLY_CHAIRS)
+            if misplaced:
+                raise ValueError(f"{', '.join(misplaced)} is a chair host only; configure it under "
+                                 "chair_hosts, not members or delegates")
         except ValueError as exc:
             raise ValueError(f"Invalid Council configuration in {path}: {exc}") from exc
         for scalar in ("timeout_seconds", "quota_cooldown_seconds"):
@@ -253,6 +267,7 @@ def load_config(home: Path | None = None) -> dict:
                 config[scalar] = user[scalar]
         _merge_actor_group(config["members"], user.get("members") or {})
         _merge_actor_group(config["delegates"], user.get("delegates") or {})
+        _merge_actor_group(config["chair_hosts"], user.get("chair_hosts") or {})
     return config
 
 
@@ -264,7 +279,7 @@ def detect_chairman(env: dict[str, str] | None = None) -> str | None:
     explicit = environ.get("COUNCIL_CHAIRMAN", "").strip().lower()
     if explicit:
         explicit = CHAIRMAN_ALIASES.get(explicit, explicit)
-        if explicit in CLOUD_MEMBERS:
+        if explicit in CHAIR_HOSTS:
             return explicit
     if environ.get("CLAUDECODE") == "1" or "CLAUDE_CODE_ENTRYPOINT" in environ:
         return "claude"
@@ -272,6 +287,10 @@ def detect_chairman(env: dict[str, str] | None = None) -> str | None:
         return "codex"
     if any(k.startswith("ANTIGRAVITY_") for k in environ):
         return "gemini"
+    # Last: pi exports AI_AGENT=pi (and PI_CODING_AGENT) to its child shells, so a claude, codex
+    # or gemini session started from a pi shell inherits them and must still win above.
+    if environ.get("AI_AGENT", "").strip().lower() == "pi":
+        return "pi"
     return None
 
 
@@ -281,9 +300,18 @@ def resolve_chairman(value: str | None, env: dict[str, str] | None = None) -> st
     norm = CHAIRMAN_ALIASES.get(value.strip().lower(), value.strip().lower())
     if norm == "auto":
         return detect_chairman(env)
-    if norm not in CLOUD_MEMBERS:
-        raise ValueError(f"Unknown chairman '{value}' (expected claude, codex, gemini, or auto).")
+    if norm not in CHAIR_HOSTS:
+        raise ValueError(f"Unknown chairman '{value}' (expected claude, codex, gemini, pi, or auto).")
     return norm
+
+
+def host_only_refusal(names, what: str) -> str:
+    """Text refusing a chair-only host (pi) where a voting member or worker is needed, else ''."""
+    hosts = sorted({n for n in names if n in HOST_ONLY_CHAIRS})
+    if not hosts:
+        return ""
+    return (f"{what} cannot name {', '.join(hosts)}: a chair host only. It may hold the chair of a "
+            f"ledgered run but never votes, reviews or runs work; use {', '.join(CLOUD_MEMBERS)}.")
 
 
 def resolve_tier(cfg: dict, tier: str | None = None, model: str | None = None,
@@ -365,7 +393,7 @@ def _read_state_unlocked(path: Path) -> dict:
                 "history": data.get("history") if isinstance(data.get("history"), list) else [],
                 "cooldowns": data.get("cooldowns") if isinstance(data.get("cooldowns"), dict) else {},
                 "auth": {k: _auth_record(v) for k, v in auth.items()
-                         if k in CLOUD_MEMBERS and _auth_record_valid(v)},
+                         if k in CHAIR_HOSTS and _auth_record_valid(v)},
             }
     except (OSError, ValueError):
         pass
@@ -588,7 +616,9 @@ def clear_cooldown(target: str) -> None:
     with contextlib.suppress(OSError, TimeoutError), _file_lock(path.with_suffix(".lock")):
         state = _read_state_unlocked(path)
         # Every member gets a watermark, so no rejection that began before the clear can land after it.
-        targets = list(CLOUD_MEMBERS) if target == "all" else [target]
+        # A chair-only host gets a watermark only once something was recorded for it.
+        targets = ([*CLOUD_MEMBERS, *(h for h in HOST_ONLY_CHAIRS if h in state["auth"] or h in state["cooldowns"])]
+                   if target == "all" else [target])
         if target == "all":
             state["cooldowns"] = {}
         else:
@@ -596,7 +626,7 @@ def clear_cooldown(target: str) -> None:
         # The user vouches for a fresh login. Record it as positive evidence (not a deletion) so an
         # older in-flight rejection of the previous login cannot restore the block afterwards.
         for member in targets:
-            if member in CLOUD_MEMBERS:
+            if member in CHAIR_HOSTS:
                 _note_auth_unlocked(state, auth_evidence(member, "user vouched", "user_vouched"))
         _write_state_unlocked(path, state)
 
@@ -669,6 +699,8 @@ def looks_like_auth(text: str) -> bool:
 
 
 def _login_instruction(member: str) -> str:
+    if member not in LOGIN_COMMANDS:  # a chair-only host: Council never reads or manages its credentials
+        return f"Fix the {member} login or provider key on the host (outside Council)."
     interactive = " interactively" if member == "gemini" else ""
     return f"Run `{LOGIN_COMMANDS[member]}`{interactive} on the host."
 
@@ -700,6 +732,21 @@ SANDBOX_BYPASS = ("danger-full-access", "--dangerously-bypass-approvals-and-sand
                   "--dangerously-skip-permissions", "--yolo", "bypasspermissions")
 
 
+def resolve_executable(exe: str) -> str | None:
+    """Locate a CLI without running it (PATH, a .ps1 shim's .cmd sibling, or a file path)."""
+    resolved = shutil.which(exe)
+    if not resolved and os.name == "nt" and exe.lower().endswith(".ps1"):
+        alt = exe[:-4] + ".cmd"
+        resolved = shutil.which(alt) or (alt if Path(alt).is_file() else None)
+    if not resolved and Path(exe).is_file():
+        resolved = str(Path(exe).resolve())
+    if resolved and os.name == "nt" and resolved.lower().endswith(".ps1"):
+        cmd_sibling = Path(resolved).with_suffix(".cmd")
+        if cmd_sibling.is_file():
+            return str(cmd_sibling)
+    return resolved or None
+
+
 class Adapter:
     name = ""
     label = ""
@@ -712,18 +759,9 @@ class Adapter:
             if any(flag in str(arg).lower() for flag in SANDBOX_BYPASS):
                 raise MemberUnavailable(f"extra_args contains a sandbox bypass ({arg}); refused.")
         exe = self.cfg.get("executable") or self.name
-        resolved = shutil.which(exe)
-        if not resolved and os.name == "nt" and exe.lower().endswith(".ps1"):
-            alt = exe[:-4] + ".cmd"
-            resolved = shutil.which(alt) or (alt if Path(alt).is_file() else None)
-        if not resolved and Path(exe).is_file():
-            resolved = str(Path(exe).resolve())
+        resolved = resolve_executable(exe)
         if not resolved:
             raise MemberUnavailable(f"{self.label} not found on PATH: {exe}")
-        if os.name == "nt" and resolved.lower().endswith(".ps1"):
-            cmd_sibling = Path(resolved).with_suffix(".cmd")
-            if cmd_sibling.is_file():
-                return str(cmd_sibling)
         return resolved
 
     def check_auth(self) -> str:
@@ -2027,10 +2065,13 @@ def ledger_valid(data) -> bool:
         type(data.get("version")) is int and data["version"] == 1
         and all(isinstance(data.get(k), str) and data[k] for k in ("run_id", "checkout"))
         and type(data.get("epoch")) is int and data["epoch"] >= 1
-        and _strings(chairs) and chairs and set(chairs) <= set(CLOUD_MEMBERS) and data.get("chair") == chairs[-1]
+        and _strings(chairs) and chairs and set(chairs) <= set(CHAIR_HOSTS) and data.get("chair") == chairs[-1]
         and _strings(data.get("authors")) and _strings(data.get("worktrees", []))
         and isinstance(policy, dict) and type(policy.get("votes")) is int and policy["votes"] >= 1
         and _strings(policy.get("reviewers")) and type(policy.get("chair_review", False)) is bool
+        # A chair-only host can never be a required reviewer, nor the run's headless chair reviewer.
+        and not set(policy["reviewers"]) & set(HOST_ONLY_CHAIRS)
+        and not (policy.get("chair_review") and chairs[0] in HOST_ONLY_CHAIRS)
         and "offer" in data and (offer is None or (
             isinstance(offer, dict) and isinstance(offer.get("to"), str)
             and isinstance(offer.get("git", {}), dict) and _strings(offer.get("drift", []))))
@@ -2682,11 +2723,64 @@ def member_availability(name: str, cfg: dict, state: dict) -> dict:
     return dict(row, eligible=True)
 
 
+def host_executable(name: str, cfg: dict) -> str | None:
+    """Strict lookup for a chair host: only something `shutil.which` accepts as runnable (PATH or
+    an explicit path), never a bare existing file, so a misconfigured path can't make an unusable
+    host an eligible successor. Keeps the Windows .ps1 -> .cmd shim handling."""
+    exe = cfg.get("executable") or name
+    if not isinstance(exe, str) or not exe.strip():
+        return None
+    resolved = shutil.which(exe)
+    if not resolved and os.name == "nt" and exe.lower().endswith(".ps1"):
+        resolved = shutil.which(exe[:-4] + ".cmd")
+    if resolved and os.name == "nt" and resolved.lower().endswith(".ps1"):
+        resolved = shutil.which(str(Path(resolved).with_suffix(".cmd")))
+    if resolved and os.name == "nt" and not _windows_runnable(resolved):
+        return None  # older Windows Pythons let which() return an explicit path to any file
+    return resolved or None
+
+
+def _windows_runnable(path: str, pathext: str | None = None) -> bool:
+    """True when the file's extension is one Windows will execute (PATHEXT, else the default set)."""
+    raw = pathext if pathext is not None else os.environ.get("PATHEXT", "")
+    exts = {e.strip().lower() for e in (raw or ".COM;.EXE;.BAT;.CMD").split(";") if e.strip()}
+    return Path(path).suffix.lower() in exts
+
+
+def host_availability(name: str, cfg: dict, state: dict) -> dict:
+    """A chair-only host (pi) as a possible successor. Local evidence only: it locates the CLI but
+    never runs it or reads its credentials; cooldowns and auth blocks recorded for it still count
+    (`chair report --member pi`). The row never counts as a reviewer (see rank_candidates)."""
+    usage = usage_summary(name, state)
+    row = {"name": name, "eligible": False, "auth": "unknown", "quota": "unverified",
+           "last_success": 0.0, "reason": "", "host_only": True}
+    if not cfg.get("enabled"):
+        return dict(row, reason="disabled")
+    if not host_executable(name, cfg):
+        return dict(row, reason=f"{name} not found as an executable: {cfg.get('executable') or name}")
+    if block := auth_block(name, state):
+        # Council never checks pi's credentials, so auth stays "unknown"; the user-reported block
+        # still keeps it from being offered the chair.
+        return dict(row, auth_blocked=True, auth_since=block.get("since"), reason=auth_block_text(name, block))
+    if usage["cooldown_remaining_s"]:
+        return dict(row, reason=f"cooldown {usage['cooldown_remaining_s']}s ({usage['cooldown_reason']})")
+    return dict(row, eligible=True)
+
+
+def enabled_chair_hosts(config: dict) -> dict[str, dict]:
+    """Enabled chair-only hosts, by name. Unknown names and cloud members listed there are ignored."""
+    hosts = config.get("chair_hosts") or {}
+    return {n: hosts[n] for n in HOST_ONLY_CHAIRS if isinstance(hosts.get(n), dict) and hosts[n].get("enabled")}
+
+
 def probe_members(config: dict) -> dict[str, dict]:
-    """Local availability of every cloud member. Probes CLIs, so call it outside the ledger lock."""
+    """Local availability of every cloud member and enabled chair host. Probes CLIs, so call it
+    outside the ledger lock."""
     state = load_state()
-    return {n: member_availability(n, config["members"][n], state)
+    rows = {n: member_availability(n, config["members"][n], state)
             for n in CLOUD_MEMBERS if n in config["members"]}
+    rows.update({n: host_availability(n, cfg, state) for n, cfg in enabled_chair_hosts(config).items()})
+    return rows
 
 
 def successor_candidates(ledger: dict, config: dict) -> list[dict]:
@@ -2694,18 +2788,24 @@ def successor_candidates(ledger: dict, config: dict) -> list[dict]:
 
 
 def rank_candidates(ledger: dict, rows: dict[str, dict]) -> list[dict]:
-    """Every non-chair cloud member of this ledger record, best successor first."""
+    """Every non-chair member or chair host of this ledger record, best successor first. A
+    host-only row may succeed but is never counted among the reviewers a successor leaves."""
     votes, needed = ledger["policy"]["votes"], set(ledger["policy"]["reviewers"])
     out = []
     for name, row in rows.items():
         if name == ledger["chair"]:
             continue
         barred = {name, *ledger["chairs"], *ledger["authors"]}
-        reviewers = [n for n, r in rows.items() if r["eligible"] and n not in barred]
+        reviewers = [n for n, r in rows.items() if r["eligible"] and n not in barred
+                     and not r.get("host_only") and n not in HOST_ONLY_CHAIRS]
         out.append(dict(row, reviewers=reviewers,
                         meets_policy=len(reviewers) >= votes and needed <= set(reviewers)))
-    return sorted(out, key=lambda r: (not r["eligible"], -len(r["reviewers"]), -r["last_success"],
-                                      CLOUD_MEMBERS.index(r["name"])))
+    # A host-only chair (pi) is metered and meant as the fallback: it outranks a subscription
+    # member only when it is the one that keeps the review policy satisfiable.
+    return sorted(out, key=lambda r: (not r["eligible"], not r["meets_policy"],
+                                      bool(r.get("host_only") or r["name"] in HOST_ONLY_CHAIRS),
+                                      -len(r["reviewers"]), -r["last_success"],
+                                      CHAIR_HOSTS.index(r["name"])))
 
 
 def wait_reason(ledger: dict, candidates: list[dict]) -> str:
@@ -2933,7 +3033,7 @@ def cmd_chair(args, config) -> int:
 def _cmd_chair(args, config) -> int:
     action = args.action
     if action == "report":
-        if args.member not in config["members"]:
+        if args.member not in config["members"] and args.member not in HOST_ONLY_CHAIRS:
             raise ChairError(f"Unknown member: {args.member}")
         if args.minutes is not None and args.minutes <= 0:
             raise ChairError("--minutes must be positive.")
@@ -2963,18 +3063,23 @@ def _cmd_chair(args, config) -> int:
     if action == "init":
         chair = resolve_chairman(args.chairman)
         if chair is None:
-            raise ChairError("Name the active chair with --chairman claude|codex|gemini.")
+            raise ChairError("Name the active chair with --chairman claude|codex|gemini|pi.")
         if not (run_dir.is_dir() and run_dir.parent.name == "runs" and run_dir.parents[1].name == ".council"
                 and _same_path(repo_root(run_dir), run_dir.parents[2]) and main_checkout(run_dir) is None):
             raise ChairError("--dir must be an existing <checkout>/.council/runs/<id> folder in the main "
                              "checkout (not a linked worktree).")
         reviewers = sorted({m.strip() for m in (args.reviewers or "").split(",") if m.strip()})
+        given = {a.strip() for a in (args.author or "").split(",") if a.strip()}
+        for names, flag in ((reviewers, "--reviewers"), (given, "--author")):
+            if refusal := host_only_refusal(names, flag):
+                raise ChairError(refusal)
         if chair in reviewers:
             raise ChairError(f"--reviewers cannot name the chair ({chair}): its review stops counting once it "
                              "authors work, so the run could never pass. Use --chair-review to let it count "
                              "toward --votes instead.")
         chair_review = bool(getattr(args, "chair_review", False))
-        given = {a.strip() for a in (args.author or "").split(",") if a.strip()}
+        if chair_review and chair in HOST_ONLY_CHAIRS:
+            raise ChairError(f"--chair-review: {chair} is a chair host only and never reviews.")
         if chair_review and chair in given | _infer_task_authors(run_dir, None):
             raise ChairError(f"--chair-review: {chair} authored work in this run and cannot review it.")
         if chair_review and not (config["members"].get(chair) or {}).get("enabled"):
@@ -3066,7 +3171,8 @@ def _cmd_chair(args, config) -> int:
         for c in candidates:
             verdict = (f"eligible, reviewers left {c['reviewers'] or 'none'}" if c["eligible"]
                        else f"excluded: {c['reason']}")
-            print(f"candidate {c['name']}: {verdict} | auth {c['auth']}, quota {c['quota']}")
+            host = " [chair host only]" if c.get("host_only") else ""
+            print(f"candidate {c['name']}: {verdict} | auth {c['auth']}, quota {c['quota']}{host}")
         if report["wait"]:
             print(report["wait"])
         for command in report["next_commands"]:
@@ -3091,8 +3197,10 @@ def _cmd_chair(args, config) -> int:
             candidates = rank_candidates(ledger, rows)
             row = next((c for c in candidates if c["name"] == target), None)
             if row is None or not row["eligible"]:
-                raise ChairError(f"{target} is not an eligible successor: "
-                                 f"{row['reason'] if row else 'it is the chair or unknown'}")
+                why = (row["reason"] if row else
+                       f"chair_hosts.{target} is not enabled in council.config.json"
+                       if target in HOST_ONLY_CHAIRS and target != ledger["chair"] else "it is the chair or unknown")
+                raise ChairError(f"{target} is not an eligible successor: {why}")
         if action == "checkpoint":
             checkpoint(run_dir, ledger, args.phase, args.next_action)
             message = "checkpoint saved"
@@ -3161,7 +3269,7 @@ def add_chair_commands(sub) -> None:
         p = actions.add_parser(name, help=help_text, description=help_text, **kwargs)
         p.add_argument("--dir", required=True, help="run folder: <checkout>/.council/runs/<id>")
         if owner:
-            p.add_argument("--chairman", required=True, help="acting chair (claude, codex, gemini)")
+            p.add_argument("--chairman", required=True, help="acting chair (claude, codex, gemini, pi)")
             p.add_argument("--epoch", "--generation", dest="epoch", type=int, required=True,
                            help="expected current epoch (see status)")
         return p
@@ -3263,7 +3371,9 @@ def _quota_profiles(cfg: dict, snapshot: dict) -> tuple[dict, list]:
 
 
 def _enabled_reviewers(config: dict, excluded: set) -> list[str]:
-    return [name for name, cfg in config["members"].items() if cfg.get("enabled") and name not in excluded]
+    # Only voting cloud members can ever review; a chair-only host (pi) never votes, whatever the config says.
+    return [name for name, cfg in config["members"].items()
+            if cfg.get("enabled") and name not in excluded and name not in HOST_ONLY_CHAIRS]
 
 
 def _quota_assignment_rows(rows: list[dict], chairman: str | None, config: dict) -> list[dict]:
@@ -3514,6 +3624,17 @@ def cmd_check(args, config):
         row["dispatch_ready"] = row["status"] == "ready"
         row["profiles"], row["models"] = _quota_profiles(config["members"][row["name"]], row["quota"])
 
+    # Chair-only hosts: located, never run or probed (their quota and credentials are not ours).
+    host_rows = []
+    for name, host_cfg in enabled_chair_hosts(config).items():
+        avail, exe = host_availability(name, host_cfg, state), host_executable(name, host_cfg)
+        status = ("ready" if avail["eligible"] else "auth-expired" if avail["auth"] == "expired"
+                  else "cooldown" if avail["reason"].startswith("cooldown") else "NOT READY")
+        host_rows.append({"name": name, "role_kind": "chairman" if name == chairman else "chair-host",
+                          "status": status, "executable": exe,
+                          "detail": exe if avail["eligible"] else avail["reason"],
+                          "dispatch_ready": False, "usage": usage_summary(name, state, now)})
+
     delegate_rows = []
     ollama_cfg = (config.get("delegates") or {}).get("ollama") or {}
     if ollama_cfg:
@@ -3558,6 +3679,7 @@ def cmd_check(args, config):
             "voting_members": voting_peers,
             "members": member_rows,
             "delegates": delegate_rows,
+            "chair_hosts": host_rows,
             "assignments": _quota_assignment_rows(member_rows, chairman, config),
             "pywinpty": pywinpty_ok if os.name == "nt" else None,
         }
@@ -3585,6 +3707,9 @@ def cmd_check(args, config):
             u = r["usage"]
             stats = f" [5h:{u['runs_5h']} 24h:{u['runs_24h']}]" if r["status"] != "disabled" else ""
             print(f"{r['name']:8} {r['status']:10} [delegate] {r['detail']}{stats}")
+        for r in host_rows:
+            tag = " [chairman]" if r["role_kind"] == "chairman" else ""
+            print(f"{r['name']:8} {r['status']:10} {r['detail']} [chair host only; OpenRouter-billed]{tag}")
         if os.name == "nt":
             print("pywinpty  installed" if pywinpty_ok else
                   "pywinpty  MISSING  (pip install pywinpty; agy may print nothing without it)")
@@ -3594,7 +3719,8 @@ def cmd_check(args, config):
         if len(ready_peers) < 2 and not getattr(args, "json", False):
             print("Council needs two ready CLIs. Use --chairman to check a specific host.")
         return 0 if len(ready_peers) >= 2 else 1
-    chair_ready = any(r["role_kind"] == "chairman" and r["status"] in ("ready", "cooldown") for r in member_rows)
+    chair_ready = any(r["role_kind"] == "chairman" and r["status"] in ("ready", "cooldown")
+                      for r in (*member_rows, *host_rows))
     if not getattr(args, "json", False):
         if not chair_ready:
             print(f"Chairman {chairman} is unavailable.")
@@ -3666,6 +3792,9 @@ def _cmd_run(args, config, kind: str, scope):
     brief = Path(args.brief).resolve()
     out_dir = brief.parent
     workspace = Path(args.workspace).resolve() if args.workspace else Path.cwd()
+    if refusal := host_only_refusal([args.member], f"{kind} --member"):
+        print(refusal, file=sys.stderr)
+        return 2
     try:
         chairman = resolve_chairman(getattr(args, "chairman", None))
     except ValueError as exc:
@@ -3902,6 +4031,9 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
                (_infer_task_authors(out_dir, ws_arg) if chairman is not None else set()))
     req_arg = getattr(args, "require", None)
     requested = [m.strip() for m in (req_arg or "").split(",") if m.strip()]
+    for names, flag in ((requested, "--require"), (authors if raw_author else (), "--author")):
+        if refusal := host_only_refusal(names, flag):
+            raise ChairError(refusal)
     excluded = {chairman} if chairman else set()
     chair_ok, chair_refusal = None, ""
     if ledger:
@@ -3946,8 +4078,8 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
             member = path.name.removesuffix(".verdict.json")
             if member not in config["members"]:
                 continue
-        if member in excluded:
-            continue  # excluded chairman or task author can never satisfy the gate
+        if member in excluded or member in HOST_ONLY_CHAIRS:
+            continue  # excluded chairman, task author or chair-only host can never satisfy the gate
         if (not known_member or data.get("verdict") not in (*VERDICTS, "unparseable", "unavailable")
                 or not isinstance(data.get("fingerprint"), str)
                 or not isinstance(data.get("findings", []), list)
@@ -4321,6 +4453,9 @@ def cmd_task(args, config):
 
 
 def _cmd_task(args, config, scope):
+    if refusal := host_only_refusal([args.member], "task --member"):
+        print(refusal, file=sys.stderr)
+        return 2
     if args.member not in WRITE_MEMBERS:
         print(f"Write mode supports {', '.join(WRITE_MEMBERS)}, not {args.member}.", file=sys.stderr)
         return 2
@@ -4859,7 +4994,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     chk = sub.add_parser("check")
-    chk.add_argument("--chairman", help="active chairman CLI (claude, codex, gemini/agy, or auto)")
+    chk.add_argument("--chairman", help="active chairman CLI (claude, codex, gemini/agy, pi, or auto)")
     chk.add_argument("--json", action="store_true", help="output machine-readable status & usage JSON")
     chk.add_argument("--clear-cooldown", help="clear quota cooldown for a member or 'all'")
 
