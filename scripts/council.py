@@ -3907,9 +3907,6 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
     if ledger:
         if not set(requested) <= set(config["members"]):
             raise ChairError(f"--require names unknown members: {sorted(set(requested) - set(config['members']))}")
-        if ledger["chair"] in requested:
-            raise ChairError(f"--require cannot name the chair ({ledger['chair']}): its review stops counting once "
-                             "it authors work, so the run could never pass.")
         # Authors and required reviewers only accumulate, so they survive transfers. Merge authors
         # before checking --require, so naming the chair in both refuses instead of deadlocking.
         authors |= set(ledger["authors"]) | _infer_task_authors(out_dir, None)
@@ -3917,6 +3914,9 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
         if barred & set(requested):
             raise ChairError(f"--require {sorted(barred & set(requested))}: former chairs and authors can never "
                              "satisfy it; the run's fixed policy is unchanged.")
+        if ledger["chair"] in requested:
+            raise ChairError(f"--require cannot name the chair ({ledger['chair']}): its review stops counting once "
+                             "it authors work, so the run could never pass.")
         ledger["authors"] = sorted(authors)
         requested = sorted(set(ledger["policy"]["reviewers"]) | set(requested))
         ledger["policy"]["reviewers"] = requested
