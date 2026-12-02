@@ -101,8 +101,8 @@ class ReviewTimeoutTest(unittest.TestCase):
 
 class TaskModeTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        root = Path(self.tmp.name).resolve()
         self.old_env = {k: os.environ.get(k) for k in ("TEMP", "TMP", "TMPDIR", "COUNCIL_STATE_PATH")}
         (root / "elsewhere").mkdir()
         for k in ("TEMP", "TMP", "TMPDIR"):  # see the temp-folder guard in council.py
@@ -509,6 +509,7 @@ class TaskModeTest(unittest.TestCase):
         self.assertEqual(outside.read_text(), "keep")
         self.assertEqual(outside.stat().st_mode, original_mode)
         self.assertFalse(self.has_worktree_branch())
+        outside.chmod(stat.S_IREAD | stat.S_IWRITE)
 
     def test_cleanup_reports_undeletable_path_and_keeps_it_in_the_ledger(self):
         config = council.load_config()
