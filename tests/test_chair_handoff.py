@@ -152,7 +152,9 @@ class ChairHandoffTest(unittest.TestCase):
         return self.ok(*self.chair("offer", *self.own(chair, epoch), "--to", to, "--user-confirmed"))
 
     def accept(self, who="codex", epoch=1, *extra):
-        return self.chair("accept", *self.own(who, epoch), "--user-confirmed", *extra)
+        offer_id = (self.ledger()["offer"] or {}).get("id")
+        token = ("--offer", offer_id) if offer_id and "--offer" not in extra else ()
+        return self.chair("accept", *self.own(who, epoch), "--user-confirmed", *token, *extra)
 
     def ledger(self):
         return json.loads((self.run_dir / "chair.json").read_text(encoding="utf-8"))
@@ -638,6 +640,33 @@ class ChairHandoffTest(unittest.TestCase):
             self.ok(*self.printed(block))
         [record] = self.blocks()
         self.assertEqual(("resolved", ["chair resume"]), (record["status"], [r["how"] for r in record["released"]]))
+
+    def test_adopted_read_claim_stays_reserved_until_reconciled(self):
+        self.init()
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        block = self.blocks()[0]["id"]
+        successor = self.own("gemini", 2)
+        resume = self.chair("resume", *successor, "--block", block)
+
+        def interrupted(*args, **kwargs):
+            self.offer("gemini")
+            self.ok(*self.accept("gemini"))
+            self.refused("Adopted operations", *resume)
+            raise KeyboardInterrupt
+
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block))
+            with patch.object(council, "run_member", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+                self.cli(*self.printed(block))
+            [op] = self.status()["adopted"]
+            self.assertEqual((op["status"], op["live"]), ("superseded", False))
+            self.assertFalse(self.status()["blocked"][0]["needs_reissue"])
+            self.refused(op["id"], *resume)
+            self.ok(*self.chair("reconcile", *successor, "--op", op["id"], "--note", "inspected",
+                                "--workers-stopped"))
+            self.ok(*resume)
+            self.ok(*self.printed(block, "gemini", 2))
 
     def test_resumed_task_refuses_a_worktree_that_moves_before_launch(self):
         self.init("--votes", "1")
@@ -1176,18 +1205,155 @@ class ChairHandoffTest(unittest.TestCase):
         self.refused("already completed", *self.task("claude", "codex", 2))
         self.assertEqual((self.run_dir / "gemini.task.json").read_text(), record)
 
-    def test_live_operation_blocks_accept_and_old_chair_publishes_no_approval(self):
+    def test_live_review_is_adopted_and_does_not_publish(self):
         self.init()
 
-        def during(name, *args, **kwargs):
+        def during(name, prompt_file, workspace, out_dir, *args, **kwargs):
+            old_prefix = kwargs["unit"]
+            self.assertTrue((out_dir / f"{old_prefix}.staged.diff").is_file())
             self.offer()
-            self.refused("Still running", *self.accept("codex", 1, "--workers-stopped", "--accept-drift"))
-            return council.RunResult(member=name, ok=True, text="note", exit_code=0)
+            self.ok(*self.accept("codex", 1, "--workers-stopped"))
+            adopted = self.status()["adopted"][0]
+            self.assertTrue(adopted["live"])
+            self.refused(adopted["id"], *self.gate("codex", 2))
+            with patch.object(council, "run_member", side_effect=self.fake_member):
+                self.ok(*self.run_cmd("ask", name, "codex", 2))
+            return self.fake_member(name, prompt_file, workspace, out_dir, *args, **kwargs)
 
         with patch.object(council, "run_member", side_effect=during):
-            self.ok(*self.run_cmd("consult", "gemini"))
-        self.refused("pending", *self.gate())
-        self.ok(*self.accept("codex", 1, "--accept-drift"))
+            code, out = self.cli(*self.run_cmd("review", "gemini"))
+        self.assertEqual(code, 1, out)
+        review, ask = self.ledger()["ops"]
+        self.assertEqual((review["status"], ask["status"]), ("superseded", "done"))
+        self.assertNotEqual(review["private_artifacts"], ask["private_artifacts"])
+        self.assertEqual({Path(p).name for p in review["private_artifacts"]},
+                         {f"op-{review['id']}.prompt.md", f"op-{review['id']}.staged.diff"})
+        self.assertNotIn("staged diff", (self.run_dir / "gemini.prompt.md").read_text(encoding="utf-8"))
+        for artifact in (self.run_dir / "gemini.staged.diff", self.run_dir / "gemini.verdict.json",
+                         self.run_dir / "gate.json", self.repo / ".council" / "approved.json"):
+            self.assertFalse(artifact.exists(), artifact)
+        self.refused(review["id"], *self.gate("codex", 2))
+        self.ok(*self.chair("reconcile", *self.own("codex", 2), "--op", review["id"],
+                            "--note", "discarded private review", "--workers-stopped"))
+        self.assertEqual(self.status()["adopted"], [])
+
+    def test_cancel_reoffer_does_not_accept_a_delayed_offer(self):
+        self.init()
+        self.offer()
+        first = self.status()["offer"]["id"]
+        delayed = self.accept()
+        self.ok(*self.chair("cancel", *self.own(), "--user-confirmed"))
+        out = self.offer()
+        replacement = self.status()
+        token = replacement["offer"]["id"]
+        self.assertNotEqual(first, token)
+        self.assertIn(f"--offer {token}", out)
+        self.assertIn(f"--offer {token}", replacement["next_commands"][0])
+        self.refused("offer ID", *delayed)
+        self.refused("offer ID", *self.chair("accept", *self.own("codex"), "--user-confirmed"))
+        self.ok(*self.accept())
+
+    def test_legacy_offer_still_accepts_without_an_id(self):
+        self.init()
+        ledger = self.ledger()
+        ledger["offer"] = {"to": "codex", "git": ledger["progress"]["git"]}
+        council.save_ledger(self.run_dir, ledger)
+        self.assertNotIn("--offer", self.status()["next_commands"][0])
+        self.ok(*self.accept())
+        self.assertEqual(self.ledger()["epoch"], 2)
+
+    def test_publication_can_finish_before_accept_under_a_pending_offer(self):
+        self.init()
+
+        def during(name, prompt_file, workspace, *args, **kwargs):
+            result = self.fake_member(name, prompt_file, workspace, *args, **kwargs)
+            self.offer()
+            return result
+
+        with patch.object(council, "run_member", side_effect=during):
+            self.assertIn("DONE", self.ok(*self.task("gemini")))
+        op = self.ledger()["ops"][0]
+        before = council.ledger_view(self.run_dir / "chair.json")
+        wt = Path(op["workspace"])
+        self.assertIn("src/gemini.py", council.git(wt, "diff", "--cached", "--name-only"))
+        changed = wt / "after-publication.txt"
+        changed.write_text("settled worktree drift")
+        self.refused(str(wt), *self.accept())
+        changed.unlink()
+        self.ok(*self.accept())
+        after = council.ledger_view(self.run_dir / "chair.json")
+        self.assertEqual(council.ledger_tamper({"run": before}, {"run": after}), [])
+        self.assertEqual(self.status()["adopted"], [])
+        record = json.loads((self.run_dir / "gemini.task.json").read_text(encoding="utf-8"))
+        self.assertEqual((record["status"], record["epoch"]), ("DONE", 1))
+
+    def test_takeover_checks_confirmation_ownership_eligibility_workers_and_drift(self):
+        self.init()
+
+        def takeover(chair="claude", epoch=1, target="codex", *extra):
+            return self.chair("takeover", *self.own(chair, epoch), "--to", target, "--user-confirmed", *extra)
+
+        self.refused("user's confirmation", *takeover()[:-1])
+        self.refused("Stale", *takeover("gemini"))
+        self.refused("Stale", *takeover("claude", 2))
+        self.refused("not an eligible successor", *takeover("claude", 1, "claude"))
+        self.refused("not an eligible successor", *takeover("claude", 1, "pi"))
+        self.ok("chair", "report", "--member", "gemini", "--reason", "quota")
+        self.refused("not an eligible successor", *takeover("claude", 1, "gemini"))
+        self.offer()
+        offered = self.ledger()
+        self.refused("pending", *takeover())
+        self.assertEqual(self.ledger(), offered)
+        self.ok(*self.chair("cancel", *self.own(), "--user-confirmed"))
+        ledger = self.ledger()
+        dead = {"id": "stopped", "kind": "ask", "member": "gemini", "workspace": str(self.repo),
+                "brief": str(self.run_dir / "brief.md"), "brief_sha": "0" * 64,
+                "status": "running", "epoch": 1, "artifacts": []}
+        ledger["ops"].append(dead)
+        council.save_ledger(self.run_dir, ledger)
+        self.refused("--workers-stopped", *takeover())
+        self.offer()
+        self.refused("--workers-stopped", *self.accept())
+        self.ok(*self.chair("cancel", *self.own(), "--user-confirmed"))
+        (self.repo / "changed.txt").write_text("main checkout drift")
+        unchanged = self.ledger()
+        self.refused("--accept-drift", *takeover("claude", 1, "codex", "--workers-stopped"))
+        self.assertEqual(self.ledger(), unchanged)
+        self.ok(*takeover("claude", 1, "codex", "--workers-stopped", "--accept-drift"))
+        self.assertEqual(self.ledger()["ops"][0]["status"], "interrupted")
+        self.assertEqual(self.status()["adopted"], [])
+
+    def test_takeover_adopts_a_journaled_writer_before_worktree_creation(self):
+        self.init()
+        brief = self.run_dir / "brief.md"
+        owner = argparse.Namespace(chairman="claude", epoch=1)
+        with council.chair_operation(self.run_dir, owner, "ask", "gemini", self.repo,
+                                     brief, council._sha(brief.read_bytes())) as abandoned:
+            pass  # a wrapper stopped after journaling and never published a result
+
+        takeover = self.chair("takeover", *self.own(), "--to", "codex", "--user-confirmed")
+        real_git = council.git
+
+        def before_creation(repo, *argv, **kwargs):
+            if argv[:2] == ("worktree", "add"):
+                _, writer = self.ledger()["ops"]
+                self.assertFalse(Path(writer["workspace"]).exists())
+                self.refused("--workers-stopped", *takeover)
+                self.ok(*takeover, "--workers-stopped")
+                [adopted] = self.status()["adopted"]
+                self.assertEqual((adopted["id"], adopted["live"]), (writer["id"], True))
+                self.refused(writer["id"], "cleanup", "--dir", self.run_dir, *self.own("codex", 2))
+            return real_git(repo, *argv, **kwargs)
+
+        with patch.object(council, "git", side_effect=before_creation):
+            code, out = self.cli(*self.task("gemini"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("SUPERSEDED", out)
+        stopped, writer = self.ledger()["ops"]
+        self.assertEqual((stopped["id"], stopped["status"]), (abandoned["id"], "interrupted"))
+        self.assertEqual((writer["epoch"], writer["status"]), (1, "superseded"))
+        self.assertNotIn(writer["workspace"], self.ledger()["progress"]["git"])
+        self.assertFalse((self.run_dir / "gemini.task.json").exists())
 
     def test_git_drift_requires_acknowledgement(self):
         self.init()
@@ -1338,6 +1504,8 @@ class ChairHandoffTest(unittest.TestCase):
             "reviewers": lambda d: d["policy"].update(reviewers=[]),
             "chair only": lambda d: d.update(chair="codex"),
             "owner": lambda d: d.update(chair="codex", chairs=["claude", "codex"]),
+            "epoch without acceptance": lambda d: d.update(chair="codex", chairs=["claude", "codex"],
+                                                            epoch=2, offer=None),
             "votes": lambda d: d["policy"].update(votes=2),
             "chair review": lambda d: d["policy"].update(chair_review=True),
             "history": lambda d: d.update(ops=[]),
@@ -1404,6 +1572,7 @@ class ChairHandoffTest(unittest.TestCase):
                 code, out = self.cli(*self.task("gemini"), "--task-id", "two")
         self.assertEqual((code, seen), (1, [True]), out)
         self.assertIn("SUPERSEDED", out)
+        self.assertIn("ownership or vote count changed", out)
         wt = self.repo / ".council" / "worktrees" / "h1-two-gemini"
         staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=wt, check=True,
                                 capture_output=True, text=True).stdout

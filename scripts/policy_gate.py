@@ -1415,7 +1415,7 @@ def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, c
                 return "ask", "Changing the user's Council installation needs approval (Tier 2)."
         for i, word in enumerate(lowered):
             if base_name(word) == "council.py" and lowered[i + 1:i + 2] == ["chair"] \
-                    and lowered[i + 2:i + 3] in (["offer"], ["accept"], ["cancel"]):
+                    and lowered[i + 2:i + 3] in (["offer"], ["accept"], ["cancel"], ["takeover"]):
                 return "ask", "Transferring the council chair needs the user's confirmation (Tier 2)."
 
     path_words = words[1:] + [word.raw for word in lexed if re.match(r"^[A-Za-z]:\\", word.raw)]

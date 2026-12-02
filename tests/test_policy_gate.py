@@ -48,6 +48,11 @@ class PolicyGateTest(unittest.TestCase):
                                     "tool_input": {"file_path": path}})
         return hit[0] if hit else "allow"
 
+    def test_chair_takeover_asks_for_the_same_confirmation_as_other_transfers(self):
+        expected = self.shell("python scripts/council.py chair offer --user-confirmed")
+        self.assertEqual(expected[0], "ask")
+        self.assertEqual(self.shell("python scripts/council.py chair takeover --user-confirmed"), expected)
+
     def test_user_installation_is_governance_but_repo_run_notes_are_not(self):
         home = self.repo.parent / "home"
         with patch.object(Path, "home", return_value=home):
