@@ -84,9 +84,9 @@ Assign each task using live availability (`check --json`) and task fit:
 ## 3. Task mode (write execution)
 
 1. For each task (use `--task-id <step>` when a run has multiple sub-tasks), write `<dir>/task.md` (or `<dir>/task-<step>.md`) under ~20K chars containing:
-   - Goal, agreed plan context, and acceptance criteria
+   - Goal, agreed plan context, acceptance criteria, and the threat model (what inputs and failures the change must handle, and what is out of scope). Choose the design with the least surface before review.
    - `## Allowed paths` with `- glob` bullets (e.g., `- src/parser/**`)
-   - `## Test command` with a single command (e.g., `python -m unittest discover -s tests`) — essential so `ollama` can iterate with `run_tests`!
+   - `## Test command` with a single targeted command (e.g., `python -m unittest tests.test_parser`) — essential so `ollama` can iterate with `run_tests`!
 2. **Concurrency**:
    - Sub-tasks with **disjoint `Allowed paths`** assigned to **different workers** (e.g., `codex` + `ollama`) may run in parallel worktrees.
    - Dependent sub-tasks, or multiple tasks assigned to `ollama`, run **sequentially** (merge step 1 into your work branch before starting step 2, or pass `--base`).
@@ -100,14 +100,14 @@ Assign each task using live availability (`check --json`) and task fit:
    - `REFUSED`. Rephrase the brief and inspect any existing task worktree before retrying.
    - `QUOTA` / `FAILED` / runtime `AUTH`. Report the failure and inspect any existing task worktree before retrying.
    - In a chair-ledgered run, either `AUTH` also records a **blocked step** and prints its `chair resume` command (see Chair failover).
-5. Review the staged diff (`git -C <worktree> diff --cached`) and run the test suite in `<worktree>`.
+5. Review the staged diff (`git -C <worktree> diff --cached`) and run targeted tests in `<worktree>` (see **Bounded review rounds** for the full suite).
 6. **Cross-review & Gate**:
    - Write `<dir>/review.md` describing the goal and acceptance criteria.
    - **If a voting cloud member wrote the code**: run `review` with the **remaining 1** voting council member (`--workspace <worktree> --chairman CHAIR`), then `gate --dir <dir> --workspace <worktree> --chairman CHAIR --author <worker>`. The author never reviews its own work. When that member is unavailable, a run opted in with `chair init --chair-review` can use `review --member CHAIR` instead (see Chair failover).
    - **If `ollama` or you wrote the code**: run `review` with **both** voting council members in parallel (`--workspace <worktree> --chairman CHAIR`), then `gate --dir <dir> --workspace <worktree> --chairman CHAIR`. *(For small <50-line low-risk `ollama` edits with passing tests in repos without `.council/enforce-commit-gate`, you may review with 1 voting member via `--require <peer>` and note that you did.)*
 7. **Merge & Cleanup**:
-   - **PASS**: commit inside the worktree (`git -C <worktree> commit -m "<summary> (by <worker>)"`), merge into your feature branch (`git merge --no-ff council/<run>-<unit>`), and clean up (`python "SKILL_DIR/scripts/council.py" cleanup --dir <dir>`).
-   - **REVISE**: append the findings to the task brief and run `task ... --continue` for at most one retry round, or fix them yourself.
+   - **PASS**: once the full suite passes on the exact staged change (see **Bounded review rounds**), commit inside the worktree (`git -C <worktree> commit -m "<summary> (by <worker>)"`), merge into your feature branch (`git merge --no-ff council/<run>-<unit>`), and clean up (`python "SKILL_DIR/scripts/council.py" cleanup --dir <dir>`).
+   - **REVISE**: append the findings to the task brief and run `task ... --continue` for at most one retry round, or fix them yourself. Re-review under **Bounded review rounds** below.
    - **REJECT**: discard (`cleanup --dir <dir> --discard`) and re-plan.
 8. Reply in **under 120 words**: what was done, by which worker(s)/tier, test & gate results, and the branch name.
 
@@ -119,7 +119,15 @@ Assign each task using live availability (`check --json`) and task fit:
    `python "SKILL_DIR/scripts/council.py" review --chairman CHAIR --member <peerA> --brief <dir>/brief.md`
    `python "SKILL_DIR/scripts/council.py" review --chairman CHAIR --member <peerB> --brief <dir>/brief.md`
 4. Run `python "SKILL_DIR/scripts/council.py" gate --dir <dir> --chairman CHAIR`.
-5. **PASS**: report clear to commit. **REVISE / REJECT**: list blocker/major findings (one line each with member name), fix agreed issues, note any disagreements, re-stage, and re-run.
+5. **PASS**: report clear to commit. **REVISE / REJECT**: list blocker/major findings (one line each with member name), fix agreed issues, note any disagreements, re-stage, and re-run under **Bounded review rounds**.
+
+### Bounded review rounds
+
+Applies to every reviewed change in task and review mode, including test and eval-harness code.
+- The first review brief states the threat model. While iterating, run targeted tests. The full suite must pass once on the exact final staged change before task mode commits or merges, before review mode reports clear to commit, and before any merge with findings logged.
+- A **round** is a completed review that ends in REVISE because of fresh findings from eligible reviewers. A REJECT never counts toward merging with findings logged: discard and re-plan. A gate that pauses or returns REVISE for missing or stale reviews, an unavailable reviewer, or unreconciled work is not a round: resolve the cause (or wait for capacity) instead.
+- Before each follow-up round, update the review brief with the previous findings, what changed since the last reviewed snapshot, and the narrowed scope; the reviewer still receives the full staged diff. Follow-up rounds only confirm the previous findings were fixed and look for blockers and majors in the changed lines. Log new minors and pre-existing issues instead of fixing them in the round. For harness code, a major is a defect that misgrades a bundled case.
+- After two rounds on the same change, stop and ask the user whether to merge with the remaining findings logged, or to redesign. Merging with findings logged is a Tier 2 action that needs the user's explicit approval, hook or not. Never lower the gate policy to get a PASS. Where `.council/enforce-commit-gate` is set, it requires a `COUNCIL_SKIP=1` commit, which the hook asks the user to approve. Record the open findings in the commit message and the backlog.
 
 ## 5. Chair failover (opt-in, per run)
 
