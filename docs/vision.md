@@ -1,6 +1,8 @@
 # Council — A learning, distributed AI software factory that builds itself
 
-Status: proposed product direction, December 2026. See [factory architecture](factory-architecture.md) and [strategic roadmap](roadmap.md).
+Status: product direction approved in principle by the product owner on 2026-12-03, with amendments, after the Council review `20261203-factory-vision-review`. See [factory architecture](factory-architecture.md), [strategic roadmap](roadmap.md) and [ADR-001](adr/ADR-001-core-programming-environment.md).
+
+This is the long-term product vision. Capabilities that the roadmap defers (factory initialization and provisioning, Git-free production workspaces, adaptive routing, external feedback ingestion, forecasting, continuous operation and cross-factory learning) remain strategic objectives. Each is pursued when evidence shows it is needed, not on a fixed schedule, and deferral is not abandonment.
 
 ## The proposition
 
@@ -50,6 +52,24 @@ Where an existing system supplies a useful capability, prefer integration over d
 **Institutional intelligence** connects the two. Record consequential predictions before execution and compare them with reality afterward. Preserve the reasons for decisions, not merely their results. Learn across releases; optionally share sanitized production experience across factories without sharing product knowledge or source code.
 
 A model's claim of success is not proof of success. Neither a passing review nor a merged patch necessarily demonstrates customer value. Measurement must preserve these distinctions, and unknown evidence must remain unknown.
+
+Council distinguishes seven outcome levels. Each is a separate claim that needs its own evidence, and reaching one never implies the next:
+
+1. **Worker completion**: the worker process ended and reported a result.
+2. **Integrity validation**: Council's post-run checks found the work within its allowed scope, without protected-path, checkout or commit violations.
+3. **Verification**: tests run by a trusted runner and independent review agree that the change meets its stated requirements.
+4. **Acceptance**: the review gate passed under the run's recorded policy, and any required human approval was given.
+5. **Integration**: the exact accepted change was merged into the target branch.
+6. **Release**: the integrated change shipped in a published version.
+7. **Demonstrated customer value**: observed evidence after release shows the intended outcome for users.
+
+The [factory architecture](factory-architecture.md#5-production-evidence-and-traceability) defines the trusted evidence for each level.
+
+## First user and value hypothesis
+
+The first user is Council's product owner, developing Council with Council. Dogfooding can show value to a maintainer; it cannot by itself show value to other customers or a general routing advantage.
+
+The first falsifiable hypothesis: durable, linked production evidence lets the owner answer delivery questions (for example, how often a task passes its first gate, and which member most often needs a second review round) without reading raw run files, and those answers change at least one routing, briefing or prioritization decision. If the evidence changes no decision, the learning investment should be reconsidered before it grows.
 
 ## Dogfooding as a development strategy
 
