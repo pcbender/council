@@ -1,104 +1,118 @@
 # Council strategic roadmap
 
-Status: proposed milestones for review, December 2026. Versions below are planning labels, not release commitments or dates. The [vision](vision.md) defines the product; the [factory architecture](factory-architecture.md) defines the proposed boundaries. The [production workspace proposal](production-workspaces.md) details early separation of production from Git. The [engineering backlog](backlog.md) remains authoritative for outstanding engineering items until explicitly reprioritized.
+Status: proposed milestones, amended on 2026-12-03 after the Council review `20261203-factory-vision-review` and the product owner's approval with amendments. Versions below are planning labels, not release commitments or dates. The [vision](vision.md) defines the product; the [factory architecture](factory-architecture.md) defines the proposed boundaries. The [production workspace proposal](production-workspaces.md) details the separation of production from Git. The [0.4-α plan](plans/0.4-alpha-evidence.md) specifies the first implementation slice, and [ADR-001](adr/ADR-001-core-programming-environment.md) covers the technology stack. The [engineering backlog](backlog.md) remains authoritative for engineering items (`B-NN`) and records which of them gate strategic work.
 
 ## Strategy
 
-Evolve Council from v0.3.0 without replacing its working dispatch, review, quota and recovery machinery. Measure before learning; learn before making strong predictive claims. Dogfood every increment, retain backward compatibility, and fix reliability issues that threaten the next milestone. Separate production workspaces from authoritative source control as an early architectural track, not a prerequisite for collecting all initial telemetry. Use the existing worktree backend as the baseline.
+Evolve Council from v0.3.0 without replacing its working dispatch, review, quota and recovery machinery. Measure before learning; learn before making strong predictive claims. Dogfood every increment, retain backward compatibility, and fix reliability issues that threaten the next milestone.
 
-A milestone is complete when its exit criteria are demonstrated, not when its features have merely been coded. Do not block useful early forecasting experiments or provisioning inventory on arbitrary version numbers.
+The long-term vision is unchanged. Deferred capabilities remain strategic objectives, pursued when evidence shows they are needed. The first step builds trustworthy evidence over the existing checkout-rooted factory and Git worktree backend. Telemetry does not depend on factory identity or on workspace separation. Separating production from Git stays a strategic track whose start is triggered by profiling evidence (see [production workspaces](production-workspaces.md#investigation-trigger)).
+
+A milestone is complete when its exit criteria are demonstrated, not when its features have merely been coded. Do not block useful early experiments on arbitrary version numbers.
 
 | Milestone | Objective | Demonstrable exit criteria |
 | --- | --- | --- |
-| 0.3 — Seed | Existing distributed engineering | Establish baseline using supported current workflows; document gaps rather than assume full reliability. |
-| 0.4 — Measurable factory | Factory identity, readiness, structured observations and reports | Initialize Council itself; record complete lifecycle evidence for representative production tasks and failed/interrupted attempts; reports reconcile to source artifacts. |
-| 0.5 — Learning factory | Competency and workflow profiles, advisory then bounded adaptive routing | Compare recommendations with existing routing on comparable cases; show uncertainty, sample coverage and safety constraints; retain rollback. |
-| 0.6 — Product-aware factory | Customer feedback, Rank, requirements and release traceability | Trace an actual or explicitly simulated feedback item from intake through ranking, approved scope, implementation, verification and post-release outcome. |
-| 0.7 — Predictive factory | Scope/cost/deadline forecasting | Record forecasts before work; compare against actual delivery and cost; demonstrate calibration or explicitly report insufficient data. |
-| 0.8 — Self-provisioning factory | Product-specific toolchain and capability provisioning | Demonstrate a new and existing project initialization with an approved provisioning plan, readiness checks, safe repeat execution and missing-prerequisite handling. |
-| 0.9 — Continuous factory | Durable scheduling and controlled operations | Recover from interruption, quota exhaustion and chair changes without duplicate execution or loss of policy; demonstrate authorization and budget limits. |
+| 0.3 — Seed | Existing distributed engineering | Establish a baseline using supported current workflows; document gaps rather than assume full reliability. |
+| 0.4 — Measurable factory | Durable per-repository production evidence, outcome-level reports, evidence integrity, trusted-release boundary | A-1 and A-2 accepted; increment 1 reliability and baseline work done; F-010 boundary in place; lifecycle evidence (through integration) recorded for representative real tasks, including failed and interrupted attempts; reports reconcile to source artifacts. |
+| 0.5 — Learning factory | Descriptive competency and workflow profiles; advisory recommendations, then bounded adaptive routing | Observation checkpoint at 30 recorded dogfood runs (not a statistical threshold); advisory notes compared with existing routing on predeclared comparable cases; adaptive routing only with adequate cohort samples, difficulty adjustment, safety constraints and rollback. |
+| 0.6 — Product-aware factory | Owner feedback, Rank, requirements and release traceability | Trace a manual owner feedback record (F-009) from entry through ranking, approved scope, implementation, verification and post-release observation. Automated external ingestion only after its privacy and injection requirements are specified and a real source exists. |
+| 0.7 — Predictive factory | Scope/cost/deadline forecasting | Record forecasts before work; compare them with actual delivery, quota and metered cost; demonstrate calibration or explicitly report insufficient data. Depends on 0.4 telemetry, not on 0.6. |
+| 0.8 — Self-provisioning factory | Product-specific toolchain and capability provisioning | Strategic objective, evidence-gated. Demonstrate new and existing project initialization with an approved provisioning plan, readiness checks, safe repeat execution and missing-prerequisite handling. |
+| 0.9 — Continuous factory | Durable scheduling and controlled operations | Strategic objective, evidence-gated. Recover from interruption, quota exhaustion and chair changes without duplicate execution or loss of policy; demonstrate authorization and budget limits. Requires B-07 takeover provenance. |
 | 1.0 — Integrated factory | Coherent user experience and self-hosting | Demonstrate the end-to-end lifecycle, publish measured dogfood results with limitations, preserve portability, security, recovery and supported host compatibility. |
 
-## Immediate strategic backlog: 0.4
+## 0.4-α: evidence you can trust
 
-The initial factory items and workspace-separation track below are subject to Council Rank and owner approval. IDs are stable; numeric order is not a commitment to serial execution. They are not a replacement for existing engineering work.
+Approved for preparation by the product owner on 2026-12-03 as two separate, independently reviewed changes. Full specification and acceptance criteria are in the [0.4-α plan](plans/0.4-alpha-evidence.md).
+
+| ID | Work item | Summary | Dependencies |
+| --- | --- | --- | --- |
+| A-2 | Durable per-repository production events | Append schema-versioned dispatch and task-classification events, linked to run, task and operation IDs, to `<main checkout>/.council/events/production-v1.jsonl`. Handles concurrent writes, duplicate events, schema evolution and observable write failures. The global quota ledger is unchanged. | None. Additive; no gate, approval or ownership change. Merged first, because history is still being pruned. |
+| A-1 | Read-only `council report` | Aggregates run artifacts and, when present, the A-2 event log from one consistent snapshot. Reports the outcome levels separately, with `n=` and `unknown=` on every figure and source references for every outcome. | None for run artifacts; reads A-2 events once A-2 merges. |
+
+Neither change modifies gate, review, approval or chair-ownership semantics, and neither needs F-010 first (see [governance](factory-architecture.md#9-governance-continuity-and-self-hosting)).
+
+## Increments after 0.4-α
+
+| Order | Increment | Contents | Gate to start |
+| --- | --- | --- | --- |
+| 1 | Evidence integrity and baseline | B-04 process containment; W-001 profiling (Git share of real task time, fixture overhead); W-002 merged with B-12 (fast and full test commands); B-22 eval baseline; label or resolve B-02/B-03 false violations. Items can run in parallel where paths are disjoint. | A-1 merged (the report shows what must be protected) |
+| 2 | Live lifecycle instrumentation | Slimmed F-005/F-006: attempt IDs; versioned task and gate schemas; trusted test-run evidence bound to the candidate; integration (merge) events; crash recovery between an operation and its evidence write; export and restore of the event log. | Increment 1, F-010 |
+| 3 | Workspace investigation | Apply the W-001 investigation trigger. Decide between in-place worktree and fixture optimization, a W-003 pilot behind an opt-in flag, or deferral, with evidence. | W-001 profile |
+| 4 | Advisory routing and predictions | Record predicted duration and review rounds in task briefs; at the 30-run observation checkpoint, review cohort coverage and decide next measurements; shadow-mode advisory notes in `check` and synthesis, with no automatic overrides. | Increment 2 |
+| 5 | Owner feedback in Rank | F-009 manual feedback records included in Rank input; trace one record end to end. | A-1 |
+
+### Factory items
+
+IDs are stable. Statuses reflect the 2026-12-03 decisions.
+
+| ID | Work item | Status and acceptance criteria |
+| --- | --- | --- |
+| F-001 | Establish product vision and architectural principles | **Done (2026-12-03).** Approved in principle with amendments; open decisions are recorded in the architecture's decisions section. |
+| F-002 | Define factory manifest and identity | **Deferred (strategic).** Revisit when a second checkout, a multi-repository product or a recovery workflow creates a concrete identity requirement. Must define clone, linked-worktree and restored-copy behavior. No longer depends on W-001. |
+| F-003 | Implement idempotent factory initialization | **Deferred (strategic, 0.8).** Depends on F-002. |
+| F-004 | Define production-event schema | **Split.** The dispatch and task-classification event schema ships in A-2; lifecycle events (attempt, verification, gate, integration, release) in increment 2. No longer depends on F-002. |
+| F-005 | Implement durable evidence ledger | **Split.** Durable append, duplicate handling, schema versioning and failure visibility ship in A-2; export/restore and crash recovery in increment 2. JSON Lines, not a primary database. |
+| F-006 | Instrument existing execution and review commands | **Split.** Dispatch and task classification in A-2; gate, verification and integration in increment 2 (after F-010). |
+| F-007 | Introduce status and metrics | **Becomes A-1** (read-only report). Factory readiness reporting stays with F-003. |
+| F-008 | Dogfood Council as factory zero | **Open.** Run representative real work with A-1/A-2 in place, record the baseline and limitations, publish a sanitized report and rank follow-up work. Depends on A-1, A-2 and increment 1. |
+| F-009 | Manual product-owner feedback records | **New.** Versioned, owner-written records (ID, date, source category, summary, related IDs, optional expected value) that Rank may read. Automated external ingestion stays deferred. Depends on A-1. |
+| F-010 | Trusted-release execution boundary | **New.** Gate, review, approval and evidence-recording paths run from a pinned released install that the run records; candidate code and tests cannot write trusted policy, approvals, eval criteria, the quota ledger or the event log (enforced where the host allows, reported where not). Required before any self-modification affecting governance, approvals, evaluations or evidence integrity, including increment 2. Depends on B-13 and B-14. |
+| F-011 | ADR-001: Core programming environment and technology stack | **New (proposed ADR).** A-1 and A-2 stay in Python. Evaluate Python, C#/.NET and Go against the ADR's criteria before major architectural expansion (W-003 or later, a scheduler, or a broad module split). |
+
+Implement in small, reviewable changes. Avoid making broad refactors a prerequisite to collecting evidence.
+
+### Workspace separation track
+
+The goal is to avoid Git worktree and subprocess churn for ordinary production while preserving authoritative source history, isolation and review guarantees. See [production workspace architecture](production-workspaces.md). The track remains a strategic objective; its implementation items start only through the investigation trigger.
 
 | ID | Work item | Acceptance criteria / dependencies |
 | --- | --- | --- |
-| F-001 | Establish product vision and architectural principles | Review and approve vision, architecture and this roadmap; resolve or explicitly defer open decisions. |
-| F-002 | Define factory manifest and identity | Versioned schema; stable identity; repository binding, external production root and clone/worktree behavior defined; separate portable configuration from local state. Depends on F-001 and the design decisions in W-001. |
-| F-003 | Implement idempotent factory initialization | Standalone CLI entry point and existing host compatibility; no silent overwrites; clear readiness and failure reporting; new/existing repo and rerun tests. Depends on F-002. |
-| F-004 | Define production-event schema | Versioned events, stable IDs, task/attempt/review distinctions, workspace backend and source/change-set identity, provenance, prediction vs actual, missing data and privacy rules. Depends on F-002. |
-| F-005 | Implement durable evidence ledger | Local transactional storage, duplicate prevention, schema migration, export/restore, concurrency and crash recovery tests. Depends on F-004. |
-| F-006 | Instrument existing execution and review commands | Record assignment, usage, test/review, gate and terminal outcome evidence; failed and superseded attempts represented; no change to gate semantics; fixture tests and artifact reconciliation. Depends on F-005. |
-| F-007 | Introduce status and metrics | Report factory readiness, history and metrics with denominators, coverage and unknowns; filter by resource, task category and release; human-readable and machine-readable outputs. Depends on F-003 and F-006. |
-| F-008 | Dogfood Council as factory zero | Initialize the Council checkout with the trusted release; run representative real work within a declared budget, record baseline and limitations, publish a sanitized report and rank follow-up work. Depends on F-007. |
-
-Implement in small, reviewable changes. F-003 and F-004 can be developed independently after F-002 if their contracts are agreed. Avoid making broad refactors a prerequisite to collecting initial evidence.
-
-### Early workspace separation track
-
-The goal is to avoid Git worktree and subprocess churn for ordinary production while preserving authoritative source history, isolation and review guarantees. See [production workspace architecture](production-workspaces.md).
-
-| ID | Work item | Acceptance criteria / dependencies |
-| --- | --- | --- |
-| W-001 | Define workspace and source control manager boundaries | Document existing Git dependencies, explicit repository/workspace binding, change-set lifecycle, threat model, host compatibility and migration. Run a baseline profile of existing worker and test operations. Depends on F-001; informs F-002 and F-004. |
-| W-002 | Separate Git-independent tests and profile fixtures | Classify pure unit, production integration and real Git integration tests; provide repeatable fast/full commands; preserve coverage and test isolation; record comparable runtime and subprocess counts. Can start alongside W-001. |
-| W-003 | Introduce a workspace abstraction | Adapt existing worktree behavior behind a narrow interface with unchanged gates, ledgers, permissions and recovery. Add contract tests; retain legacy compatibility. Depends on W-001. |
-| W-004 | Prototype Git-free production and change sets | Materialize pinned source into an external isolated filesystem workspace; capture validated additions, edits, deletions and supported metadata; reject unsafe paths or unsupported repository features; run representative workers and tests without access to the authoritative repository. Depends on W-003. |
-| W-005 | Controlled Git integration and review parity | Apply validated change sets to a clean isolated integration candidate, handle stale bases/conflicts, run final tests, bind independent review to exact staged diff and base, and publish only with current authority. Exercise failure, retry and recovery. Depends on W-004. |
-| W-006 | Dogfood both backends and decide promotion | Compare equivalent tasks and test coverage using the existing worktree backend and filesystem candidate. Report setup, scans, subprocess counts, test time, disk use, cleanup, total acceptance time, failures and review parity. Keep the new backend opt-in until measured benefit and safety are demonstrated. Depends on W-002 and W-005; use F-006/F-007 telemetry when available. |
-
-W-001 and W-002 belong in the 0.4 planning and baseline work. W-003 onward should be ranked with the existing containment and recovery backlog; target an opt-in end-to-end pilot as early as practical, rather than delaying the measurable factory until all Git dependencies are removed. F-008 can establish a worktree baseline before the new backend is ready. Promote the filesystem backend only after W-006; no release number or performance gain is promised.
+| W-001 | Define workspace and source control manager boundaries | Increment 1 delivers the profiling half: Git share of median task wall time per platform, fixture overhead, subprocess counts, with sample counts. The boundary design (Git dependencies, change-set lifecycle, threat model, host compatibility, migration) follows only if the investigation trigger fires. No longer a dependency of F-002 or F-004. |
+| W-002 | Separate Git-independent tests and profile fixtures | Merged with B-12 (increment 1). Classify pure unit, production integration and real Git integration tests; provide repeatable fast/full commands; preserve coverage and test isolation; record comparable runtime and subprocess counts. |
+| W-003 | Introduce a workspace abstraction | Adapt existing worktree behavior behind a narrow interface with unchanged gates, ledgers, permissions and recovery. Add contract tests; retain legacy compatibility. Depends on the W-001 investigation recommending it, and on ADR-001 being decided. |
+| W-004 | Prototype Git-free production and change sets | Materialize pinned source into an external isolated filesystem workspace; capture validated additions, edits, deletions and supported metadata; reject unsafe paths or unsupported repository features; run representative workers and tests without access to the authoritative repository. Depends on W-003 and B-04. |
+| W-005 | Controlled Git integration and review parity | Apply validated change sets to a clean isolated integration candidate, handle stale bases/conflicts, run final tests, bind independent review to exact staged diff and base, publish only with current authority under the publish-recovery contract. Exercise failure, retry and recovery. Depends on W-004 and F-010. |
+| W-006 | Dogfood both backends and decide promotion | Compare equivalent tasks and test coverage using the existing worktree backend and filesystem candidate. Report setup, scans, subprocess counts, test time, disk use, cleanup, total acceptance time, failures and review parity. Keep the new backend opt-in until measured benefit and safety are demonstrated. Depends on W-002, W-005 and increment 2 telemetry. |
 
 ### Reliability and compatibility dependencies
 
-Use the existing backlog to rank blockers alongside F-001–F-008 and W-001–W-006. In particular, process-tree containment, chair continuity and reconciliation, takeover provenance, reliable review policy, packaging, and reproducible test/evaluation baselines can affect the integrity of production measurements. Determine which are genuine prerequisites rather than reopening every old design decision.
+The [backlog's factory alignment](backlog.md#factory-roadmap-alignment) records which engineering items gate which strategic work. In particular, B-04 process containment gates scoring of live outcomes; B-13 and B-14 gate F-010; B-07 takeover provenance gates any scheduler. Do not reopen every old design decision.
 
 Do not relax gate requirements to collect more telemetry or make the baseline look better. Missing independent review remains a blocked verification state when policy requires it.
 
 ## Later work packages
 
-**0.5:** define task classification and comparable cohorts; build competency summaries; capture workflow variables; evaluate predictions against observed outcomes; introduce advisory recommendations and controlled experiments; evaluate any adaptive routing change against the existing policy.
+**0.5:** define task classification and comparable cohorts; build competency summaries; capture workflow variables; evaluate predictions against observed outcomes; introduce advisory recommendations and controlled experiments; evaluate any adaptive routing change against the existing policy. The 30-run mark is an observation checkpoint: review coverage and decide what to measure next, rather than treating it as sufficient evidence.
 
-**0.6:** define feedback and requirement identities; import a minimal source such as GitHub issues or an approved local file; preserve provenance and deduplicate; extend Rank with customer evidence, cost, deadlines and dependencies; connect released features to post-release signals; keep prioritization and acceptance separate.
+**0.6:** build on F-009 manual owner feedback records; define requirement identities; extend Rank with feedback evidence, cost, deadlines and dependencies; connect released features to post-release signals; keep prioritization and acceptance separate. Automated import (for example GitHub issues) only after its quarantine, privacy, deletion and attribution requirements are specified and a real external source exists.
 
-**0.7:** define release plans, cost/capacity units and forecast snapshots; build a simple dependency-aware estimation baseline; expose scenarios for scope, budget and deadline; log actuals and calibrate uncertainty; report when evidence is insufficient.
+**0.7:** define release plans, quota and metered-cost units and forecast snapshots; build a simple dependency-aware estimation baseline; expose scenarios for scope, budget and deadline; log actuals and calibrate uncertainty; report when evidence is insufficient. Do not report per-task subscription cost as measured.
 
-**0.8:** build a capability registry and inventory; propose product-specific provisioning; approve changes; verify installed versions and test readiness; ensure safe reruns and recovery. Prefer integrations with existing build and CI tools.
+**0.8 (evidence-gated):** build a capability registry and inventory; propose product-specific provisioning; approve changes; verify installed versions and test readiness; ensure safe reruns and recovery. Prefer integrations with existing build and CI tools. Includes F-002 and F-003.
 
-**0.9:** establish durable queue and task dependencies, resource leases and scheduling; define supervised/managed/autonomous authorization; recover interrupted operations using the existing ownership ledger; enforce budget and time constraints; test failure paths.
+**0.9 (evidence-gated):** establish durable queue and task dependencies, resource leases and scheduling; define supervised/managed/autonomous authorization; recover interrupted operations using the existing ownership ledger; enforce budget and time constraints; test failure paths.
 
 **1.0:** integrate the experience across supported hosts; document operations, security, privacy and migration; evaluate real dogfooding results and compare with baseline alternatives. Expand distribution and adoption only where supported by evidence.
 
 ## Metrics and validation
 
-Before behavior changes, capture the baseline for the current trusted Council. For each release record:
+Before behavior changes, capture the baseline for the current trusted Council. Report each [outcome level](vision.md#three-kinds-of-institutional-intelligence) separately; never infer a higher level from a lower one. For each release record:
 
 - First-pass acceptance: accepted on the first completed review/test cycle divided by comparable tasks with known outcomes; report blocked/unknown counts separately.
-- Delivery speed: elapsed time from task start or readiness to verified acceptance and release; report these boundaries explicitly.
+- Delivery speed: elapsed time from task start or readiness to verified acceptance, integration and release; report these boundaries explicitly.
 - Rework: attempts and review cycles, including failed and abandoned work.
-- Economics: measured incremental cash spend, separately reported subscription usage and human/local compute estimates; cost per accepted unit only over clearly defined comparable work.
+- Economics: quota consumption, measured incremental cash spend and human/local compute estimates as separate quantities; cost per accepted unit only over clearly defined comparable work, and never from allocated subscription fees presented as measured.
 - Quality and intervention: confirmed defects, regressions, human approvals and corrective interventions, with an agreed observation period.
 - Forecast calibration: error and coverage of predicted ranges; customer outcomes: observed evidence versus the expected value recorded before implementation.
 - Workspace performance: Git subprocess counts and elapsed time, snapshot/materialization and change detection, test fixture setup, integration and cleanup durations, disk consumption, throughput, failures and false violations, grouped by backend and environment.
 
 Do not optimize a single metric at the expense of correctness or value. Compare cohorts, disclose sample sizes and missing evidence, and avoid asserting causality from simple before/after changes. Early baseline collection is an experiment, not a promise of a particular performance improvement.
 
-## First Council deliberation
+## Council deliberation record
 
-Once the documents are reviewed by the product owner, invoke the existing Council workflow from the repository, using the host's supported invocation prefix. For example, in Codex:
+**2026-12-03, `council approach` (run `20261203-factory-vision-review`).** Chair claude; voting members codex and gemini, each writing an independent assessment before synthesis. Consensus: the direction is sound as a supervised experiment, but the architecture was over-scoped for the evidence that exists. Build trustworthy evidence over the existing factory before the institution. Preserved disagreements: whether the first step records new telemetry (codex favored a read-only report first), whether reliability work must precede the report (gemini), storage form, and early customer-feedback tracing (codex). The product owner approved the direction with eight amendments, reflected in these documents: preserve the long-term vision; separate outcome levels; per-repository authoritative event logs with the global quota ledger preserved; the 10% Git threshold as an investigation trigger; manual owner feedback records; the trusted-release boundary before governance-affecting self-modification; ADR-001; and 30 runs as an observation checkpoint.
 
-```text
-$council approach Review docs/vision.md, docs/factory-architecture.md, docs/production-workspaces.md and docs/roadmap.md against the current implementation and docs/backlog.md. Challenge the factory abstraction, workspace/source-control separation, scope, evidence schema and safety boundaries. Propose the smallest 0.4 increment and identify necessary prerequisites. Do not implement until approved.
-```
-
-Then create a consolidated planning input containing F-001–F-008, W-001–W-006 and only the relevant outstanding engineering backlog items, preserving their IDs or names and source references. Use:
-
-```text
-$council rank backlog docs/roadmap.md
-```
-
-for a read-only ranking of the proposed strategic work, or rank the consolidated input when comparing engineering dependencies. Record participating reviewers, disagreement, revised priorities, and the owner's decision. Convert approved work into concrete backlog entries only after this deliberation.
+**Next:** independent review of these amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md); then A-2 and A-1 as separate reviewed changes. Use `council rank backlog docs/roadmap.md` for later read-only re-ranking of the strategic items against the engineering backlog. Record participating reviewers, disagreement, revised priorities and the owner's decision.
 
 This proposal itself is the first strategic input to the factory, not evidence that the future capabilities already exist.

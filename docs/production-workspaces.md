@@ -1,6 +1,6 @@
 # Production workspaces and source control separation
 
-Status: proposed architecture and experiment, December 2026. Companion to [factory architecture](factory-architecture.md) and [strategic roadmap](roadmap.md#early-workspace-separation-track).
+Status: proposed architecture and experiment, December 2026. On 2026-12-03 the product owner kept it as a strategic objective, gated on profiling (see [Investigation trigger](#investigation-trigger)). Companion to [factory architecture](factory-architecture.md) and [strategic roadmap](roadmap.md#workspace-separation-track).
 
 ## Motivation
 
@@ -67,6 +67,14 @@ The source manager owns the authoritative repository operations. It can use a sm
 - Obtain independent review from the eligible reviewers, excluding authors as required. If integration, rebasing or fixes change the candidate or base, invalidate affected approvals and re-test/re-review as required. Revalidate authority, expected refs and approval immediately before publication; use guarded atomic ref updates or equivalent mechanisms to prevent stale publication.
 - Journal integration and publish transitions for recovery and idempotency. Preserve conflicts and failed candidates for inspection without publishing them. Handle concurrent workers, overlapping edits, superseded operations and interrupted integrations without duplicate application.
 
+Define one publish-recovery contract before W-005. Today the review binds HEAD and the staged diff, and the optional commit hook checks the approval stamp separately. A source manager must never carry an approval across an intervening ref or authority change.
+
+- **Before the ref update,** durably journal the chair epoch, the target ref and its expected old value, the candidate digest, the approval it relies on, and the **intended commit identity** (the exact commit object to publish, created before the update).
+- **Fence the update** against both the expected ref value (a guarded compare-and-swap ref update) and the current chair authority (epoch and operation still current under the ledger lock).
+- **After the update,** journal a publish receipt.
+- **On recovery,** read the journal and the actual ref state and the ref's history. The attempt is *published* if the intended commit is reachable from the ref as a result of this attempt. It is *not published* if the ref still holds the expected old value and the intended commit is unreachable. Otherwise, for example when another publisher advanced the ref before recovery, it is *indeterminate*: surfaced to a human, never resolved by guessing or by re-applying the change.
+- **Test** a crash before the receipt is written, followed by another ref update, as well as the simple crash cases.
+
 Do not introduce a parallel approval mechanism that bypasses the current gate. Any evolution of fingerprinting, approval records or hooks requires explicit compatibility and governance review.
 
 ## Isolation and security
@@ -101,6 +109,17 @@ Measure:
 
 Report distributions and sample counts rather than a single best run. Record unknowns and tradeoffs, including full-tree copy overhead, tools that require Git and final integration cost. Set a meaningful performance target after the baseline is measured; do not claim a speedup before evidence exists.
 
+### Investigation trigger
+
+The review proposed building a filesystem backend only if Git worktree overhead reached 10% of real task wall time. The product owner adopted that figure as an **investigation trigger, not an absolute architectural gate**. If the W-001 profile shows Git operations (worktree creation, snapshots, scans, cleanup) at 10% or more of median task wall time on any supported platform, a design investigation starts. Below 10%, the backend may still be justified by any of the following:
+
+- **Throughput:** total accepted work per hour when several workers run at once.
+- **Reliability:** failed cleanups, false violations, lock contention or index corruption that are attributable to shared Git state.
+- **Concurrency:** limits on parallel workers imposed by shared refs, worktree registration or index locks.
+- **Distributed execution:** remote or sandboxed workers that cannot or should not receive a Git checkout or repository credentials.
+
+Each of these needs a measured or demonstrated case, not a projection. An investigation recommends one of three outcomes (optimize worktrees and fixtures in place, pilot W-003, or defer) with its evidence. Promotion still follows the steps below, and a host must be proven to enforce the isolation the backend requires.
+
 Adopt the new backend incrementally: baseline and contract tests, compatibility adapter, opt-in local pilot, independent safety review, dogfood comparison, then owner-approved promotion if results justify it. Keep the existing backend and rollback path; never silently switch an active task or loosen its governance to gain performance.
 
-See W-001 through W-006 in the [roadmap](roadmap.md#early-workspace-separation-track).
+See W-001 through W-006 in the [roadmap](roadmap.md#workspace-separation-track).

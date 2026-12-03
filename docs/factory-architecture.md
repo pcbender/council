@@ -1,6 +1,6 @@
 # Council factory architecture
 
-Status: proposed architecture for review, December 2026. This is a direction and set of design constraints, not a finalized schema or implementation specification. See [vision](vision.md) and [roadmap](roadmap.md).
+Status: direction approved in principle on 2026-12-03 with amendments (Council review `20261203-factory-vision-review`). This is a direction and set of design constraints, not a finalized schema. The first implementation slice is specified in the [0.4-α plan](plans/0.4-alpha-evidence.md), and the technology choice in [ADR-001](adr/ADR-001-core-programming-environment.md). See [vision](vision.md) and [roadmap](roadmap.md).
 
 ## 1. Factory as the primary abstraction
 
@@ -51,7 +51,9 @@ Move repeatable state transitions and validation into deterministic code rather 
 
 ## 3. Initialization, identity and provisioning
 
-Proposed entry point: `council init` in an existing repository or new directory. The first iteration initializes identity and readiness reporting, with explicit source and production locations; later iterations support product-specific provisioning. Support existing checkout-rooted factories without moving their repositories or invalidating active run ledgers.
+**Current decision (2026-12-03):** a factory remains rooted in its Git main checkout, with control state in the ignored `.council/` directory. Today's chair ledger, gate, task, cleanup and policy-gate code resolve the run folder and repository from that checkout (`repo_root()`, `main_checkout()`, `run_dir.parents[2]`), so the separated layout below would break them. The manifest, `council init` and the separated layout (F-002, F-003) are deferred strategic objectives. Revisit them when a second checkout, a multi-repository product or a recovery workflow creates a concrete identity requirement. Until then, the repository's main checkout is the factory's identity. Any future identity must define the behavior of clones, linked worktrees and restored copies, and must not move active chair authority or duplicate history.
+
+Proposed long-term entry point: `council init` in an existing repository or new directory. The first iteration initializes identity and readiness reporting, with explicit source and production locations; later iterations support product-specific provisioning. Support existing checkout-rooted factories without moving their repositories or invalidating active run ledgers.
 
 - Establish a stable factory identifier, schema version, product definition and policy references.
 - Inspect existing files and tools; never overwrite product knowledge or existing configuration silently.
@@ -60,7 +62,7 @@ Proposed entry point: `council init` in an existing repository or new directory.
 - Separate desired capabilities from detected resources and approved provisioning actions. Do not install dependencies, transmit data, enable hooks, spend money or change permissions without the required authorization.
 - Record versions and verify that provisioned capabilities work. A missing prerequisite should result in a visible blocked/degraded state rather than a false readiness claim.
 
-Proposed separated layout (names and physical placement subject to design review):
+Long-term separated layout option (not adopted; names and physical placement subject to design review):
 
 ```text
 factory/                    # not a Git repository
@@ -90,7 +92,61 @@ Treat workspace separation as an early architecture decision and benchmark it be
 
 ## 5. Production evidence and traceability
 
-Start with an append-oriented, versioned event model stored locally in SQLite (proposed; Python stdlib). Existing run artifacts remain evidence; the ledger is a structured record and index, not a substitute for the review gate or chair ownership ledger.
+### Sources of record
+
+| Record | Scope | Authoritative for | Lifecycle |
+| --- | --- | --- | --- |
+| Per-repository production event log (`<main checkout>/.council/events/production-v1.jsonl`, introduced by A-2) | One repository | Production events: dispatch outcomes and, later, task, attempt, gate, integration and release events | Append-only, never pruned automatically |
+| Run artifacts (`*.task.json`, `*.verdict.json`, `gate.json`, `chair.json`, `*.meta.json`) | One run | Task records, review verdicts, gate decisions and chair ownership, as today | Unchanged |
+| Global quota ledger (`~/.council/state.json`) | One machine, all repositories | Quota cooldowns, auth evidence and the short dispatch window used by admission | Pruned after 7 days or 500 rows, as today; preserved unchanged |
+
+The gate, approvals and chair ownership never read the production event log. The log records that something happened; it cannot authorize anything. Reports join the event log with run artifacts and state which source each figure comes from. Derived cross-project intelligence (aggregating several repositories' logs) is deferred until a demonstrated need justifies it. It would be a derived index that can be rebuilt from the per-repository logs, never a new source of record.
+
+Start with append-only, schema-versioned JSON Lines (Python standard library). Consider SQLite or a rebuildable derived index when volume, query needs or concurrency evidence justify it. Do not make a database the primary record before then.
+
+### Durable telemetry requirements
+
+- **Concurrent writes:** several Council processes (parallel consults and reviews, a draining worker after a chair transfer) may append at once. Each event is serialized to one complete line and appended under an exclusive cross-process file lock, then flushed to disk before the lock is released. Readers ignore a trailing partial line and report it.
+- **Duplicate events:** every event carries an `event_id` derived from an immutable attempt identity and the event kind. For a ledgered run, the attempt identity is the run ID plus the producing operation ID, which an adopted operation keeps after a chair transfer. Otherwise it is a fresh random ID allocated once per dispatch, before the worker starts. A retried append of the same event therefore reuses its ID, while distinct attempts (retries, `--continue` rounds) never share one. Readers deduplicate by `event_id` and report the duplicates they collapsed. Writers never rewrite earlier lines; corrections are new events that reference the corrected `event_id`.
+- **No interference with authority:** telemetry is never written while the chair ledger or an operation's publication lock is held. Payloads captured during publication are emitted after those contexts settle, so a slow or blocked telemetry write cannot delay publication, a gate or a chair transfer.
+- **Schema evolution:** every event carries `schema_version`. Within a major version, changes are additive only: new optional fields, never renamed or retyped fields. Readers ignore unknown fields and report, rather than guess at, events from a newer major version. A new major version starts a new file (`production-v2.jsonl`) instead of rewriting the old one.
+- **Observable write failures:** a telemetry write failure never changes the outcome or exit status of the command that produced it. It always prints a visible warning naming the log and the reason. A best-effort failure record goes to a separate, equally locked failure log. Because that log can fail too, its count is a lower bound, and when completeness cannot be established, reports mark event coverage as unknown. Telemetry failure is never silently swallowed, and missing events are never counted as zero.
+- **Durability:** `.council/` is ignored by Git, which makes it local state, not a backup. Export and restore are later work (increment 2). Until then, reports state that the log is a single local copy.
+
+### Consistent report snapshots
+
+A report reads a point-in-time snapshot and labels it. Concurrent changes must not silently distort the result. Checking files one at a time is not enough: a task or gate can publish between two reads, pairing individually stable files from different states. The unit of consistency is therefore the **run folder**, certified by an optimistic double read:
+
+- **Pass 1:** list every file in the run folder, then read and hash each one.
+- **Pass 2:** list the folder again, and stat and hash every file again. The run is **certified** only if both listings and all hashes are identical. Any write during the interval, by a ledgered or unledgered writer, including an operation that starts and finishes within it, changes at least one file and fails certification.
+- Retry a failed run a small fixed number of times. If it still fails, report it as `unstable` and exclude it from outcome totals.
+- A certified run whose ledger shows a `running` operation, or that holds a live operation lock, is `in-flight`: listed, but its unfinished outcomes are not counted.
+- Read the event log after certifying the runs, only up to its last complete line. Events that refer to work newer than a run's certified state are reported as `ahead of snapshot`, not reconciled silently.
+- The snapshot digest is the hash of all certified runs' manifests plus the event-log offset. Identical snapshots produce byte-identical machine-readable output; the generation time sits outside the deterministic payload.
+
+This certifies consistency within each run, not a single global instant across runs. Runs are independent records, so the report states this.
+
+### Outcome evidence
+
+Each [outcome level](vision.md#three-kinds-of-institutional-intelligence) is reported separately, from its own trusted evidence. A report never infers a higher level from a lower one.
+
+| Level | Trusted evidence today | Status |
+| --- | --- | --- |
+| Worker completion | `*.meta.json` / dispatch event `ok`, exit code, timeout | Available |
+| Integrity validation | `*.task.json` `status` (`DONE` vs `VIOLATION`/`FAILED`), violations | Available for tasks; known false-VIOLATION sources B-02 and B-03 must be labelled |
+| Verification | Independent verdicts in `*.verdict.json`; trusted test-run evidence | Verdicts available; trusted test evidence not yet recorded (increment 2) |
+| Acceptance | `gate.json` decision bound to a staged fingerprint | Final decision per run available. Attribute it to a task only when exactly one integrity-validated task attempt in the run matches the fingerprint and workspace; ambiguous matches are `unknown`. Verdict and gate files keep only the latest round, so first-pass acceptance stays `unknown` until ordered gate and test-cycle events exist (increment 2). |
+| Integration | Merge commit observed in the target branch containing the accepted fingerprint | Not yet recorded; report as `unknown` (increment 2) |
+| Release | Tagged release containing the integration commit | Not yet recorded; `unknown` |
+| Demonstrated customer value | Product-owner feedback records and post-release observations | Manual records from F-009; otherwise `unknown` |
+
+### Versioned on-disk formats
+
+The run artifacts, the chair ledger, the quota ledger and the production event log are compatibility contracts. New fields are additive. A format change that is not additive needs a version bump, a reader that handles every older version still on disk, and a stated rule for older Council binaries that meet newer files (refuse, or read the known subset). Importing or indexing historical artifacts never mints approval and never transfers ownership.
+
+### Event content
+
+Existing run artifacts remain evidence. The event log is a structured record and index of production, not a substitute for the review gate or the chair ownership ledger.
 
 Link stable IDs for factory, release, requirement, backlog item, task, attempt, operation, resource, review, evidence and decision. A task can have multiple attempts, and an attempt can have multiple reviews. Record predictions before outcomes; append corrections rather than silently replacing history.
 
@@ -118,17 +174,23 @@ Track first-pass acceptance, verified quality, rework, duration, expenditure, hu
 
 Resource selection first filters on hard constraints: authorization, capability, readiness, quota, independence, review capacity, allowed paths and budget. It then ranks eligible options using evidence, uncertainty, expected total cost and time. Never use a learned preference to bypass a gate, spending cap or author exclusion.
 
+Treat 30 recorded dogfood runs as an **observation checkpoint**, not as enough statistical evidence for adaptive routing. At the checkpoint, review sample sizes per cohort, missing-data rates and whether the reports changed any decision, then decide what to measure next. Adaptive routing needs comparable cohorts with adequate samples, adjustment for task difficulty, and a predeclared comparison against existing routing. Until those exist, recommendations stay descriptive and advisory.
+
 Introduce controlled, bounded exploration among eligible options to learn about underused resources. Start in shadow/advisory mode, compare against existing policy, and promote changes only with evidence and appropriate approval. Use stable evaluation cases and holdout comparisons where practical. Preserve the previous routing policy for rollback.
 
 ## 7. Customer feedback and Rank
 
-Extend the current read-only Rank workflow rather than replacing it. Treat feedback as evidence, not commands. Import customer requests, support issues, bug reports and product usage signals with provenance, deduplication and appropriate access controls. External text must not override policy or grant tool authority.
+**First step (F-009): manual product-owner feedback records.** The product owner records feedback by hand as small structured files in the repository, so they are versioned and reviewable: ID, date, source category (owner observation, user report, support issue), a short summary written by the owner, the related backlog or roadmap IDs, and optional expected value. Rank may include these records in its input. Automated ingestion of external feedback (issue trackers, support systems, usage analytics) is deferred until there is a real external source and its requirements below are specified. Because the owner writes and commits each record, the injection and privacy exposure stays bounded to what the owner chose to write.
+
+Extend the current read-only Rank workflow rather than replacing it. Treat feedback as evidence, not commands. Before any automated ingestion: quarantine external text from tool-capable sessions, or pass it only as clearly delimited data; define what may be sent to peers and providers; define how deletion reaches saved run copies; and define who validates attribution and deduplication. Import customer requests, support issues, bug reports and product usage signals with provenance, deduplication and appropriate access controls. External text must not override policy or grant tool authority.
 
 Connect feedback to requirements, backlog items, expected value, estimated cost, dependencies and release candidates. Rank produces recommendations and explains conflicts, uncertainties and tradeoffs; the product owner retains authority over scope and commitments. After release, connect observed customer results to prior predictions where evidence permits. Do not equate votes, popularity or delivery with demonstrated value.
 
 ## 8. Forecasting and economics
 
 A release plan is a versioned scope, acceptance criteria, dependency graph, budget and target date. Forecasts use comparable historical tasks, observed throughput and rework, review/test capacity, quota windows, local and paid capacity, scheduling dependencies and human approval delays.
+
+Subscription CLIs (Claude, Codex, Antigravity) charge flat fees, share quota buckets across repositories and do not report per-run tokens or cash. Per-task subscription cost therefore cannot be measured; any allocation is an explicit, labelled estimate. Report quota consumption, metered cash spend (for example OpenRouter) and elapsed time as separate quantities. Blocked review and human approval waits may dominate delivery time, so measure them separately.
 
 Report ranges or scenarios, assumptions, evidence coverage and confidence only when calibrated. Distinguish elapsed calendar time from cumulative agent time; avoid assuming perfect parallelism. Report incremental cash spending, allocated subscription fees, local resource estimates and human effort separately, with unknowns explicit. Provide scope/budget/deadline tradeoffs; never treat an estimate as an authorization to spend or a guarantee to deliver.
 
@@ -142,10 +204,20 @@ A future scheduler may persist tasks, dependencies, leases and recovery states, 
 
 Support supervised, managed and autonomous operation as explicit delegations of authority. Budget, scope, policy and irreversible actions remain subject to their authorization requirements. Autonomy is not a prerequisite for learning.
 
+**Trusted-release execution boundary (F-010).** Establish this boundary before any self-modification that affects governance, approvals, evaluations or evidence integrity. Today, dogfood runs in this repository execute the main checkout's `scripts/council.py`, while candidate code lives in a task worktree. That separates the candidate from the code that gates it only until the candidate merges. Nothing yet prevents candidate code or its tests from writing trusted state such as `~/.council/`, approvals or eval criteria. The boundary must:
+
+- Run the gate, review, approval and evidence-recording paths from a pinned released install (or a hash-verified copy), never from the candidate tree, and record that version in the run.
+- Keep candidate code and its tests from writing trusted policy, approvals, eval criteria, the quota ledger or the production event log, enforced where the host allows and reported as a limitation where it does not.
+- Require independent review and owner approval for changes to those paths, and keep the previous release available for rollback.
+
+Changes that only add new evidence, which no gate, approval or ownership decision reads, may proceed before F-010 under the current worktree separation, provided existing gate semantics stay unchanged. Examples are the A-1 read-only report and the A-2 dispatch events. Their tests must isolate state through `COUNCIL_STATE_PATH` and temporary directories. Increment 2, which records gate, verification and integration evidence, must wait for F-010.
+
 For Council's own development, keep the trusted release and candidate separate. Pin the trusted execution and governance version for a run. Independently test and review candidate changes; require human approval for changes to guardrails, evaluation criteria or learning promotion. Candidate-generated evidence cannot by itself authorize its own deployment. Keep the previous release available for rollback.
 
 ## 10. Decisions to validate before implementation
 
 Confirm manifest location and factory identity semantics; the workspace and source control manager contracts, source materialization fidelity, isolation and host compatibility; ledger schema, concurrency and failure policy; how to prove test and merge/release outcomes; which cost measurements providers actually expose; privacy and retention policy; baseline and learning evaluation design; and the precise compatibility surface of existing hosts. Use Council approach and Rank to challenge these proposals before coding.
+
+Decided on 2026-12-03: the factory remains checkout-rooted (manifest deferred); production event logs are per repository and append-only, with the global quota ledger unchanged; JSON Lines rather than a primary database; outcome levels are reported separately; feedback starts as manual owner records; and the trusted-release boundary comes before governance-affecting self-modification. The core programming environment is the subject of [ADR-001](adr/ADR-001-core-programming-environment.md): A-1 and A-2 remain in Python, and Python, C#/.NET and Go are evaluated before major architectural expansion.
 
 Do not change existing review or authorization policies merely by adopting this architecture document.
