@@ -140,6 +140,28 @@ Git directory are skipped with a warning unless `core.worktree` identifies the p
 The log excludes prompts, model output, stderr, file contents, credentials, environment variables,
 and file paths beyond the run folder name. The log is not tamper-evident before F-010.
 
+### Evidence report
+
+`python scripts/council.py report [--json] [--run <glob>]` summarizes the evidence in the main
+checkout's `.council/runs/*/` and, when present, the production event and write-failure logs. It is
+read-only: it never writes, creates, locks, renames or deletes anything. (`chair report` is a
+different command that records member outages.)
+
+The report has one table per record class and makes no cross-record claims. It shows worker
+completion from `*.meta.json` and, separately, from `dispatch.finished` events; integrity
+validation from task records and, separately, from `task.classified` events; final verdicts per
+reviewer (latest round only); journaled review operations from `chair.json` (journaled, not
+proof of dispatch); and the final `gate.json` decision per run (latest gate only; not linked to a
+task). Every figure shows `n=` and `unknown=`; a missing field counts as unknown, never as 0.
+First-pass acceptance, task-gate and task-review linkage, event coverage, integration, release and
+customer value are reported as `unknown` until increment 2 and F-009 record them.
+
+Archived records (`<name>.before-<op_id>`) are inventoried with unresolved provenance and are not
+counted. A file that keeps changing while it is read, or that does not parse, is reported as
+`malformed` and left out of the tables. `--json` prints `{"generated_at": ..., "report": {...}}`;
+the `report` object is byte-identical for identical inputs, includes a snapshot digest, and lists
+the source files behind every row.
+
 ## Chair Failover (opt-in)
 
 A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility. When the council skill runs a consult, task or review, it initializes this ledger right after creating the run folder and before dispatching anything.

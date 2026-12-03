@@ -1,0 +1,86 @@
+{
+  "about": "Frozen A-1 report corpus. Paths are relative to .council/. 'records' are written as indented JSON; 'raw' entries are written byte for byte (UTF-8, no newline translation); 'dirs' are created empty.",
+  "dirs": ["runs/20261104-empty"],
+  "records": {
+    "runs/20261101-alpha/chair.json": {
+      "version": 1, "run_id": "r-alpha", "chair": "claude", "epoch": 1,
+      "ops": [
+        {"id": "op1", "kind": "task", "member": "codex", "status": "done"},
+        {"id": "op2", "kind": "review", "member": "gemini", "status": "done"},
+        {"id": "op3", "kind": "review", "member": "claude", "status": "failed"},
+        {"id": "op4", "kind": "review", "member": "gemini", "status": "running"},
+        {"id": "op5", "kind": "task", "member": "codex", "status": "running"},
+        {"id": "op6", "kind": "review", "member": "claude"},
+        "not an operation"
+      ]
+    },
+    "runs/20261101-alpha/feature-codex.task.json": {
+      "member": "codex", "status": "DONE", "violations": [], "model": "gpt-5", "seconds": 100,
+      "staged_fingerprint": "fp-1"
+    },
+    "runs/20261101-alpha/feature-codex.task.json.before-op5": {
+      "member": "codex", "status": "VIOLATION", "violations": ["outside allowed paths: a", "outside allowed paths: b"],
+      "seconds": 90
+    },
+    "runs/20261101-alpha/feature-codex.superseded-op9.json": {
+      "member": "codex", "status": "SUPERSEDED", "violations": [], "seconds": 50
+    },
+    "runs/20261101-alpha/gemini.verdict.json": {"member": "gemini", "verdict": "pass", "fingerprint": "fp-1"},
+    "runs/20261101-alpha/claude.verdict.json": {"member": "claude", "verdict": "revise", "fingerprint": "fp-1"},
+    "runs/20261101-alpha/gemini.meta.json": {
+      "member": "gemini", "ok": true, "timed_out": false, "quota_hit": false, "auth_problem": false,
+      "refused": false, "seconds": 30.0, "model_used": "gemini-3"
+    },
+    "runs/20261101-alpha/claude.meta.json": {
+      "member": "claude", "ok": false, "timed_out": true, "quota_hit": false, "auth_problem": false,
+      "refused": false, "seconds": 600, "model_used": null
+    },
+    "runs/20261101-alpha/gate.json": {
+      "decision": "revise", "paused": ["1 of 2 required independent passes"], "staged_fingerprint": "fp-1"
+    },
+
+    "runs/20261102-beta/fix-claude.task.json": {
+      "member": "claude", "status": "VIOLATION",
+      "violations": ["outside allowed paths: x", "protected path changed: y"], "model": "opus", "seconds": 20
+    },
+    "runs/20261102-beta/fix2-claude.task.json": {"member": "claude", "status": "FAILED", "seconds": 5},
+    "runs/20261102-beta/legacy-codex.task.json": {"member": "codex", "violations": []},
+    "runs/20261102-beta/codex.meta.json": {"member": "codex", "ok": false, "quota_hit": true, "seconds": 12},
+    "runs/20261102-beta/gemini.meta.json": {"member": "gemini", "ok": false},
+    "runs/20261102-beta/ollama.meta.json": {"member": "ollama"},
+    "runs/20261102-beta/codex.verdict.json": {"member": "codex", "verdict": "reject"},
+    "runs/20261102-beta/gemini.verdict.json": {"verdict": "pass"},
+    "runs/20261102-beta/gate.json": {"decision": "pass"},
+    "runs/20261102-beta/sub/gate.json": {"decision": "pass"},
+
+    "runs/20261103-gamma/chair.json": {"version": 1, "ops": "not a list"},
+    "runs/20261103-gamma/gate.json": {"decision": "reject", "paused": ["unreconciled task op7"]},
+    "runs/20261103-gamma/gemini.meta.json": {
+      "member": "gemini", "ok": false, "timed_out": false, "quota_hit": false, "auth_problem": true,
+      "refused": false, "seconds": 3, "model_used": "gemini-3"
+    },
+    "runs/20261103-gamma/claude.meta.json": {
+      "member": "claude", "ok": false, "timed_out": false, "quota_hit": false, "auth_problem": false,
+      "refused": true, "seconds": 2, "model_used": "opus"
+    },
+    "runs/20261103-gamma/codex.meta.json": {
+      "member": "codex", "ok": false, "timed_out": false, "quota_hit": false, "auth_problem": false,
+      "refused": false, "seconds": 7, "model_used": "gpt-5"
+    },
+
+    "runs/20261105-epsilon/gate.json": {"paused": []},
+    "runs/20261105-epsilon/gemini.verdict.json": {"member": "gemini"}
+  },
+  "raw": {
+    "runs/README.txt": "Not a run folder.\n",
+    "runs/20261101-alpha/feature-codex.md.before-op5": "# earlier report\n",
+    "runs/20261101-alpha/gemini.prompt.md": "prompt text\n",
+    "runs/20261101-alpha/gemini.md": "answer text\n",
+    "runs/20261101-alpha/op-op4.oplock": "",
+    "runs/20261101-alpha/chair.lock": "",
+    "runs/20261102-beta/broken.task.json": "{\"member\": \"claude\", \"status\": ",
+    "runs/20261102-beta/notes.md": "notes\n",
+    "events/production-v1.jsonl": "{\"event_id\":\"e1\",\"event_type\":\"dispatch.finished\",\"kind\":\"task\",\"member\":\"codex\",\"model_used\":\"gpt-5\",\"ok\":true,\"quota_hit\":false,\"auth_problem\":false,\"refused\":false,\"run_ref\":\"20261101-alpha\",\"schema_version\":1,\"seconds\":100,\"tier\":\"standard\",\"timed_out\":false}\n{\"event_id\":\"e2\",\"event_type\":\"task.classified\",\"kind\":\"task\",\"member\":\"codex\",\"run_ref\":\"20261101-alpha\",\"schema_version\":1,\"task_status\":\"DONE\",\"tier\":\"standard\",\"violation_count\":0}\n{\"event_id\":\"e1\",\"event_type\":\"dispatch.finished\",\"kind\":\"task\",\"member\":\"codex\",\"model_used\":\"gpt-5\",\"ok\":true,\"quota_hit\":false,\"auth_problem\":false,\"refused\":false,\"run_ref\":\"20261101-alpha\",\"schema_version\":1,\"seconds\":100,\"tier\":\"standard\",\"timed_out\":false}\n{\"event_id\":\"e3\",\"event_type\":\"dispatch.finished\",\"kind\":\"review\",\"member\":\"gemini\",\"model_used\":null,\"ok\":false,\"quota_hit\":true,\"auth_problem\":false,\"refused\":false,\"run_ref\":\"20261102-beta\",\"schema_version\":1,\"seconds\":4,\"tier\":null,\"timed_out\":false}\n{\"event_id\":\"e9\",\"event_type\":\"dispatch.finished\",\"schema_version\":2}\nnot json at all\n{\"event_id\":\"e4\",\"event_type\":\"dispatch.finished\",\"kind\":\"review\",\"member\":\"gemini\",\"model_used\":\"gemini-3\",\"ok\":true,\"run_ref\":\"20261102-beta\",\"schema_version\":1,\"seconds\":10,\"tier\":null}\n{\"event_id\":\"e5\",\"event_type\":\"task.classified\",\"kind\":\"task\",\"member\":\"claude\",\"run_ref\":\"20261102-beta\",\"schema_version\":1,\"task_status\":\"VIOLATION\",\"violation_count\":2}\n{\"event_id\":\"e6\",\"event_type\":\"dispatch.fini",
+    "events/write-failures.jsonl": "{\"attempt_id\":\"a1\",\"event_id\":\"f1\",\"event_type\":\"dispatch.finished\",\"reason\":\"TimeoutError\",\"recorded_at\":\"2026-11-02T00:00:00+00:00\"}\n{\"attempt_id\":\"a2\",\"event_id\":\"f2\",\"event_type\":\"task.classified\",\"reason\":\"OSError\",\"recorded_at\":\"2026-11-02T00:00:01+00:00\"}\n"
+  }
+}

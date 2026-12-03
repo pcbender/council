@@ -126,6 +126,8 @@ A report reads a point-in-time snapshot and labels it. Concurrent changes must n
 
 This certifies consistency within each run, not a single global instant across runs. Runs are independent records, so the report states this.
 
+The first report (A-1) makes no cross-record claims: each figure derives from one record class, and no figure joins two files. Per-file consistency therefore suffices: each file is read between two stats and reread if it changes, and the event logs are read once up to their last complete line. The per-run double-read certification above is required only for future cross-record claims, and only once writers expose a settled publication boundary. Until then, two identical scans can still certify a writer paused mid-publication ([B-25](backlog.md#b-25-open-review-findings-on-the-04-α-plan) item 1).
+
 ### Outcome evidence
 
 Each [outcome level](vision.md#three-kinds-of-institutional-intelligence) is reported separately, from its own trusted evidence. A report never infers a higher level from a lower one.

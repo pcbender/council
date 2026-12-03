@@ -57,9 +57,13 @@ HERE = Path(__file__).resolve().parent
 if sys.flags.isolated:
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE))
+# `report` is read-only: it must not create scripts/__pycache__ when importing its modules.
+if sys.argv[1:2] == ["report"]:
+    sys.dont_write_bytecode = True
 
 import council_events
 import council_install
+import council_report
 from council_quota import assess_quota, quota_lines
 from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
 
@@ -1479,6 +1483,56 @@ def _run_test_process(test_cmd: str, wt: Path, timeout_s: float) -> tuple[int, s
         return -1, "", True
 
 
+def _replace_file(src: Path, dst: Path) -> None:
+    """Replace `dst` with `src`, using Windows POSIX-semantics rename when available so a
+    concurrent read-only report handle with FILE_SHARE_DELETE does not cause PermissionError."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    k32.SetFileInformationByHandle.restype = wintypes.BOOL
+    k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    invalid_handle = wintypes.HANDLE(-1).value
+    handle = k32.CreateFileW(os.fspath(src), 0x00010000, 7, None, 3, 0x80, None)
+    if handle is None or handle == invalid_handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        name_bytes = os.path.abspath(dst).encode("utf-16-le")
+        buf = name_bytes + b"\x00\x00"
+
+        class _FileRenameInfoEx(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wintypes.DWORD),
+                ("RootDirectory", wintypes.HANDLE),
+                ("FileNameLength", wintypes.DWORD),
+                ("FileName", ctypes.c_ubyte * len(buf)),
+            ]
+
+        info = _FileRenameInfoEx(
+            0x03,  # FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+            None,
+            len(name_bytes),
+            (ctypes.c_ubyte * len(buf)).from_buffer_copy(buf),
+        )
+        ok = k32.SetFileInformationByHandle(handle, 22, ctypes.byref(info), ctypes.sizeof(info))
+        err = 0 if ok else ctypes.get_last_error()
+    finally:
+        k32.CloseHandle(handle)
+    if not ok:
+        if err in (50, 87):  # ERROR_NOT_SUPPORTED / ERROR_INVALID_PARAMETER on older FS
+            os.replace(src, dst)
+            return
+        raise ctypes.WinError(err)
+
+
 def _write_utf8_atomic(target: Path, text: str, *, preserve_mode: bool = False) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
@@ -1495,7 +1549,7 @@ def _write_utf8_atomic(target: Path, text: str, *, preserve_mode: bool = False) 
         return
     with open(tmp, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
-    os.replace(tmp, target)
+    _replace_file(tmp, target)
 
 
 def _exec_ollama_tool(name: str, raw_args, wt: Path, allowed: list[str],
@@ -5567,6 +5621,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--block", help="claim the blocked step this dispatch resumes (printed by chair resume)")
 
     add_chair_commands(sub)
+    council_report.add_command(sub)
     council_install.add_commands(sub)
     return parser
 
@@ -5591,6 +5646,8 @@ def main() -> int:
     args = build_parser().parse_args()
     if args.cmd in ("install", "update", "uninstall", "build-release"):
         return council_install.run(args, SKILL_ROOT, _file_lock, _write_utf8_atomic, DEFAULT_CONFIG)
+    if args.cmd == "report":  # read-only; needs no member configuration
+        return council_report.run(args, git_executable=_git_executable())
     try:
         config = load_config()
     except (OSError, ValueError) as exc:
