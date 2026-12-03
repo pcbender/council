@@ -36,12 +36,13 @@ RELEASE_REPO = "pcbender/council"
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
 EVENTS_MODULE = "scripts/council_events.py"
+REPORT_MODULE = "scripts/council_report.py"
 RELEASE_FILES = ("README.md", "SKILL.md", "VERSION", "council.config.json",
-                 "scripts/council.py", EVENTS_MODULE, "scripts/council_install.py", "scripts/policy_gate.py",
-                 "scripts/pi_chair_tools.py", "scripts/pi_chair_assets.py")
+                 "scripts/council.py", EVENTS_MODULE, REPORT_MODULE, "scripts/council_install.py",
+                 "scripts/policy_gate.py", "scripts/pi_chair_tools.py", "scripts/pi_chair_assets.py")
 QUOTA_MODULES = ("scripts/council_quota.py", "scripts/council_quota_probes.py")
 # The evaluation stager uses this existing list to copy the runner's companion modules.
-QUOTA_FILES = (*QUOTA_MODULES, EVENTS_MODULE)
+QUOTA_FILES = (*QUOTA_MODULES, EVENTS_MODULE, REPORT_MODULE)
 MAX_RELEASE_SIZE = 4 * 1024 * 1024
 
 

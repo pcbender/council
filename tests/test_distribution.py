@@ -58,6 +58,17 @@ class DistributionTest(unittest.TestCase):
                                 cwd=self.project, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_packaged_cli_imports_the_report(self):
+        self.assertIn(installer.REPORT_MODULE, installer.RELEASE_FILES)
+        release = self.bundle("1.2.3", "report")
+        payload = self.root / "report-install"
+        installer._unpack_release(release.read_bytes(), payload, "1.2.3")
+        self.assertTrue((payload / installer.REPORT_MODULE).is_file())
+        result = subprocess.run([sys.executable, "-I", str(payload / "scripts" / "council.py"), "report", "--help"],
+                                cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--run", result.stdout)
+
     def test_eval_staged_cli_imports_production_events(self):
         from evals.runner import stage_skill
 

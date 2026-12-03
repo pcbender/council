@@ -37,6 +37,7 @@ Modes:
 - `council <question>` — **Ask**: open deliberation on an architectural or design question.
 - `council task <what to do>` — **Direct task**: skip deliberation when the spec is already clear and dispatch straight to a worker worktree.
 - `council review` — **Review**: structured verdicts from both voting council members on the staged diff, followed by `gate`.
+- `council report` — **Evidence report**: run `python "SKILL_DIR/scripts/council.py" report [--json] [--run <glob>]` (read-only; no ledger or `--epoch`) for per-record-class counts from run artifacts and production events. It makes no cross-record claims; linkage and first-pass acceptance show as `unknown`.
 
 ## 1. Consult mode (`approach` / `ask`)
 

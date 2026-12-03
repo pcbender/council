@@ -131,20 +131,20 @@ Reconciled with the [strategic roadmap](roadmap.md) after the 2026-12-03 factory
 
 ### B-25 Open review findings on the 0.4-α plan
 
-Status: **Open**. The amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md) merged with findings logged, by the product owner's decision, after two review rounds (run `20261203-factory-amendments-review`: gemini PASS; codex REVISE in round 2). Resolve these in the A-2 and A-1 task briefs, before dispatch, and have the A-1/A-2 reviewers confirm them:
+Status: **Resolved** (pending the A-1 reviewers' confirmation). The amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md) merged with findings logged, by the product owner's decision, after two review rounds (run `20261203-factory-amendments-review`: gemini PASS; codex REVISE in round 2). Resolve these in the A-2 and A-1 task briefs, before dispatch, and have the A-1/A-2 reviewers confirm them:
 
-1. **A-1 snapshot:** two identical scans can certify a writer paused mid-publication (a ledgered retry whose new record holds the canonical name while the ledger still assigns it to the old attempt; gate and unledgered writers with no running operation). Require a settled publication boundary for any cross-file claim, or make no cross-file claims.
-2. **A-1 join keys:** the ledger does not reference overwritten `*.meta.json`, unledgered artifacts carry no dispatch ID, and run plus unit repeats across retries. Keep unprovable legacy matches unresolved.
-3. **A-1 gate linkage:** `gate.json` records no gate workspace, and `cmd_gate` journals no operation. Report gate decisions independently; defer task linkage to increment 2's versioned gate record.
-4. **A-1 archived records:** the `.before-<op_id>` suffix names the displacing operation, not the producer. Use only an explicit producing-operation reference; otherwise mark provenance unresolved.
-5. **A-1 event coverage:** the first recorded event cannot mark the start of coverage, and "any matching event" hides a missing event type or a pending append. Measure coverage per event type from an independent instrumentation boundary, or report it as unknown.
-6. **A-1 review counts:** a ledger review entry is journaled before dispatch and can abort; the ledger's working fingerprint differs from the task record's staged fingerprint. Count journaled review operations, not dispatches, and leave author attribution unknown unless it is provable.
-7. **Publish recovery (production workspaces):** a ref rolled back to its expected old value after a successful, unreceipted publish looks unpublished. Require durable evidence of this attempt's ref transition; otherwise the attempt is indeterminate.
+1. ~~**A-1 snapshot:** two identical scans can certify a writer paused mid-publication (a ledgered retry whose new record holds the canonical name while the ledger still assigns it to the old attempt; gate and unledgered writers with no running operation). Require a settled publication boundary for any cross-file claim, or make no cross-file claims.~~ **Resolved by narrowing A-1:** A-1 makes no cross-file claims, so per-file consistency suffices; [factory architecture §5](factory-architecture.md#consistent-report-snapshots) requires a settled publication boundary before any future cross-record claim.
+2. ~~**A-1 join keys:** the ledger does not reference overwritten `*.meta.json`, unledgered artifacts carry no dispatch ID, and run plus unit repeats across retries. Keep unprovable legacy matches unresolved.~~ **Resolved by narrowing A-1:** no joins; each record class is reported as stored.
+3. ~~**A-1 gate linkage:** `gate.json` records no gate workspace, and `cmd_gate` journals no operation. Report gate decisions independently; defer task linkage to increment 2's versioned gate record.~~ **Resolved by narrowing A-1:** gate decisions are reported per run, labelled "latest gate only; not linked to a task"; task↔gate linkage is `unknown` until increment 2.
+4. ~~**A-1 archived records:** the `.before-<op_id>` suffix names the displacing operation, not the producer. Use only an explicit producing-operation reference; otherwise mark provenance unresolved.~~ **Resolved by narrowing A-1:** archived records are inventoried with provenance `unresolved` and excluded from the tables.
+5. ~~**A-1 event coverage:** the first recorded event cannot mark the start of coverage, and "any matching event" hides a missing event type or a pending append. Measure coverage per event type from an independent instrumentation boundary, or report it as unknown.~~ **Resolved by narrowing A-1:** event coverage is reported as `unknown`; event tables are never joined with artifact tables.
+6. ~~**A-1 review counts:** a ledger review entry is journaled before dispatch and can abort; the ledger's working fingerprint differs from the task record's staged fingerprint. Count journaled review operations, not dispatches, and leave author attribution unknown unless it is provable.~~ **Resolved by narrowing A-1:** journaled review operations are counted by member and status, labelled "journaled, not proof of dispatch"; task↔review linkage is `unknown`.
+7. ~~**Publish recovery (production workspaces):** a ref rolled back to its expected old value after a successful, unreceipted publish looks unpublished. Require durable evidence of this attempt's ref transition; otherwise the attempt is indeterminate.~~ **Resolved in the documentation:** the [publish-recovery contract](production-workspaces.md) now requires durable evidence that the update never happened before an attempt counts as *not published*, and adds the crash-after-update-then-rollback test case.
 8. ~~**A-2 ignore check:** verify that every telemetry path the writer may create (both lock files and the failure log) is Git-ignored, not only the JSONL file.~~ **Resolved in A-2** (run `20261203-a2-production-events`).
 9. ~~**A-2 location:** `home_checkout()` falls back to a linked worktree's root when the Git directory's basename is not `.git`. Resolve the primary checkout from Git worktree metadata, or visibly skip telemetry.~~ **Resolved in A-2**: resolved from `git worktree list`, with a visible skip otherwise.
-10. **Minor:** the snapshot text should name the `report` object, not the whole `--json` output, as the byte-identical part.
+10. ~~**Minor:** the snapshot text should name the `report` object, not the whole `--json` output, as the byte-identical part.~~ **Resolved in A-1:** the plan and README name the `report` object as the byte-identical part; `generated_at` sits outside it.
 
-The chair's recommended resolution for items 1–6 is to narrow A-1 to per-record-class facts with no cross-record linkage. Linkage, first-pass acceptance and event coverage would then be reported as unknown until increment 2.
+The chair's recommended resolution for items 1–6, to narrow A-1 to per-record-class facts with no cross-record linkage, was adopted with the product owner's approval to proceed with A-1. Linkage, first-pass acceptance and event coverage are reported as unknown until increment 2.
 
 ### B-26 A-2 telemetry follow-ups
 
@@ -155,6 +155,12 @@ Status: **Open** (minor). These were logged at A-2's final review round under bo
 - When `_file_lock` creates `.council/events/`, the parent of that new directory is not fsynced. Fsync new parent directories, or document that this is best effort.
 
 New engineering obligations from the review are tracked as roadmap items rather than duplicated here: durable per-repository production events (A-2), the read-only evidence report (A-1), schema versions on task and gate records (increment 2), the trusted-release execution boundary (F-010) and ADR-001 (F-011).
+
+### B-27 A-1 report follow-ups
+
+Status: **Open** (minor/edge-case). Logged at A-1's round-4 review (`20261203-a1-report`):
+
+- On Windows volumes that advertise POSIX rename support (`FILE_SUPPORTS_POSIX_UNLINK_RENAME`), an older Council process still publishing `chair.json` with `os.replace()` can fail if a newer `council report` holds `chair.json` open concurrently. Once all active Council processes use `_replace_file()` (`FileRenameInfoEx`), this mixed-version window closes; if mixed-version coexistence is needed, gate live ledger reads on a version/writer marker or skip live locked ledgers.
 
 ## Shipped work relevant to this backlog
 
