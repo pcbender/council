@@ -130,6 +130,16 @@ Because subscription rate limits are account-wide across repositories, `council.
 
 Models can share an account or group quota. Antigravity's Claude and GPT group is part of the Google sign-in. Assess the assigned model's applicable buckets and the reviewers' capacity before selecting a route. Keep task fit and the run's voting policy in the assignment decision. A fresh, known exhausted route stops dispatch before worktree creation. Near-limit routes warn, and critical shared buckets admit one Council dispatch at a time. Unknown quota falls back to the existing dispatch behavior. The dispatch commands accept `--ignore-quota` for an explicit override. The provider still applies its limits.
 
+### Local production events
+
+Council appends dispatch and task classification events to `.council/events/production-v1.jsonl`
+in the repository's primary checkout. The log is local and append-only, with no pruning or rotation.
+Council skips recording with one stderr warning when `.council/` or any event path it would create
+is missing Git ignore coverage. Dispatches from linked worktrees of repositories with a separate
+Git directory are skipped with a warning unless `core.worktree` identifies the primary checkout.
+The log excludes prompts, model output, stderr, file contents, credentials, environment variables,
+and file paths beyond the run folder name. The log is not tamper-evident before F-010.
+
 ## Chair Failover (opt-in)
 
 A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility. When the council skill runs a consult, task or review, it initializes this ledger right after creating the run folder and before dispatching anything.
