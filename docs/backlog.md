@@ -80,37 +80,40 @@ The skill already directs the chair to take over after a worker fails two rounds
 
 ## Recommended execution order
 
-Updated by the chair on 2026-12-03 after A-2 ([PR #30](https://github.com/pcbender/council/pull/30)) and A-1 ([PR #31](https://github.com/pcbender/council/pull/31)) merged, which opened [increment 1](roadmap.md#increments-after-04-α). It folds the v0.2.1 ranking (`20261201-1102-rank-backlog`) into the roadmap's increment sequence and has not yet been re-ranked by the voting members; confirm it with `council rank backlog docs/backlog.md`. Items shipped since the v0.2.1 ranking (false self-review reports, auth-recovery races, half-removed worktree cleanup, review timeout scaling) and B-10/B-11 (decided) are listed under [shipped work](#shipped-work-relevant-to-this-backlog). Roadmap items appear where they share the engineering sequence.
+From the Council backlog ranking `20261203-1530-rank-increment1` (chair claude; codex and gemini both participated), run after A-2 ([PR #30](https://github.com/pcbender/council/pull/30)) and A-1 ([PR #31](https://github.com/pcbender/council/pull/31)) merged and opened [increment 1](roadmap.md#increments-after-04-α). It replaces the v0.2.1 ranking (`20261201-1102-rank-backlog`). Work shipped since then and B-10/B-11 (decided) are under [shipped work](#shipped-work-relevant-to-this-backlog). Roadmap items appear where they share the engineering sequence. Ranks are merge priority for ready work; items in different lanes run in parallel.
 
-| Rank | ID | Work item | Rationale and dependencies | Batch |
+| Rank | ID | Work item | Rationale and dependencies | Lane / PR |
 | ---: | --- | --- | --- | --- |
-| 1 | B-12 / W-002 | Speed up the test suite | Increment 1. Split Git-independent tests from real Git integration tests with fast and full commands; makes every later change cheaper and produces the fixture half of the W-001 profile. Can run in parallel with #2 (disjoint paths). | Inc. 1 |
-| 2 | B-04 | Contain processes that outlive a worker run | Increment 1. Gates increment 2 and any scoring of live outcomes. | Inc. 1 |
-| 3 | B-02, B-03 | Label or resolve the remaining false VIOLATION sources | Increment 1. B-02: add the regression case for test runs that escape the offline guard. B-03: decide the downgrade policy, or label the case in integrity results. Must precede #5 so baseline trials aren't misgraded. | A |
-| 4 | W-001 | Profile Git and fixture overhead (roadmap) | Increment 1. Git share of median task wall time per platform, fixture overhead and subprocess counts; uses the test split from #1. Feeds the workspace investigation trigger (increment 3). | Inc. 1 |
-| 5 | B-22 | Capture the baseline for the current skill | Increment 1. Stub suite plus a budgeted live subset, after #3. Required before any routing or skill change is evaluated. B-18 can be decided during this run. | Inc. 1 |
-| 6 | B-13 | Reject a linked `references/` directory at release build time | Small packaging fix. Gates F-010, which gates increment 2. | C |
-| 7 | B-14 | Simplify and harden policy-gate shell parsing | Gates F-010. Modularize the lexer/splitter (updating installer packaging alongside #6), keep known checkouts across `if ($?)`, close indirect command/env edge cases, guard `main()`. Review parser changes separately. | C |
-| 8 | B-26 | A-2 telemetry follow-ups | Minor. Fix before increment 2 extends the event log with lifecycle events. | |
-| 9 | B-27 | A-1 report mixed-version follow-up | Edge case (codex rated it major in A-1 round 4). Closes on its own once every active Council process uses `_replace_file()`; act only if mixed-version coexistence must be supported. | |
-| 10 | B-23 | Extend the cases from real Council runs | Turn fixed dogfood failures into sanitized regression cases after #5 so the baseline stays reproducible. | |
-| 11 | B-24 | Define the review rule for skill changes | Use #5 and #10 to evaluate acceptance criteria, document the pre-PR check, and add line and token counts before tuning `SKILL.md`. | |
-| 12 | B-18 | Choose an invocation policy per host | Decision only (can be decided during #5). Resolve before tuning discovery cues in #17. | |
-| 13 | B-17, B-06 (docs), B-01 | Instruction correctness fixes | Separate REJECT from REVISE in review mode; the B-06 `SKILL.md`/`README.md` findings from the Pi chair docs review; document supported shells for printed `chair` commands. Small, but they change `SKILL.md`, so land them either just before #5 (the baseline measures corrected text) or after it with a re-run of the affected cases. | D |
-| 14 | B-07 | Let the chair take over a worker task | Takeover provenance; gates any scheduler (0.9). Preserves review requirements. | |
-| 15 | B-05 | Automatically hand off an unavailable chair | Decisions first: headroom threshold and whether to launch the successor or wait for it. | |
-| 16 | B-08 | Allow reduced review quorum during a member outage | Needs #14. The reduced quorum must be recorded as its own evidence. | |
-| 17 | B-19 | Improve skill discovery cues | Needs #12, plus #5, #10 and #11. | |
-| 18 | B-20 | Move optional skill instructions into references | Needs #6, #5 and the handoff design from #15. | |
-| 19 | B-21 | Shorten the skill and automate repeatable steps | Use #10 and #11 to check for regressions after #17 and #18. | |
-| 20 | B-06 (code) | Chair continuity code follow-ups | Minors and nits from chair continuity steps 2–3 (ledger schema version, stale `chair reconcile` suggestion, fingerprint pinning, pi-policy cleanup). Fold the ledger schema version into increment 2's versioned records where it fits. | |
-| 21 | B-09 | Add an OpenRouter worker | Optional non-voting capacity last; requires per-repo Tier 2 approval, spend caps, secret exclusion and zero-data-retention controls. | |
+| 1 | B-04 | Contain processes that outlive a worker run | Increment 1. Gates live outcome scoring and increment 2. Includes the POSIX descendant gap logged in B-06. | 1: own PR |
+| 2 | W-001 | Profile Git and fixture overhead (roadmap), pre-change sample | Increment 1. Take the profile before #3 changes fixtures so it has a comparable before sample; finish it with #3's measurements. Feeds the workspace investigation trigger (increment 3). | 2 |
+| 3 | B-12 / W-002 | Speed up the test suite | Increment 1. Target the fixtures #2 shows are expensive; split Git-independent from real Git integration tests with fast and full commands. The full suite still runs at the final gate. | 2: own PR |
+| 4 | B-02, B-03 | Label or resolve the remaining false VIOLATION sources | Increment 1. B-02: the regression case for test runs that escape the offline guard. B-03: stay fail-closed for increment 1 and label chair-attributable changes in integrity results; downgrade only if attribution can preserve escape detection. | 3: integrity PR |
+| 5 | B-13 | Reject a linked `references/` directory at release build time | Gates F-010 and B-20. Start during increment 1 so F-010 is ready when increment 1 closes. | 4: own PR |
+| 6 | B-14 | Simplify and harden policy-gate shell parsing | Gates F-010. Modularize the lexer/splitter, keep known checkouts across `if ($?)`, close indirect command/env edge cases, cap parser work, guard `main()`, and verify the helper ships in a packaged install. Reviewed separately from #5. | 4: own PR |
+| 7 | B-22 | Capture the baseline for the current skill | Increment 1. Baseline the **current, unchanged** skill, with skill, harness, hosts and models pinned. Stub trials can start early; score the live subset after #1 and #4. Decide B-18 during the run. Archive the baseline before any skill or case edit. | After #1, #4 |
+| 8 | F-010 | Trusted-release execution boundary (roadmap) | After #5 and #6. With increment 1 complete, opens increment 2. | Own PR |
+| 9 | B-26 | A-2 telemetry follow-ups | Before increment 2 expands the event writer; land evidence-path changes under F-010. | Own PR |
+| 10 | B-27 | A-1 report mixed-version follow-up | Decide before mixed-version dogfooding whether coexistence must be supported. If not, verify active publishers use `_replace_file()` and close it without a patch. | Decision |
+| 11 | B-17, B-06 (docs), B-01 | Instruction correctness fixes | Right after #7 is archived, then re-run the affected cases against the baseline for a before-and-after comparison. Separate REJECT from REVISE in review mode; the B-06 `SKILL.md`/`README.md` findings from the Pi chair docs review; document supported shells for printed `chair` commands. | Docs PR |
+| 12 | B-23 | Extend the cases from real Council runs | After #7 archives the original case set. | Own PR |
+| 13 | B-24 | Define the review rule for skill changes | Uses #7 and #12 to evaluate acceptance criteria; line and token counts; the pre-PR comparison command. | Own PR |
+| 14 | B-06 (code) | Chair continuity correctness | The policy-gate commit/transfer race, ledger compatibility and schema version (align with increment 2's versioned records), the stale `chair reconcile` suggestion, then the remaining nits. Before #16. Disjoint from #15. | Focused PRs |
+| 15 | B-07 | Let the chair take over a worker task | Takeover provenance; gates any scheduler (0.9). Validate against #1's task-finish guarantees. | Own PR |
+| 16 | B-05 | Automatically hand off an unavailable chair | Decide the headroom threshold and launch-vs-wait behavior first; implement after #14. | Own PR |
+| 17 | B-08 | Allow reduced review quorum during a member outage | Design can start anytime; integrate after #15. The reduced quorum must be recorded as its own evidence. | Own PR |
+| 18 | B-18 | Choose an invocation policy per host | If not decided during #7. Apply any configuration change after the baseline and before #19. | Decision |
+| 19 | B-19 | Improve skill discovery cues | After #18; measured against #7 with #12 and #13. | Own PR |
+| 20 | B-20 | Move optional skill instructions into references | After #5, #7 and #16's handoff design. | Own PR |
+| 21 | B-21 | Shorten the skill and automate repeatable steps | After #19 and #20; verified with #12 and #13. | Own PR |
+| 22 | B-09 | Add an OpenRouter worker | Optional non-voting capacity last; requires per-repo Tier 2 approval, spend caps, secret exclusion and zero-data-retention controls. | Own PR |
 
-Batches: **Inc. 1** = increment 1 items, run in parallel where paths are disjoint; **A** = the task-finish VIOLATION fixes (foundation shipped in PR #18); **C** = one PR for the installer and policy gate; **D** = one docs PR for instruction correctness.
+Lanes 1–4 run in parallel during increment 1; sequence edits that share runner tests or fixtures. Keep #19–#21 in separate PRs so each effect is measured on its own.
+
+Ranking decisions (see the run's `synthesis.md`): the baseline comes before the instruction fixes (codex; gemini and the chair had proposed the reverse), following the roadmap rule to baseline the current trusted Council before behavior changes; W-001 starts before B-12 (codex); F-010 is scheduled explicitly and B-13/B-14 start during increment 1 (all three); B-27 becomes a decision (gemini, codex).
 
 Waiting and recurring items:
-- **B-16 Enable confined test execution for Gemini workers** once Antigravity's per-session allow rules via `agy --settings` are verified and confinement is proven.
-- **B-15 Recheck Codex and Antigravity adapter flags** after each major host release before the next live run for that host.
+- **B-16 Enable confined test execution for Gemini workers** once Antigravity's per-session allow rules via `agy --settings` can be tested; enable test commands only after verifying both that the intended command runs and that confinement blocks out-of-scope actions.
+- **B-15 Recheck Codex and Antigravity adapter flags** after each major host release, before the next live run for that host (including B-22's live subset).
 
 ## Factory roadmap alignment
 
