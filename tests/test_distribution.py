@@ -25,7 +25,10 @@ import policy_gate  # noqa: E402
 
 class DistributionTest(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="Council Test ")
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        self.assertNotEqual(temp_root, Path(__file__).resolve().parents[1],
+                            "Tests need a system or worker temporary directory")
+        temporary = tempfile.TemporaryDirectory(prefix="Council Test ", dir=temp_root)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.home = self.root / "User Home [1]"
@@ -46,6 +49,22 @@ class DistributionTest(unittest.TestCase):
             files = set(archive.namelist())
         self.assertTrue({"scripts/pi_chair_tools.py", "scripts/pi_chair_assets.py"} <= files)
         self.assertFalse(any(name.endswith(".js") for name in files))
+
+    def test_packaged_cli_imports_production_events(self):
+        release = self.bundle("1.2.3", "events")
+        payload = self.root / "events-install"
+        installer._unpack_release(release.read_bytes(), payload, "1.2.3")
+        result = subprocess.run([sys.executable, "-I", str(payload / "scripts" / "council.py"), "--help"],
+                                cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_eval_staged_cli_imports_production_events(self):
+        from evals.runner import stage_skill
+
+        staged, = stage_skill(self.project, "codex")
+        result = subprocess.run([sys.executable, "-I", str(staged / "scripts" / "council_real.py"), "--help"],
+                                cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def cli(self, script, *args):
         return subprocess.run([sys.executable, "-B", str(script), *args, "--home", str(self.home)],
@@ -91,7 +110,7 @@ class DistributionTest(unittest.TestCase):
         release = self.bundle("1.0.0", "quota")
         payload = self.root / "quota-payload"
         installer._unpack_release(release.read_bytes(), payload, "1.0.0")
-        for name in installer.QUOTA_FILES:
+        for name in installer.QUOTA_MODULES:
             self.assertTrue((payload / name).is_file())
             (payload / name).unlink()
         with self.assertRaisesRegex(ValueError, "Incomplete Council quota modules"):
@@ -100,7 +119,7 @@ class DistributionTest(unittest.TestCase):
         incomplete = io.BytesIO()
         with zipfile.ZipFile(release) as src, zipfile.ZipFile(incomplete, "w") as out:
             for name in src.namelist():
-                if name not in installer.QUOTA_FILES:
+                if name not in installer.QUOTA_MODULES:
                     out.writestr(name, src.read(name))
         with self.assertRaisesRegex(ValueError, "Incomplete Council quota modules"):
             installer._unpack_release(incomplete.getvalue(), self.root / "incomplete", "1.0.0")
