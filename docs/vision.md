@@ -1,0 +1,62 @@
+# Council — A learning, distributed AI software factory that builds itself
+
+Status: proposed product direction, December 2026. See [factory architecture](factory-architecture.md) and [strategic roadmap](roadmap.md).
+
+## The proposition
+
+Council turns a software concept into a persistent, governed production environment that uses the AI subscriptions, local models, computing resources and development tools available to its owner. The factory learns from actual production and customer outcomes, and uses that experience to make better decisions about what to build, how to build it, and what it will cost to deliver.
+
+The product owner defines the desired outcomes and retains authority over consequential commitments. Agents are replaceable participants in a durable factory, not the owners of its knowledge or state.
+
+The goal is not simply more code, more agent activity or greater autonomy. It is more customer value delivered reliably, at an understood cost and within agreed constraints.
+
+## The user experience
+
+A developer opens a coding agent or a standalone Council interface in a new or existing project directory and invokes `council init`. Council establishes a factory identity, inventories resources, elicits the product concept and constraints, and proposes the tools and capabilities needed to produce, verify and deliver the product. Missing tools and permissions are surfaced; provisioning that changes the environment requires appropriate authorization. A factory may be initialized before all resources are ready.
+
+The user can return through a different supported agent without losing the product definition, work history, decisions or production state. A factory can operate under direct supervision or within delegated budgets and policies. It must remain useful even with one available coding provider, while honestly reporting any independent verification it cannot perform.
+
+Examples of questions a mature factory should answer:
+
+- What should we build next, based on customer feedback, product goals and dependencies?
+- Which available model, tools and workflow are most effective for this assignment, and why?
+- How much will it cost to deliver version 2.1 by January 1, and how confident are we?
+- What scope can we deliver within a fixed budget and deadline?
+- What did we learn from the last release, and what should we change in our process?
+
+## Value beyond agent orchestration
+
+Parallel agents, persistent memory, tool use and multi-provider routing are increasingly common. Council should not claim uniqueness for those features alone. Hermes, OpenClaw, native coding-agent subagents and other software factories are relevant alternatives or potential integration surfaces.
+
+Council's differentiation is a product hypothesis to prove through use: a portable, evidence-driven production institution that gets better at employing intelligence over time. It combines product prioritization, governed delivery, resource economics, empirical learning and calibrated forecasting. The value lies in demonstrably better outcomes rather than the number of agents or tools it integrates.
+
+Where an existing system supplies a useful capability, prefer integration over duplicating it. Council is not intended to become a general personal assistant, a model inference engine, a new chat platform, a billing platform, or a replacement for Git, CI or the coding agents themselves.
+
+## Foundational principles
+
+1. **Self-provisioning.** Establish the production capabilities required by a particular product; verify readiness, not merely configuration.
+2. **Distributed.** Allocate work among eligible heterogeneous resources based on task fit, evidence, availability, quota, cost and policy.
+3. **Governed.** Separate responsibilities where independence matters. Verify work against explicit requirements and preserve human authority, auditability and approval gates.
+4. **Learning.** Record predictions and observable outcomes. Improve both what the factory produces and how it produces it.
+5. **Predictive.** Make evidence-based, uncertainty-aware forecasts of scope, cost, capacity and delivery; distinguish estimates from approved commitments.
+6. **Self-hosting.** Use Council to manufacture Council. The first factory is the Council repository itself.
+
+## Three kinds of institutional intelligence
+
+**Product intelligence** learns what is valuable. Customer feedback, support reports, usage evidence and business objectives inform Rank and release scope. Expected value is compared with actual customer outcomes.
+
+**Production intelligence** learns how to deliver. Assignment outcomes, tests, reviews, rework, time and resource consumption inform model selection, task granularity, context preparation, toolchains and verification strategies.
+
+**Institutional intelligence** connects the two. Record consequential predictions before execution and compare them with reality afterward. Preserve the reasons for decisions, not merely their results. Learn across releases; optionally share sanitized production experience across factories without sharing product knowledge or source code.
+
+A model's claim of success is not proof of success. Neither a passing review nor a merged patch necessarily demonstrates customer value. Measurement must preserve these distinctions, and unknown evidence must remain unknown.
+
+## Dogfooding as a development strategy
+
+Council's current implementation is the seed factory. Each useful increment should be used to develop the next increment as early as practical. Record the baseline before changing behavior; use independent evaluations and measurable outcomes to judge improvements.
+
+The trusted released factory builds a candidate successor. A candidate must not approve itself, weaken its own safeguards, or redefine the success criteria against which it is evaluated. Changes to governance, permissions, evidence integrity and learning policies require independent review and appropriate human approval. Preserve a rollback path.
+
+Success is demonstrated by trends in accepted work, total cost, delivery time, rework, human intervention, escaped defects, forecast calibration and observed customer value, with uncertainty and tradeoffs visible. These are goals and measures, not claims about current performance.
+
+The strategic roadmap describes an incremental route from Council v0.3.0, while the [engineering backlog](backlog.md) remains the source of outstanding implementation and reliability work.
