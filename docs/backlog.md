@@ -140,11 +140,19 @@ Status: **Open**. The amendments and the [0.4-α plan](plans/0.4-alpha-evidence.
 5. **A-1 event coverage:** the first recorded event cannot mark the start of coverage, and "any matching event" hides a missing event type or a pending append. Measure coverage per event type from an independent instrumentation boundary, or report it as unknown.
 6. **A-1 review counts:** a ledger review entry is journaled before dispatch and can abort; the ledger's working fingerprint differs from the task record's staged fingerprint. Count journaled review operations, not dispatches, and leave author attribution unknown unless it is provable.
 7. **Publish recovery (production workspaces):** a ref rolled back to its expected old value after a successful, unreceipted publish looks unpublished. Require durable evidence of this attempt's ref transition; otherwise the attempt is indeterminate.
-8. **A-2 ignore check:** verify that every telemetry path the writer may create (both lock files and the failure log) is Git-ignored, not only the JSONL file.
-9. **A-2 location:** `home_checkout()` falls back to a linked worktree's root when the Git directory's basename is not `.git`. Resolve the primary checkout from Git worktree metadata, or visibly skip telemetry.
+8. ~~**A-2 ignore check:** verify that every telemetry path the writer may create (both lock files and the failure log) is Git-ignored, not only the JSONL file.~~ **Resolved in A-2** (run `20261203-a2-production-events`).
+9. ~~**A-2 location:** `home_checkout()` falls back to a linked worktree's root when the Git directory's basename is not `.git`. Resolve the primary checkout from Git worktree metadata, or visibly skip telemetry.~~ **Resolved in A-2**: resolved from `git worktree list`, with a visible skip otherwise.
 10. **Minor:** the snapshot text should name the `report` object, not the whole `--json` output, as the byte-identical part.
 
 The chair's recommended resolution for items 1–6 is to narrow A-1 to per-record-class facts with no cross-record linkage. Linkage, first-pass acceptance and event coverage would then be reported as unknown until increment 2.
+
+### B-26 A-2 telemetry follow-ups
+
+Status: **Open** (minor). These were logged at A-2's final review round under bounded review rounds:
+
+- On POSIX, a directory `fsync` error after the line has already been written and fsynced (seen on some FUSE or network filesystems) is reported as a failure, and a failure record is written for an event that is actually in the log. Suppress errors from the directory fsync once the record is durable.
+- The worst-case emission delay is bounded but adds up to about 80 s: up to four 10 s `git` calls, the ignore check, and the events and failure locks for two events. Consider one overall deadline per batch, or skip the failure-log append after an events-lock timeout.
+- When `_file_lock` creates `.council/events/`, the parent of that new directory is not fsynced. Fsync new parent directories, or document that this is best effort.
 
 New engineering obligations from the review are tracked as roadmap items rather than duplicated here: durable per-repository production events (A-2), the read-only evidence report (A-1), schema versions on task and gate records (increment 2), the trusted-release execution boundary (F-010) and ADR-001 (F-011).
 
