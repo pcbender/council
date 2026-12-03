@@ -58,6 +58,7 @@ if sys.flags.isolated:
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(HERE))
 
+import council_events
 import council_install
 from council_quota import assess_quota, quota_lines
 from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
@@ -4178,8 +4179,65 @@ def _guarded(handler, *params) -> int:
         return 2
 
 
+@dataclass
+class _DispatchEvents:
+    workspace: Path | None = None
+    checkout: Path | None = None
+    payloads: list[dict] = field(default_factory=list)
+
+    def finished(self, attempt_id, result, *, workspace, ledger, op, run_dir, member, kind,
+                 tier, model, unit, task_id=None):
+        self.workspace = workspace
+        self.checkout = Path(ledger["checkout"]) if op else None
+        self.payloads.append(dict(
+            attempt_id=attempt_id, event_type="dispatch.finished", run_ref=run_dir.name,
+            run_id=op["run_id"] if op else None, epoch=op["epoch"] if op else None,
+            chair=ledger["chair"] if op else None, op_id=op["id"] if op else None,
+            member=member, kind=kind, tier=tier, model_requested=model, unit=unit, task_id=task_id,
+            model_used=result.model_used, effort=result.effort_used, started_at=result.started_at,
+            seconds=result.seconds, ok=result.ok, timed_out=result.timed_out, quota_hit=result.quota_hit,
+            auth_problem=result.auth_problem, refused=result.refused, exit_code=result.exit_code,
+            failure_status=None if result.ok else result.failure_status,
+        ))
+
+    def classified(self, record):
+        self.payloads.append(dict(
+            self.payloads[0], event_type="task.classified", task_status=record["status"],
+            violation_count=len(record["violations"]), files_changed=len(record["files"]),
+            lines_changed=record["lines_changed"], staged_fingerprint=record["staged_fingerprint"],
+        ))
+
+    def emit(self):
+        try:
+            if self.payloads:
+                executable = _git_executable()
+                checkout = self.checkout or council_events.resolve_primary_checkout(self.workspace, executable)
+                if checkout is not None:
+                    council_events.emit_all(checkout, self.payloads, file_lock=_file_lock, git_executable=executable)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                print(f"council: production event not recorded: {type(exc).__name__}", file=sys.stderr)
+
+
+def _dispatch_with_events(handler, *params):
+    events = _DispatchEvents()
+    interrupted = False
+    try:
+        return _guarded(handler, *params, events)
+    except KeyboardInterrupt:
+        interrupted = True
+        raise
+    finally:
+        if not interrupted:
+            events.emit()
+
+
+def _production_attempt_id(op):
+    return f"{op['run_id']}/{op['id']}" if op else str(uuid.uuid4())
+
+
 def cmd_run(args, config, kind: str):
-    return _guarded(_cmd_run, args, config, kind)
+    return _dispatch_with_events(_cmd_run, args, config, kind)
 
 
 def _gemini_file_manifest(workspace: Path, limit: int = MAX_GEMINI_MANIFEST) -> str:
@@ -4212,7 +4270,7 @@ def review_timeout(base: int, diff_bytes: int) -> int:
     return min(3 * base, base + 30 * max(0, _diff_kilobytes(diff_bytes) - 10))
 
 
-def _cmd_run(args, config, kind: str, scope):
+def _cmd_run(args, config, kind: str, events, scope):
     review = kind == "review"
     brief = Path(args.brief).resolve()
     out_dir = brief.parent
@@ -4336,8 +4394,11 @@ def _cmd_run(args, config, kind: str, scope):
                       "diff); set any outer command timeout above it.", file=sys.stderr)
         else:
             timeout = args.timeout
+    attempt_id = _production_attempt_id(op)
     result = run_member(args.member, prompt_file, member_workspace, out_dir, cfg, timeout,
                         model=model, effort=effort, **({"unit": input_stem} if op else {}))
+    events.finished(attempt_id, result, workspace=workspace, ledger=ledger, op=op, run_dir=out_dir,
+                    member=args.member, kind=kind, tier=tier, model=model, unit=args.member)
     record_usage(args.member, kind, result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
     confirm_runtime_auth(args, config, result)
@@ -4886,10 +4947,10 @@ def _task_actor_cfg(config: dict, member: str) -> tuple[dict | None, bool]:
 
 
 def cmd_task(args, config):
-    return _guarded(_cmd_task, args, config)
+    return _dispatch_with_events(_cmd_task, args, config)
 
 
-def _cmd_task(args, config, scope):
+def _cmd_task(args, config, events, scope):
     if refusal := host_only_refusal([args.member], "task --member"):
         print(refusal, file=sys.stderr)
         return 2
@@ -5033,6 +5094,7 @@ def _cmd_task(args, config, scope):
     provider_task = not (is_delegate and args.member == "ollama")
     input_stem = f"op-{op['id']}" if op else unit
     input_suffixes = ["task-prompt.md", "raw.md"] if provider_task else []
+    attempt_id = _production_attempt_id(op)
     with worker_temp(wt) as temp_state:
         if not provider_task:
             check_resumed_launch()
@@ -5049,6 +5111,9 @@ def _cmd_task(args, config, scope):
             result = run_member(args.member, prompt_file, wt, run_dir, cfg, timeout,
                                 write=True, model=model, effort=effort, unit=input_stem,
                                 **({"before_spawn": check_resumed_launch} if op and op.get("resumes") else {}))
+    events.finished(attempt_id, result, workspace=repo, ledger=admission if op else None, op=op,
+                    run_dir=run_dir, member=args.member, kind="task", tier=tier, model=model,
+                    unit=unit, task_id=task_id)
     after = snapshot(repo)
     record_usage(args.member, "task", result, tier=tier, model=result.model_used,
                  cooldown_seconds=int(config.get("quota_cooldown_seconds", 3600)))
@@ -5144,6 +5209,7 @@ def _cmd_task(args, config, scope):
     if op:
         record.update(run_id=op["run_id"], epoch=op["epoch"])
     record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    events.classified(record)
     line = (f"{unit}: {status} in {result.seconds}s | {len(files)} files, {lines} lines "
             f"| worktree {wt} | branch {branch} | report {report}")
     if not current:

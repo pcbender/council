@@ -35,10 +35,13 @@ HOOK_KEY = "council-policy-gate"
 RELEASE_REPO = "pcbender/council"
 RELEASE_API = f"https://api.github.com/repos/{RELEASE_REPO}/releases/latest"
 VERSION = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
+EVENTS_MODULE = "scripts/council_events.py"
 RELEASE_FILES = ("README.md", "SKILL.md", "VERSION", "council.config.json",
-                 "scripts/council.py", "scripts/council_install.py", "scripts/policy_gate.py",
+                 "scripts/council.py", EVENTS_MODULE, "scripts/council_install.py", "scripts/policy_gate.py",
                  "scripts/pi_chair_tools.py", "scripts/pi_chair_assets.py")
-QUOTA_FILES = ("scripts/council_quota.py", "scripts/council_quota_probes.py")
+QUOTA_MODULES = ("scripts/council_quota.py", "scripts/council_quota_probes.py")
+# The evaluation stager uses this existing list to copy the runner's companion modules.
+QUOTA_FILES = (*QUOTA_MODULES, EVENTS_MODULE)
 MAX_RELEASE_SIZE = 4 * 1024 * 1024
 
 
@@ -93,15 +96,15 @@ def _reference_name(name: str) -> bool:
 
 
 def _validate_quota_files(files: set[str], runner: bytes) -> None:
-    quota_files = files.intersection(QUOTA_FILES)
+    quota_files = files.intersection(QUOTA_MODULES)
     uses_quota = b"from council_quota import " in runner or b"from council_quota_probes import " in runner
-    if (uses_quota or quota_files) and quota_files != set(QUOTA_FILES):
+    if (uses_quota or quota_files) and quota_files != set(QUOTA_MODULES):
         raise ValueError("Incomplete Council quota modules")
 
 
 def _release_files(source: Path) -> set[str]:
     files = set(RELEASE_FILES)
-    files.update(name for name in QUOTA_FILES if (source / name).is_file())
+    files.update(name for name in QUOTA_MODULES if (source / name).is_file())
     runner = source / "scripts/council.py"
     _validate_quota_files(files, runner.read_bytes() if runner.is_file() and not _is_reparse(runner) else b"")
     if (source / "LICENSE").is_file() and not _is_reparse(source / "LICENSE"):
