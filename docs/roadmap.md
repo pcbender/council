@@ -23,7 +23,7 @@ A milestone is complete when its exit criteria are demonstrated, not when its fe
 
 ## 0.4-α: evidence you can trust
 
-Approved for preparation by the product owner on 2026-12-03 as two separate, independently reviewed changes. Full specification and acceptance criteria are in the [0.4-α plan](plans/0.4-alpha-evidence.md).
+Approved for preparation by the product owner on 2026-12-03 as two separate, independently reviewed changes. Full specification and acceptance criteria are in the [0.4-α plan](plans/0.4-alpha-evidence.md). **Both merged on 2026-12-03:** A-2 in [PR #30](https://github.com/pcbender/council/pull/30) (follow-ups in backlog B-26) and A-1 in [PR #31](https://github.com/pcbender/council/pull/31) (merged under a user-approved gate override after a chair handoff; follow-up in backlog B-27). "Accepted" for the 0.4 exit criteria still requires demonstrating them on real dogfood work (F-008).
 
 | ID | Work item | Summary | Dependencies |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ Neither change modifies gate, review, approval or chair-ownership semantics, and
 
 | Order | Increment | Contents | Gate to start |
 | --- | --- | --- | --- |
-| 1 | Evidence integrity and baseline | B-04 process containment; W-001 profiling (Git share of real task time, fixture overhead); W-002 merged with B-12 (fast and full test commands); B-22 eval baseline; label or resolve B-02/B-03 false violations. Items can run in parallel where paths are disjoint. | A-1 merged (the report shows what must be protected) |
+| 1 | Evidence integrity and baseline | B-04 process containment; W-001 profiling (Git share of real task time, fixture overhead); W-002 merged with B-12 (fast and full test commands); B-22 eval baseline; label or resolve B-02/B-03 false violations. Items can run in parallel where paths are disjoint. **Next** (gate met 2026-12-03); order in the [backlog](backlog.md#recommended-execution-order). | A-1 merged (the report shows what must be protected) |
 | 2 | Live lifecycle instrumentation | Slimmed F-005/F-006: attempt IDs; versioned task and gate schemas; trusted test-run evidence bound to the candidate; integration (merge) events; crash recovery between an operation and its evidence write; export and restore of the event log. | Increment 1, F-010 |
 | 3 | Workspace investigation | Apply the W-001 investigation trigger. Decide between in-place worktree and fixture optimization, a W-003 pilot behind an opt-in flag, or deferral, with evidence. | W-001 profile |
 | 4 | Advisory routing and predictions | Record predicted duration and review rounds in task briefs; at the 30-run observation checkpoint, review cohort coverage and decide next measurements; shadow-mode advisory notes in `check` and synthesis, with no automatic overrides. | Increment 2 |
@@ -51,10 +51,10 @@ IDs are stable. Statuses reflect the 2026-12-03 decisions.
 | F-001 | Establish product vision and architectural principles | **Done (2026-12-03).** Approved in principle with amendments; open decisions are recorded in the architecture's decisions section. |
 | F-002 | Define factory manifest and identity | **Deferred (strategic).** Revisit when a second checkout, a multi-repository product or a recovery workflow creates a concrete identity requirement. Must define clone, linked-worktree and restored-copy behavior. No longer depends on W-001. |
 | F-003 | Implement idempotent factory initialization | **Deferred (strategic, 0.8).** Depends on F-002. |
-| F-004 | Define production-event schema | **Split.** The dispatch and task-classification event schema ships in A-2; lifecycle events (attempt, verification, gate, integration, release) in increment 2. No longer depends on F-002. |
-| F-005 | Implement durable evidence ledger | **Split.** Durable append, duplicate handling, schema versioning and failure visibility ship in A-2; export/restore and crash recovery in increment 2. JSON Lines, not a primary database. |
-| F-006 | Instrument existing execution and review commands | **Split.** Dispatch and task classification in A-2; gate, verification and integration in increment 2 (after F-010). |
-| F-007 | Introduce status and metrics | **Becomes A-1** (read-only report). Factory readiness reporting stays with F-003. |
+| F-004 | Define production-event schema | **Split.** The dispatch and task-classification event schema shipped in A-2; lifecycle events (attempt, verification, gate, integration, release) in increment 2. No longer depends on F-002. |
+| F-005 | Implement durable evidence ledger | **Split.** Durable append, duplicate handling, schema versioning and failure visibility shipped in A-2; export/restore and crash recovery in increment 2. JSON Lines, not a primary database. |
+| F-006 | Instrument existing execution and review commands | **Split.** Dispatch and task classification shipped in A-2; gate, verification and integration in increment 2 (after F-010). |
+| F-007 | Introduce status and metrics | **Became A-1** (read-only report; shipped in PR #31). Factory readiness reporting stays with F-003. |
 | F-008 | Dogfood Council as factory zero | **Open.** Run representative real work with A-1/A-2 in place, record the baseline and limitations, publish a sanitized report and rank follow-up work. Depends on A-1, A-2 and increment 1. |
 | F-009 | Manual product-owner feedback records | **New.** Versioned, owner-written records (ID, date, source category, summary, related IDs, optional expected value) that Rank may read. Automated external ingestion stays deferred. Depends on A-1. |
 | F-010 | Trusted-release execution boundary | **New.** Gate, review, approval and evidence-recording paths run from a pinned released install that the run records; candidate code and tests cannot write trusted policy, approvals, eval criteria, the quota ledger or the event log (enforced where the host allows, reported where not). Required before any self-modification affecting governance, approvals, evaluations or evidence integrity, including increment 2. Depends on B-13 and B-14. |
@@ -113,6 +113,8 @@ Do not optimize a single metric at the expense of correctness or value. Compare 
 
 **2026-12-03, `council approach` (run `20261203-factory-vision-review`).** Chair claude; voting members codex and gemini, each writing an independent assessment before synthesis. Consensus: the direction is sound as a supervised experiment, but the architecture was over-scoped for the evidence that exists. Build trustworthy evidence over the existing factory before the institution. Preserved disagreements: whether the first step records new telemetry (codex favored a read-only report first), whether reliability work must precede the report (gemini), storage form, and early customer-feedback tracing (codex). The product owner approved the direction with eight amendments, reflected in these documents: preserve the long-term vision; separate outcome levels; per-repository authoritative event logs with the global quota ledger preserved; the 10% Git threshold as an investigation trigger; manual owner feedback records; the trusted-release boundary before governance-affecting self-modification; ADR-001; and 30 runs as an observation checkpoint.
 
-**Next:** independent review of these amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md); then A-2 and A-1 as separate reviewed changes. Use `council rank backlog docs/roadmap.md` for later read-only re-ranking of the strategic items against the engineering backlog. Record participating reviewers, disagreement, revised priorities and the owner's decision.
+**Done since:** the amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md) were reviewed (`20261203-factory-amendments-review`, merged with findings logged as backlog B-25, now resolved), and A-2 and A-1 merged as separate reviewed changes (PRs #30 and #31).
+
+**Next:** increment 1, in the order given in the [backlog](backlog.md#recommended-execution-order). Use `council rank backlog docs/roadmap.md` for later read-only re-ranking of the strategic items against the engineering backlog. Record participating reviewers, disagreement, revised priorities and the owner's decision.
 
 This proposal itself is the first strategic input to the factory, not evidence that the future capabilities already exist.

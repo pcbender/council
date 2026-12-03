@@ -80,40 +80,40 @@ The skill already directs the chair to take over after a worker fails two rounds
 
 ## Recommended execution order
 
-Updated from the v0.2.1 Council backlog ranking (`20261201-1102-rank-backlog`), with Batch A, #3, #4, and Batch B (#5–#6) shipped:
+From the Council backlog ranking `20261203-1530-rank-increment1` (chair claude; codex and gemini both participated), run after A-2 ([PR #30](https://github.com/pcbender/council/pull/30)) and A-1 ([PR #31](https://github.com/pcbender/council/pull/31)) merged and opened [increment 1](roadmap.md#increments-after-04-α). It replaces the v0.2.1 ranking (`20261201-1102-rank-backlog`). Work shipped since then and B-10/B-11 (decided) are under [shipped work](#shipped-work-relevant-to-this-backlog). Roadmap items appear where they share the engineering sequence. Ranks are merge priority for ready work; items in different lanes run in parallel.
 
-| Rank | ID | Work item | Rationale and dependencies | Batch |
+| Rank | ID | Work item | Rationale and dependencies | Lane / PR |
 | ---: | --- | --- | --- | --- |
-| 1 | B-02 | Give workers a git-ignored temp directory | Unanimous #1 for eliminating a reproduced false VIOLATION in Codex runs. Foundation shipped in PR #18 (see below); remaining regression case for tests escaping the offline guard is still open. | A |
-| 2 | B-03 | Attribute main-checkout changes during a worker run | Second reproduced false-VIOLATION source in the same task-finish check. Pre-dispatch warning and changed-path reporting shipped in PR #18 (see below); downgrade policy decision remains open. | A |
-| 3 | — | Fix false self-review reports | Shipped in PR #21 (see below). Unblocks #8 and #14. | |
-| 4 | — | Close the auth-recovery race gaps | Shipped in PR #22 (see below). Unblocks #15 and #16. Follow-up: document the shells printed `chair` commands support. | |
-| 5 | — | Make cleanup tolerate a half-removed worktree | Shipped (see below). Unblocks paired takeover cleanup in #14. | B |
-| 6 | — | Scale review timeouts and reconsider naming the chair as reviewer | Shipped (see below). Review timeouts scale up to 3x with diff size, and `chair init` / `gate --require` refuse naming the chair as a required reviewer. Unblocks #16. | B |
-| 7 | B-10 | Scope eval-harness re-reviews | Decided: folded into **Bound review rounds for all changes**, now in `SKILL.md` as **Bounded review rounds**. Unblocks #11 and #12. | |
-| 8 | B-22 | Capture the baseline for the current skill | Run the stub suite and a budgeted live subset after #1–#3 so trials aren't misgraded. Record invalid or unavailable trials. | |
-| 9 | B-13 | Reject a linked `references/` directory at release build time | Small packaging fix; prevent silently incomplete release bundles before moving more instructions into packaged references in #18. | C |
-| 10 | B-14 | Simplify and harden policy-gate shell parsing | Modularize the shell lexer/splitter (updating installer packaging alongside #9), preserve known checkouts across benign `if ($?)` blocks, close indirect command/env edge cases, and guard `main()`. Review parser changes separately. | C |
-| 11 | B-23 | Extend the cases from real Council runs | Turn the fixed dogfood failures from #1–#6 into sanitized regression cases after #8 so the baseline stays reproducible. | |
-| 12 | B-24 | Define the review rule for skill changes | Use #8 and #11 to evaluate acceptance criteria, document the pre-PR check, and add line and token counts before tuning `SKILL.md`. | |
-| 13 | B-18 | Choose an invocation policy per host | Decision only (can be decided during #8). Resolve model-invoked vs. user-invoked-only policy before tuning discovery cues in #17. | |
-| 14 | B-07 | Let the chair take over a worker task | Close the provenance, gate author inference, and paired-cleanup gap, building on #3 and #5 while preserving review requirements. | |
-| 15 | B-05 | Automatically hand off an unavailable chair | Decisions first: headroom threshold and whether to launch the successor or wait for it. Builds on the manual ledger and closed auth race gaps in #4. | |
-| 16 | B-08 | Allow reduced review quorum during a member outage | Needs #4, #6, and #14 before introducing a recorded reduced-quorum exception. | |
-| 17 | B-19 | Improve skill discovery cues | Needs #13, plus #8, #11, and #12 to verify discovery cues support the policy while excluding unrelated requests. | |
-| 18 | B-20 | Move optional skill instructions into references | Needs the packaging fix in #9, the baseline in #8, and the handoff design from #15 to avoid rework. | |
-| 19 | B-21 | Shorten the skill and automate repeatable steps | Use the expanded eval cases and review rule (#11, #12) to check for regressions after #17 and #18. | |
-| 20 | B-09 | Add an OpenRouter worker | Optional non-voting capacity last; requires per-repo Tier 2 approval, spend caps, secret exclusion, and zero-data-retention controls. | |
+| 1 | B-04 | Contain processes that outlive a worker run | Increment 1. Gates live outcome scoring and increment 2. Includes the POSIX descendant gap logged in B-06. | 1: own PR |
+| 2 | W-001 | Profile Git and fixture overhead (roadmap), pre-change sample | Increment 1. Take the profile before #3 changes fixtures so it has a comparable before sample; finish it with #3's measurements. Feeds the workspace investigation trigger (increment 3). | 2 |
+| 3 | B-12 / W-002 | Speed up the test suite | Increment 1. Target the fixtures #2 shows are expensive; split Git-independent from real Git integration tests with fast and full commands. The full suite still runs at the final gate. | 2: own PR |
+| 4 | B-02, B-03 | Label or resolve the remaining false VIOLATION sources | Increment 1. B-02: the regression case for test runs that escape the offline guard. B-03: stay fail-closed for increment 1 and label chair-attributable changes in integrity results; downgrade only if attribution can preserve escape detection. | 3: integrity PR |
+| 5 | B-13 | Reject a linked `references/` directory at release build time | Gates F-010 and B-20. Start during increment 1 so F-010 is ready when increment 1 closes. | 4: own PR |
+| 6 | B-14 | Simplify and harden policy-gate shell parsing | Gates F-010. Modularize the lexer/splitter, keep known checkouts across `if ($?)`, close indirect command/env edge cases, cap parser work, guard `main()`, and verify the helper ships in a packaged install. Reviewed separately from #5. | 4: own PR |
+| 7 | B-22 | Capture the baseline for the current skill | Increment 1. Baseline the **current, unchanged** skill, with skill, harness, hosts and models pinned. Stub trials can start early; score the live subset after #1 and #4. Decide B-18 during the run. Archive the baseline before any skill or case edit. | After #1, #4 |
+| 8 | F-010 | Trusted-release execution boundary (roadmap) | After #5 and #6. With increment 1 complete, opens increment 2. | Own PR |
+| 9 | B-26 | A-2 telemetry follow-ups | Before increment 2 expands the event writer; land evidence-path changes under F-010. | Own PR |
+| 10 | B-27 | A-1 report mixed-version follow-up | Decide before mixed-version dogfooding whether coexistence must be supported. If not, verify active publishers use `_replace_file()` and close it without a patch. | Decision |
+| 11 | B-17, B-06 (docs), B-01 | Instruction correctness fixes | Right after #7 is archived, then re-run the affected cases against the baseline for a before-and-after comparison. Separate REJECT from REVISE in review mode; the B-06 `SKILL.md`/`README.md` findings from the Pi chair docs review; document supported shells for printed `chair` commands. | Docs PR |
+| 12 | B-23 | Extend the cases from real Council runs | After #7 archives the original case set. | Own PR |
+| 13 | B-24 | Define the review rule for skill changes | Uses #7 and #12 to evaluate acceptance criteria; line and token counts; the pre-PR comparison command. | Own PR |
+| 14 | B-06 (code) | Chair continuity correctness | The policy-gate commit/transfer race, ledger compatibility and schema version (align with increment 2's versioned records), the stale `chair reconcile` suggestion, then the remaining nits. Before #16. Disjoint from #15. | Focused PRs |
+| 15 | B-07 | Let the chair take over a worker task | Takeover provenance; gates any scheduler (0.9). Validate against #1's task-finish guarantees. | Own PR |
+| 16 | B-05 | Automatically hand off an unavailable chair | Decide the headroom threshold and launch-vs-wait behavior first; implement after #14. | Own PR |
+| 17 | B-08 | Allow reduced review quorum during a member outage | Design can start anytime; integrate after #15. The reduced quorum must be recorded as its own evidence. | Own PR |
+| 18 | B-18 | Choose an invocation policy per host | If not decided during #7. Apply any configuration change after the baseline and before #19. | Decision |
+| 19 | B-19 | Improve skill discovery cues | After #18; measured against #7 with #12 and #13. | Own PR |
+| 20 | B-20 | Move optional skill instructions into references | After #5, #7 and #16's handoff design. | Own PR |
+| 21 | B-21 | Shorten the skill and automate repeatable steps | After #19 and #20; verified with #12 and #13. | Own PR |
+| 22 | B-09 | Add an OpenRouter worker | Optional non-voting capacity last; requires per-repo Tier 2 approval, spend caps, secret exclusion and zero-data-retention controls. | Own PR |
 
-Batches: **A** = one PR for the task-finish VIOLATION fixes (foundation shipped in PR #18); **B** = one small PR for run salvage and review resilience; **C** = one PR for the installer and policy gate.
+Lanes 1–4 run in parallel during increment 1; sequence edits that share runner tests or fixtures. Keep #19–#21 in separate PRs so each effect is measured on its own.
 
-Added after the `20261201-1102-rank-backlog` run and placed by the factory review (see [factory alignment](#factory-roadmap-alignment)):
-- **B-12 Speed up the test suite**: merged with roadmap item W-002 (increment 1).
-- **B-04 Contain processes that outlive a worker run**: increment 1; prerequisite for scoring live production evidence.
+Ranking decisions (see the run's `synthesis.md`): the baseline comes before the instruction fixes (codex; gemini and the chair had proposed the reverse), following the roadmap rule to baseline the current trusted Council before behavior changes; W-001 starts before B-12 (codex); F-010 is scheduled explicitly and B-13/B-14 start during increment 1 (all three); B-27 becomes a decision (gemini, codex).
 
 Waiting and recurring items:
-- **B-16 Enable confined test execution for Gemini workers** once Antigravity's per-session allow rules via `agy --settings` are verified and confinement is proven.
-- **B-15 Recheck Codex and Antigravity adapter flags** after each major host release before the next live run for that host.
+- **B-16 Enable confined test execution for Gemini workers** once Antigravity's per-session allow rules via `agy --settings` can be tested; enable test commands only after verifying both that the intended command runs and that confinement blocks out-of-scope actions.
+- **B-15 Recheck Codex and Antigravity adapter flags** after each major host release, before the next live run for that host (including B-22's live subset).
 
 ## Factory roadmap alignment
 
@@ -131,7 +131,7 @@ Reconciled with the [strategic roadmap](roadmap.md) after the 2026-12-03 factory
 
 ### B-25 Open review findings on the 0.4-α plan
 
-Status: **Resolved** (pending the A-1 reviewers' confirmation). The amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md) merged with findings logged, by the product owner's decision, after two review rounds (run `20261203-factory-amendments-review`: gemini PASS; codex REVISE in round 2). Resolve these in the A-2 and A-1 task briefs, before dispatch, and have the A-1/A-2 reviewers confirm them:
+Status: **Resolved**. The A-1 reviewers did not record an explicit confirmation: gemini passed A-1 at epoch 1 (its one minor, the plan's stale "missing events" wording, is fixed), and codex's final round-4 verdict was REVISE on the mixed-version ledger issue now logged as B-27. A-1 merged under a user-approved gate override after the chair handoff. The amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md) merged with findings logged, by the product owner's decision, after two review rounds (run `20261203-factory-amendments-review`: gemini PASS; codex REVISE in round 2). Resolve these in the A-2 and A-1 task briefs, before dispatch, and have the A-1/A-2 reviewers confirm them:
 
 1. ~~**A-1 snapshot:** two identical scans can certify a writer paused mid-publication (a ledgered retry whose new record holds the canonical name while the ledger still assigns it to the old attempt; gate and unledgered writers with no running operation). Require a settled publication boundary for any cross-file claim, or make no cross-file claims.~~ **Resolved by narrowing A-1:** A-1 makes no cross-file claims, so per-file consistency suffices; [factory architecture §5](factory-architecture.md#consistent-report-snapshots) requires a settled publication boundary before any future cross-record claim.
 2. ~~**A-1 join keys:** the ledger does not reference overwritten `*.meta.json`, unledgered artifacts carry no dispatch ID, and run plus unit repeats across retries. Keep unprovable legacy matches unresolved.~~ **Resolved by narrowing A-1:** no joins; each record class is reported as stored.
