@@ -1,0 +1,175 @@
+"""Metered worker tests with a fake upstream. No API credentials or paid calls."""
+import http.client
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import test_task_mode as fixtures
+from test_task_mode import council
+import council_openrouter as router
+import council_swarm as swarm
+
+
+class IsolatedWorker(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.workspace = Path(tmp.name)
+        self.result = council.RunResult("openrouter", False, model_used=router.DEFAULT_MODEL)
+        self.launches = []
+        self.key = "synthetic-provider-key"
+        for name, value in (("executable", Path("codex.exe")), ("credential", self.key)):
+            p = patch.object(router, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def execute(self, runner, budget=None):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "not-inherited", "CODEX_API_KEY": "not-inherited",
+                                     "OPENROUTER_API_KEY": self.key, "CODEX_HOME": "normal-profile",
+                                     "CODEX_THREAD_ID": "subscription-thread"}):
+            router.execute(self.workspace, "fixture", {"max_requests": 1, "_budget": budget or unittest.mock.Mock()}, self.result,
+                           90, runner, lambda: self.launches.append("launch"))
+
+    def test_sandbox_refusal_never_launches_worker(self):
+        def fail(argv, stdin, cwd, timeout, env):
+            self.assertEqual(argv[1], "sandbox")
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        self.execute(fail)
+        self.assertFalse(self.result.ok)
+        self.assertEqual(self.launches, [])
+        self.assertIn("isolation", self.result.notes[0])
+
+    def test_no_key_no_fallback(self):
+        with patch.object(router, "credential", return_value=None):
+            self.execute(lambda *a, **kw: self.fail("no CLI may run"))
+        self.assertFalse(self.result.ok)
+
+    def test_unverified_success_is_rejected(self):
+        self.execute(lambda *a, **kw: subprocess.CompletedProcess([], 0, "ISOLATED", ""))
+        self.assertFalse(self.result.ok)
+        self.assertIn("No verified", self.result.notes[0])
+
+    def test_balance_floor_stops_relay_before_inference(self):
+        def run(argv, stdin, cwd, timeout, env):
+            if argv[1] == "sandbox":
+                return subprocess.CompletedProcess(argv, 0, "ISOLATED", "")
+            config = (Path(env["CODEX_HOME"]) / "config.toml").read_text()
+            port = int(config.split("127.0.0.1:")[1].split("/")[0])
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("POST", "/api/v1/responses", json.dumps(
+                    {"model": router.DEFAULT_MODEL, "stream": True}),
+                    {"Authorization": "Bearer " + env["COUNCIL_ROUTER_NONCE"]})
+                self.assertEqual(conn.getresponse().status, 403)
+            finally:
+                conn.close()
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        with patch.object(council, "_state_file", return_value=self.workspace / "state.json"), \
+                patch.object(council.council_budget, "balance", return_value=5_000_000), \
+                patch.object(http.client, "HTTPSConnection") as upstream:
+            bank = council.council_budget.Budget(council, self.workspace, "demo")
+            self.execute(run, bank)
+            upstream.assert_not_called()
+            self.assertFalse(self.result.ok)
+            self.assertIn("retain $5", self.result.notes[0])
+            self.assertEqual(bank.report()["task"]["reserved"], 0)
+
+    def test_relay_and_profile(self):
+        https = http.client.HTTPSConnection
+        def run(argv, stdin, cwd, timeout, env):
+            self.assertFalse(set(env) & {"CODEX_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "CODEX_THREAD_ID"})
+            home = Path(env["CODEX_HOME"])
+            self.assertNotEqual(str(home), "normal-profile")
+            self.assertFalse((home / "auth.json").exists())
+            config = (home / "config.toml").read_text()
+            self.assertIn('cli_auth_credentials_store = "ephemeral"', config)
+            self.assertIn('requires_openai_auth = false', config)
+            self.assertNotIn(self.key, str(env) + config + str(argv))
+            if argv[1] == "sandbox":
+                return subprocess.CompletedProcess(argv, 0, "ISOLATED", "")
+            self.assertIn("--ephemeral", argv)
+            port = int(config.split("127.0.0.1:")[1].split("/")[0])
+            def post(nonce):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("POST", "/api/v1/responses", json.dumps(
+                        {"model": router.DEFAULT_MODEL, "stream": True}), {"Authorization": "Bearer " + nonce})
+                    response = conn.getresponse()
+                    response.read()
+                    return response.status
+                finally:
+                    conn.close()
+            self.assertEqual(post("wrong-nonce"), 403)
+            self.assertEqual(post(env["COUNCIL_ROUTER_NONCE"]), 200)
+            Path(argv[argv.index("-o")+1]).write_text("finished")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.object(http.client, "HTTPSConnection", spec=https) as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.__iter__.return_value = [b'data: {"type":"response.completed","response":'
+                b'{"model":"deepseek/deepseek-v4-pro","usage":{"cost":0.02,"input_tokens":7,"output_tokens":2}}}\n']
+            self.execute(run)
+            connection.assert_called_once_with("openrouter.ai", timeout=60)
+            self.assertEqual(connection.return_value.request.call_count, 1)
+        self.assertTrue(self.result.ok, self.result.notes)
+        self.assertEqual(self.result.billing["cost"], .02)
+        self.assertEqual(self.result.billing["input_tokens"], 7)
+
+
+class Credentials(unittest.TestCase):
+    def test_shared_file_and_overrides_never_fall_back_to_pi(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(Path, "home", return_value=Path(folder)), \
+                patch.dict(os.environ, {"OPENROUTER_KEY_PATH": "", "OPENROUTER_API_KEY": ""}):
+            old = Path(folder) / ".pi/agent/auth.json"
+            old.parent.mkdir(parents=True)
+            old.write_text('{"openrouter":{"key":"retired"}}')
+            self.assertIsNone(router.credential())
+            current = Path(folder) / ".openrouter/auth.json"
+            current.parent.mkdir()
+            current.write_text('{"openrouter":{"key":"migrated"}}')
+            self.assertEqual(router.credential(), "migrated")
+            os.environ["OPENROUTER_KEY_PATH"] = str(Path(folder) / "missing")
+            self.assertIsNone(router.credential())
+            os.environ["OPENROUTER_API_KEY"] = "explicit"
+            self.assertEqual(router.credential(), "explicit")
+
+
+class WorkerFlow(unittest.TestCase):
+    setUp = fixtures.TaskModeTest.setUp
+    tearDown = fixtures.TaskModeTest.tearDown
+
+    def test_separate_identity_no_subscription_probes(self):
+        config = council.load_config()
+        def complete(workspace, prompt, cfg, result, timeout, run_plain, before_spawn):
+            before_spawn()
+            (workspace / "x.txt").write_text("OK")
+            result.ok = True
+            result.billing = {"requests": 1, "cost": .017}
+            result.text = "done"
+            return result
+        args = council.build_parser().parse_args(["swarm", "dispatch", "--chairman", "codex",
+                "--dir", str(self.run_dir), "--task-id", "demo", "--member", "openrouter",
+                "--brief", str(self.run_dir / "task.md")])
+        with patch.object(router, "execute", side_effect=complete), patch.object(router, "readiness", return_value=None), \
+                patch.object(swarm, "offer", return_value=dict(decision="ACCEPT", plan="edit")), \
+                patch.object(council, "_quota_snapshot", side_effect=AssertionError("subscription probe")), \
+                patch.object(council, "ADAPTERS", {}):
+            self.assertEqual(council.dispatch(args, config), 0)
+        task, = swarm.board(council, self.run_dir)
+        self.assertEqual(task["worker"], "openrouter")
+        self.assertEqual(task["billing"]["cost"], .017)
+        self.assertEqual(council.usage_summary("codex")["runs_5h"], 0)
+        self.assertEqual(council.usage_summary("openrouter")["runs_5h"], 1)
+        self.assertNotIn("openrouter", council._enabled_reviewers(config, set()))
+
+    def test_no_automatic_spend(self):
+        config = {"members": {}, "delegates": {"openrouter": {"enabled": True}}}
+        with patch.object(router, "readiness", return_value=None):
+            workers = swarm.capacity(council, config, "codex", "standard")
+            with self.assertRaises(ValueError):
+                swarm.assign(council, workers, None, None)

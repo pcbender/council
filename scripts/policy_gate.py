@@ -127,7 +127,7 @@ def is_forgery(path: Path) -> bool:
 def is_secret(path: Path) -> bool:
     lowered = parts_lower(path)
     name = path.name.lower()
-    return ((name == "auth.json" and ".codex" in lowered)
+    return ((name == "auth.json" and (".codex" in lowered or ".openrouter" in lowered))
             or (name in ("auth.json", "mcp-auth.json") and ".pi" in lowered)
             or name in ("oauth_creds.json", ".credentials.json"))
 

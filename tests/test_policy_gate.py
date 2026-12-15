@@ -138,6 +138,7 @@ class PolicyGateTest(unittest.TestCase):
         self.assertEqual(self.edit(str(self.repo / ".council" / "approved.json::$DATA")), "deny")
 
     def test_pi_config_and_credentials(self):
+        self.assertTrue(policy_gate.is_secret(self.repo / ".openrouter" / "auth.json"))
         pi = self.repo / ".Pi" / "agent"
         for name in ("auth.json", "MCP-AUTH.JSON"):
             with self.subTest(name=name):

@@ -29,6 +29,7 @@ Each CLI uses its own skill-trigger prefix in chat:
 
 | Mode | Prompt (`/` in Claude, `$` in Codex, plain in `agy`) | What happens |
 | --- | --- | --- |
+| **Swarm** | `council swarm <goal>` | The chairman delegates scoped work by capacity, reviews submissions as they arrive and approves or returns each one |
 | **Consult** | `council approach <problem>` | Voting council proposes plans in parallel; Chairman synthesizes an adaptive task plan + worker assignments and waits for your go-ahead |
 | **Rank backlog** | `council rank backlog <document>` | Council recommends a dependency-aware execution order and explains what can start, what is waiting, and why |
 | **Implement** | `council implement <task>` | Runs deliberation straight into worktree task execution, cross-review, gate check, and branch merge |
@@ -40,6 +41,71 @@ Each CLI uses its own skill-trigger prefix in chat:
 Run artifacts live in `.council/runs/` and isolated task worktrees in `.council/worktrees/`. Add `.council/` to each repo's `.gitignore` (`task` mode refuses to run without it).
 
 For example, use `$council rank backlog docs/backlog.md` in Codex. You can include priorities or deadlines in the request. The chair saves the ranking in the run's `synthesis.md` and records which voting peers contributed. The source document is read-only. To request a single peer's ranking directly, use `python scripts/council.py consult --chairman codex --member claude --brief <run>/brief.md --backlog docs/backlog.md`.
+
+### Swarm
+
+Try `$council swarm add CSV export and cover it with tests` in Codex. The chair splits the goal, writes briefs and makes the acceptance decision. Each dispatch runs one worker synchronously. Launch separate commands concurrently for independent, disjoint briefs. Each worker can hold one Swarm reservation at a time across local runs.
+
+From a checkout with `.council/` ignored, create a fresh run folder and a brief with an explicit `## Allowed paths` bullet list. `swarm init` sets the gate to one independent passing review. Swarm holds back the last eligible voting peer from writing. Add `--reviewer NAME` at initialization to reserve a specific peer. Existing ledgers, ordinary Council defaults and stricter repository enforcement remain unchanged.
+
+```sh
+python scripts/council.py swarm status --chairman codex
+python scripts/council.py swarm init --chairman codex --dir .council/runs/export
+python scripts/council.py swarm dispatch --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --brief .council/runs/export/csv.md
+python scripts/council.py swarm status --chairman codex --dir .council/runs/export --json
+# Read the report, inspect the staged diff and run tests in the reported worktree.
+python scripts/council.py swarm return --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --fingerprint HASH --feedback "Escape embedded quotes and test the result."
+# After reviewing the revision, use its current fingerprint.
+python scripts/council.py swarm review --chairman codex --epoch 1 --dir .council/runs/export --task-id csv
+python scripts/council.py swarm approve --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --fingerprint NEW_HASH
+python scripts/council.py gate --chairman codex --epoch 1 --dir .council/runs/export --workspace .council/worktrees/export-swarm-csv
+```
+
+Swarm balances five-hour and weekly usage, favoring lower utilization. During the last hour before a five-hour reset, it discounts short-term usage below 90% while still counting weekly usage in full. Recent Council activity breaks ties. Busy workers, required reviewers, unavailable logins, cooldowns and exhausted quotas are excluded. Unknown usage appears as `?`.
+
+| Subscription usage | Default routing |
+| --- | --- |
+| Below 60% | Prefer subscriptions with room to spare |
+| 60–80% | Spread work toward less-used subscriptions |
+| 80–90% | Prefer OpenRouter for routine work when healthier resources are unavailable |
+| 90–95% | Reserve the subscription for deep tasks |
+| 95% or more | Skip the subscription |
+
+Local Ollama leads for fast tasks, follows healthy subscriptions for standard tasks and comes last for deep work. The chair stays out of the pool. Explicitly request a small chair task with `--member codex --chairman codex --tier fast` (substitute the active chair). Swarm checks for healthy chair capacity and an available independent reviewer. It requests an independent review on completion. Approval requires a pass on the current generation and staged fingerprint from a cloud member who did not author the task. Retry with `swarm review` if a reviewer was unavailable.
+
+For account totals, run GasGauge locally on port 4477. Swarm reads aggregate seven-day USD spend, its source (analytics, tracker or partial history), lifetime spend and credit balance from the local summary.
+
+#### Offers and recovery
+
+The worker receives a read-only offer before coding. An acceptance records its understanding, plan and verification steps alongside the base commit, workspace and allowed paths. A decline or invalid response moves to the next eligible candidate. A question pauses the task. The chair can answer directly or supply a revised brief for a negotiated scope. A replacement brief must cover any files already changed.
+
+```sh
+python scripts/council.py swarm answer --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --answer "Use UTF-8" --brief revised.md
+python scripts/council.py swarm resume --chairman codex --epoch 1 --dir .council/runs/export --task-id csv
+python scripts/council.py swarm review --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --member claude
+```
+
+Use the current `--epoch N` on mutations for ledgered runs. Each assignment gets a new generation and exclusive task and worker locks. The branch and worktree stay with the task. Each completed attempt saves its report, staged patch and task record under `checkpoints/<id>/<generation>/`. If a worker exits unsuccessfully, Swarm verifies the branch, scope and staged fingerprint before handing the same worktree to another eligible worker. Violations and changed checkpoints stop the handoff. If no one accepts, the task stays queued for `swarm resume`.
+
+Status reports observations every 15 seconds during a write. A stale heartbeat alone never grants a second writer access. If the controller itself dies, inspect the worktree, confirm all writers stopped, perform any required `chair reconcile`, then use `swarm resume --workers-stopped`. Swarm checks and stages recoverable changes before making a continuation offer. Approval leaves work staged. Existing commit gates still apply.
+
+### OpenRouter worker on Windows
+
+Balanced Swarm routing can spend OpenRouter credits automatically. Set `delegates.openrouter.auto_assign` to `false` to require explicit selection. A task explicitly pinned to `--member openrouter` stays on that provider and skips subscription probes, including during recovery. The Codex chairman can delegate to this separate, non-voting worker.
+
+```sh
+python scripts/council.py swarm dispatch --chairman codex --epoch 1 --member openrouter --dir .council/runs/export --task-id csv --brief .council/runs/export/csv.md
+```
+
+The worker uses the native Windows binary from the per-user npm Codex install and defaults to `deepseek/deepseek-v4-pro`. Council and GasGauge read the `openrouter.key` field in `~/.openrouter/auth.json`. Set `OPENROUTER_KEY_PATH` to override the file or `OPENROUTER_API_KEY` to supply a key directly. Keep secrets out of the repository and Council configuration.
+
+Each invocation gets a temporary Codex home, ephemeral login storage, a restricted shell environment and a workspace permission profile with network access disabled. Before inference, Council checks that the sandbox refuses access to an outside canary and existing credential files. The runner refuses to proceed if the sandbox check fails. A local relay holds the provider key and accepts only the selected model's Responses requests with a one-run token. The worker sends the prompt, model context and tool results to OpenRouter. Use it only with code suitable for that provider.
+
+#### Spending limits
+
+Council checks every paid request, including offers, retries and revisions. The limits are **$0.50 per task**, **$2 per run**, **$3 per local calendar day**, **$10 per rolling seven days** and **$25 per local calendar month**. It preserves a **$5 account balance** and warns at 75%. A fresh balance is required. Use `swarm status --dir ... --task-id ...` for the full breakdown.
+
+The shared ledger beside Council's state file reserves an estimate under a lock before forwarding each request. It uses encoded prompt size, framing overhead, the full output allowance and OpenRouter provider price filters. Verified costs replace reservations. Missing usage counts conservatively. The task ID and run directory determine attribution across worker changes. The default ceiling is 16 requests per implementation round and 4,096 output tokens per request. Local controls cannot guarantee a provider-side dollar cap or account for simultaneous spending by other apps. Use a dedicated OpenRouter key with a provider spending limit for additional protection.
 
 ## Requirements
 
@@ -166,29 +232,9 @@ the source files behind every row.
 
 A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility. When the council skill runs a consult, task or review, it initializes this ledger right after creating the run folder and before dispatching anything.
 
-### Hand a run to Pi
+### Retired Pi chairs
 
-Pi (`pi`) is an opt-in, **chair-only** host. It is billed through OpenRouter, never works, reviews or authors, and `chair launch pi` starts it with only the restricted, typed Council tools (no shell, other extensions, skills or MCP). Enable it first: set `chair_hosts.pi.enabled` (and a strong `model`) in `~/.council/council.config.json`. A user can also hand a run to a cloud member (`--to codex`) the same way.
-
-Prerequisites: a runnable `pi` executable installed outside this checkout (on `PATH`), OpenRouter access configured for it, and an explicit model in `chair_hosts.pi.model` such as `openrouter/<provider>/<model>`.
-
-This example assumes you have explicitly agreed to a fixed one-vote policy (`--votes 1`) before initialization; omit `--votes` to keep the default of every enabled non-chair member. Open PowerShell in the main checkout of this repository, then run:
-
-```powershell
-$ErrorActionPreference = "Stop"
-$run = Join-Path (Get-Location).ProviderPath (".council/runs/" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-pi-handoff")
-New-Item -ItemType Directory -Path $run | Out-Null   # fails if the folder already exists
-[System.IO.File]::WriteAllText((Join-Path $run "brief.md"), "Goal and constraints for this run.`n")
-python scripts/council.py chair init --dir $run --chairman claude --votes 1
-python scripts/council.py consult --member codex --brief "$run/brief.md" --chairman claude --epoch 1
-python scripts/council.py chair report --member claude --reason low-headroom
-python scripts/council.py chair status --dir $run
-# You, from a neutral terminal in the same checkout (not inside Pi or the outgoing chair's session):
-python scripts/council.py chair takeover --dir $run --chairman claude --epoch 1 --to pi --user-confirmed
-python scripts/council.py chair launch pi
-```
-
-`$run` is a fresh absolute path under the current checkout, so `New-Item`, `WriteAllText` and Council all resolve the same folder even if PowerShell's location and the process working directory differ. `chair status` lists ranked successors and the next command. Transfer confirmation is yours: `--user-confirmed` records your approval, so the chair does not pass it for you. `takeover` is `offer` plus `accept` under one lock (`--chairman` is the outgoing chair and `--epoch` the current one). In Pi, tell the chair to run `chair status` before acting under epoch 2. To keep the two-step flow, use `chair offer --dir $run --chairman claude --epoch 1 --to pi --user-confirmed`, then `chair accept --dir $run --chairman pi --epoch 1 --offer <offer-id> --user-confirmed`; the offer ID comes from `chair offer` or `chair status`, and `--epoch` is the old epoch recorded when the offer was made.
+Only Claude, Codex and Gemini can take the chair. Legacy Pi runs remain readable. To recover one, use the normal confirmed takeover from a neutral terminal with Pi as the outgoing chair and an eligible subscription member as successor.
 
 ### When work can proceed after a handoff
 
@@ -198,7 +244,7 @@ python scripts/council.py chair launch pi
 
 ### Reference
 
-- Once initialized, the work commands (`consult`, `ask`, `review`, `task`, `gate`, `cleanup`) and ownership-checked chair actions require `--chairman` and `--epoch`; `init` takes only `--chairman`, and `status`, `candidates`, `report` and `launch` have their own arguments. Stale requests, and all new work while an offer is pending, are refused. `check` and folders without a ledger behave as before.
+- Once initialized, the work commands (`consult`, `ask`, `review`, `task`, `gate`, `cleanup`) and ownership-checked chair actions require `--chairman` and `--epoch`; `init` takes only `--chairman`, and `status`, `candidates` and `report` have their own arguments. Stale requests, and all new work while an offer is pending, are refused. `check` and folders without a ledger behave as before.
 - If the old session is gone, run `takeover` (or `offer` then `accept`) from any terminal. Unfinished writes need `chair reconcile` before further writes or cleanup.
 - A step refused or stopped by an expired login is recorded as a blocked step (`chair status` shows it with the login command). After logging in, `chair resume --dir $run --chairman <chair> --epoch <N> --block <id>` re-checks the login and the step's inputs and prints a `chair dispatch --dir $run --block <id> --chairman <chair> --epoch <N>` command that replays the stored dispatch and claims the step once; a new chair, or a dispatch that stopped without finishing, gets a reissue from `chair resume`. `--acknowledge "<note>"` covers a CLI that cannot confirm the login, and `--supersede "<note>"` drops a step whose inputs changed. A task that failed on an expired login needs `chair reconcile` first, since it may have written.
 - Former chairs and task authors cannot review or satisfy the gate. The vote count and required reviewers fixed in the ledger do not drop; the gate pauses if they cannot be met. A transfer voids earlier verdicts and `approved.json` (the commit hook checks run, epoch, checkout and worktree). Stale or unavailable optional reviews do not block a fresh quorum, except where the enforced commit gate requires every eligible reviewer.
