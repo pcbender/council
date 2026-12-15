@@ -220,6 +220,57 @@ class Cycle(unittest.TestCase):
         self.assertTrue((self.run_dir/"checkpoints/demo/1/work.patch").is_file())
         self.assertEqual(task["state"],"review")
 
+    def test_chosen_model_and_effort_persist_across_rounds(self):
+        used = []
+        def run(name, prompt, wt, *args, **kwargs):
+            used.append((name, kwargs["write"], kwargs["model"], kwargs["effort"]))
+            if not kwargs["write"]:
+                return council.RunResult(member=name, ok=True, text=json.dumps(ACCEPT))
+            (wt/"x.txt").write_text(f"round {len(used)}")
+            return council.RunResult(member=name, ok=True, text="ok")
+        real_offer = swarm.offer
+        self.configure([], run)
+        self.offer.side_effect = real_offer
+        self.assertEqual(self.call("dispatch", "--member", "claude", "--model", "opus", "--effort", "max",
+                                   "--brief", self.run_dir/"task.md"), 0)
+        self.assertEqual(self.task()["settings"], dict(member="claude", model="opus", effort="max"))
+        self.assertEqual(self.call("return", "--fingerprint", self.task()["fingerprint"],
+                                   "--feedback", "Fix it"), 0)
+        self.assertEqual(used, [("claude", write, "opus", "max") for write in (False, True)] * 2)
+
+    def test_fallback_worker_uses_its_own_tier(self):
+        used = []
+        def run(name, prompt, wt, *args, **kwargs):
+            used.append((name, kwargs["model"], kwargs["effort"]))
+            (wt/"x.txt").write_text("done")
+            return council.RunResult(member=name, ok=True, text="ok")
+        self.configure([dict(decision="DECLINE", reason="capacity"), ACCEPT], run)
+        self.assertEqual(self.call("dispatch", "--member", "claude", "--model", "opus", "--effort", "max",
+                                   "--brief", self.run_dir/"task.md"), 0)
+        self.assertEqual(used, [("gemini", *council.resolve_tier(self.config["members"]["gemini"], "standard"))])
+
+    def test_effort_alone_keeps_the_tier_model(self):
+        used = []
+        def run(name, prompt, wt, *args, **kwargs):
+            used.append((kwargs["model"], kwargs["effort"]))
+            (wt/"x.txt").write_text("done")
+            return council.RunResult(member=name, ok=True, text="ok")
+        self.configure([ACCEPT], run)
+        self.assertEqual(self.call("dispatch", "--member", "claude", "--effort", "high",
+                                   "--brief", self.run_dir/"task.md"), 0)
+        tier_model, _ = council.resolve_tier(self.config["members"]["claude"], "standard")
+        self.assertEqual(used, [(tier_model, "high")])
+
+    def test_invalid_settings_start_nothing(self):
+        self.configure([], None)
+        for flags in (["--model", "opus"], ["--effort", "high"], ["--member", "claude", "--model", " "],
+                      ["--member", "claude", "--effort", ""], ["--member", "ollama", "--effort", "high"],
+                      ["--member", "openrouter", "--effort", "high"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.call("dispatch", *flags, "--brief", self.run_dir/"task.md"), 2)
+                self.assertFalse((self.run_dir/"swarm-demo.json").exists())
+        self.offer.assert_not_called()
+
     def test_chair_requires_independent_pass(self):
         verdict = ["revise","pass"]
         def run(name, prompt, wt, *args, **kwargs):

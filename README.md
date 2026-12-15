@@ -75,6 +75,16 @@ Local Ollama leads for fast tasks, follows healthy subscriptions for standard ta
 
 For account totals, run GasGauge locally on port 4477. Swarm reads aggregate seven-day USD spend, its source (analytics, tracker or partial history), lifetime spend and credit balance from the local summary.
 
+#### Model and effort per task
+
+The chair chooses the settings for each task. `--tier` covers most work. To override its preset, pin a member and add `--model`, `--effort` or both:
+
+```sh
+python scripts/council.py swarm dispatch --chairman codex --epoch 1 --dir .council/runs/export --task-id locking --brief .council/runs/export/locking.md --member claude --model opus --effort high
+```
+
+Model names and effort levels differ by provider, so both flags require `--member` and the values go to that CLI unchanged. `ollama` and `openrouter` accept `--model` only. Swarm checks quota against the chosen model, stores the settings with the task and reuses them for the offer, answers and revision rounds. If the task moves to another worker, Swarm prints a note and uses that worker's tier preset.
+
 #### Offers and recovery
 
 The worker receives a read-only offer before coding. An acceptance records its understanding, plan and verification steps alongside the base commit, workspace and allowed paths. A decline or invalid response moves to the next eligible candidate. A question pauses the task. The chair can answer directly or supply a revised brief for a negotiated scope. A replacement brief must cover any files already changed.

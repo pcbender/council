@@ -40,6 +40,8 @@ def add_command(sub, tiers, workers):
         elif action == "dispatch":
             p.add_argument("--brief", required=True)
             p.add_argument("--member", choices=workers, help="Pin an eligible worker")
+            p.add_argument("--model", help="Model for this task (requires --member)")
+            p.add_argument("--effort", help="Reasoning effort for this task (requires a cloud --member)")
         elif action == "answer":
             p.add_argument("--answer", required=True)
             p.add_argument("--brief", help="Orchestrator-approved replacement brief for a scope change")
@@ -113,7 +115,29 @@ def pressure(row, profile):
     return max(values, default=profile["worst_used_percent"]), resets
 
 
-def capacity(core, config, chair, tier, reserved=(), *, self_task=False):
+def task_settings(task, name):
+    """The chair's model and effort belong to the member they were chosen for, never to a fallback."""
+    chosen = task.get("settings") or {}
+    if chosen.get("member") != name:
+        return {"model": None, "effort": None}
+    return {"model": chosen.get("model"), "effort": chosen.get("effort")}
+
+
+def settings_error(args):
+    for flag in ("model", "effort"):
+        value = getattr(args, flag)
+        if value is None:
+            continue
+        if not value.strip():
+            return f"--{flag} cannot be empty."
+        if not args.member:
+            return f"--{flag} requires --member because its values are provider specific."
+    if args.effort is not None and args.member in ("ollama", "openrouter"):
+        return f"{args.member} has no effort setting. Use --model or --tier."
+    return None
+
+
+def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=None):
     members, delegates, _ = core._roster(chair, config, True)
     workers = []
     for row in members + delegates:
@@ -127,6 +151,11 @@ def capacity(core, config, chair, tier, reserved=(), *, self_task=False):
         if name == "openrouter":
             status = "metered"
             model = core.resolve_tier(config["delegates"][name], tier)[0]
+        if chosen := task_settings(task or {}, name)["model"]:
+            model = chosen
+            if profile:  # The chosen model can draw on a different quota bucket than the tier's.
+                profile = assess_quota(row["quota"], model)
+                status = profile["status"]
         score, resets = pressure(row, profile) if profile else (None, {})
         peak = profile["worst_used_percent"] if profile else None
         reason = None
@@ -193,6 +222,7 @@ def read_task(core, path):
             or task.get("worker") not in (*core.WRITE_MEMBERS, None) or not isinstance(task.get("round"), int)
             or task.get("unit", path.stem) != path.stem
             or not isinstance(task.get("history"), list) or task.get("tier") not in core.TIERS
+            or not isinstance(task.get("settings") or {}, dict)
             or not isinstance(task.get("state"), str) or task.get("chair") not in core.CHAIR_HOSTS):
         raise ValueError(f"Invalid Swarm record {path}.")
     return task
@@ -242,6 +272,9 @@ def show(args, workers, tasks, billing, budget):
               + (" [75%+]" if row["warning"] else ""))
     for t in tasks:
         print(f"{t['id']}  {t['worker']}  round {t['round']}  {t['state']}  {t.get('fingerprint') or ''}")
+        if chosen := t.get("settings"):
+            print(f"  {chosen['member']} model {chosen['model'] or 'tier default'}"
+                  f" | effort {chosen['effort'] or 'tier default'}")
         if t.get("worktree"):
             print(f"  {t['worktree']} | {t['report']}")
         if t.get("billing"):
@@ -287,7 +320,7 @@ def decision(text):
 def offer(core, cfg, folder, task, brief):
     """A fresh scratch directory keeps the write workspace out of the negotiation."""
     member = task["worker"]
-    model, effort = core.resolve_tier(cfg, task["tier"])
+    model, effort = core.resolve_tier(cfg, task["tier"], **task_settings(task, member))
     prompt = """Evaluate this assignment before coding. Do not edit files or use tools.
 Reply with just one JSON object. Choose one:
 {"decision":"ACCEPT","understanding":"...","plan":"files and steps","verification":"tests"}
@@ -465,11 +498,15 @@ def begin(core, folder, args, path):
     allowed = core.allowed_paths(brief)
     if not allowed:
         raise ValueError("Provide a brief with ## Allowed paths and a bullet list.")
+    if problem := settings_error(args):
+        raise ValueError(problem)
     if args.member == args.chairman and args.tier != "fast":
         raise ValueError("Chair work requires an explicitly selected fast task.")
     repo = folder.parents[2]
     slug = core.run_slug(folder)
-    return dict(id=args.task_id, unit=path.stem, chair=args.chairman, tier=args.tier, round=0,
+    settings = (dict(member=args.member, model=args.model, effort=args.effort)
+                if args.model is not None or args.effort is not None else None)
+    return dict(settings=settings, id=args.task_id, unit=path.stem, chair=args.chairman, tier=args.tier, round=0,
                 generation=0, authors=[], worker=None, state="queued", history=[], brief=brief,
                 allowed_paths=allowed, base=core.git(repo, "rev-parse", "HEAD", check=True).strip(),
                 workspace=str(repo / ".council" / "worktrees" / f"{slug}-{path.stem}"),
@@ -528,6 +565,10 @@ def dispatch_one(core, config, args, folder, task, path, ledger, name):
     task.update(worker=name, state="offered", generation=task["generation"]+1, heartbeat=time.time())
     save(core, path, task)
     cfg, _ = core._task_actor_cfg(config, name)
+    if (chosen := task.get("settings")) and chosen["member"] != name:
+        print(f"Note: the model and effort chosen for {chosen['member']} do not apply to {name}. "
+              f"Using its {task['tier']} tier.", file=sys.stderr, flush=True)
+    settings = task_settings(task, name)
     try:
         reply = offer(core, cfg, folder, task, task["brief"])
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
@@ -567,11 +608,12 @@ def dispatch_one(core, config, args, folder, task, path, ledger, name):
     brief_path = folder / f"{task['unit']}.{task['generation']}.md"
     core._write_utf8_atomic(brief_path, brief)
     save(core, path, task)
-    print(f"Swarm assigned {task['id']} to {name} ({task['tier']}, round {task['round']})", flush=True)
+    detail = "".join(f", {key} {value}" for key, value in settings.items() if value)
+    print(f"Swarm assigned {task['id']} to {name} ({task['tier']}{detail}, round {task['round']})", flush=True)
     options = argparse.Namespace(brief=str(brief_path), task_id=task["id"], member=name, base=task["base"],
                                  tier=task["tier"], workspace=str(folder.parents[2]), chairman=args.chairman,
                                  epoch=args.epoch, resume=resume, quota=True, swarm=True, swarm_unit=task["unit"],
-                                 swarm_authors=task["authors"], generation=task["generation"])
+                                 swarm_authors=task["authors"], generation=task["generation"], **settings)
     with heartbeat(core, path, task):
         code = core.cmd_task(options, config)
     ledger = current(core, folder, args, ledger)
@@ -663,7 +705,7 @@ def execute(core, args, config, folder, ledger, scope):
                              delegates={"openrouter": config.get("delegates", {}).get("openrouter")})
         pinned = "openrouter"
     workers = capacity(core, roster_config, args.chairman, task["tier"], reserved,
-                       self_task=pinned == args.chairman)
+                       self_task=pinned == args.chairman, task=task)
     if pinned == args.chairman:
         excluded = core.barred_reviewers(ledger) if ledger else set()
         if not any(w["name"] in core.CLOUD_MEMBERS and w["name"] != pinned

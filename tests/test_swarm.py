@@ -41,6 +41,20 @@ class Routing(unittest.TestCase):
         self.assertEqual(result["excluded"], "exhausted")
         self.assertEqual(result["weekly_used_percent"], 100)
 
+    def test_chosen_model_uses_its_own_quota(self):
+        row = worker("claude", 10, 10)
+        row["quota"].update(status="live", observed_at=swarm.time.time(), buckets=[
+            dict(id=name, scope="model", models=[name],
+                 windows=[dict(duration_minutes=10080, used_percent=used)])
+            for name, used in (("sonnet", 10), ("opus", 100))])
+        def check(member):
+            with patch.object(council, "_roster", return_value=([row], [], [])):
+                return swarm.capacity(council, {"members": {"claude": {}}}, "codex", "standard",
+                                      task=dict(settings=dict(member=member, model="opus", effort=None)))[0]
+        self.assertEqual(check("claude")["excluded"], "exhausted")
+        self.assertEqual(check("claude")["model"], "opus")
+        self.assertIsNone(check("gemini")["excluded"])
+
     def test_capacity(self):
         rows = [worker("codex", 0, 0), worker("claude", 5, 78), worker("gemini", 45, 20)]
         with patch.object(council, "_roster", return_value=(rows, [], [])):
