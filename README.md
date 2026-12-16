@@ -133,7 +133,7 @@ Each invocation gets a temporary Codex home, ephemeral login storage, a restrict
 
 #### Spending limits
 
-Council checks every paid request, including offers, retries and revisions. The limits are **$0.50 per task**, **$2 per run**, **$3 per local calendar day**, **$10 per rolling seven days** and **$25 per local calendar month**. It preserves a **$5 account balance** and warns at 75%. A fresh balance is required. Use `swarm status --dir ... --task-id ...` for the full breakdown.
+Council checks every paid request, including offers, retries and revisions. The limits are **$3 per task**, **$2 per run**, **$15 per local calendar day**, **$10 per rolling seven days** and **$25 per local calendar month**. The lowest remaining limit applies, so a run still stops at $2 and a week at $10. It preserves a **$5 account balance** and warns at 75%. A fresh balance is required. Use `swarm status --dir ... --task-id ...` for the full breakdown.
 
 The shared ledger beside Council's state file reserves an estimate under a lock before forwarding each request. It uses encoded prompt size, framing overhead, the full output allowance and OpenRouter provider price filters. Verified costs replace reservations. Missing usage counts conservatively. The task ID and run directory determine attribution across worker changes. The default ceiling is 16 requests per implementation round and 4,096 output tokens per request. Local controls cannot guarantee a provider-side dollar cap or account for simultaneous spending by other apps. Use a dedicated OpenRouter key with a provider spending limit for additional protection.
 

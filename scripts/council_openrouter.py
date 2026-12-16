@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 DEFAULT_MODEL = "deepseek/deepseek-v4-pro"
+MAX_OUTPUT_TOKENS = 32_768  # per reply, reasoning included; 4,096 cut off replies that write whole files
 CONFIG = """
 model_provider = "openrouter"
 cli_auth_credentials_store = "ephemeral"
@@ -126,7 +127,7 @@ class Responses(BaseHTTPRequestHandler):
         if relay.error or relay.requests >= relay.limit:
             relay.error = relay.error or "OpenRouter request ceiling reached"
             return self.send_error(403)
-        body["max_output_tokens"] = 4096
+        body["max_output_tokens"] = MAX_OUTPUT_TOKENS
         try:
             reservation = relay.budget.reserve(relay.key, body)
         except (OSError, ValueError) as exc:
@@ -150,13 +151,17 @@ class Responses(BaseHTTPRequestHandler):
             for line in response:
                 if line.startswith(b"data: {"):
                     event = json.loads(line[6:])
-                    if event.get("type") == "response.completed":
+                    if event.get("type") in ("response.completed", "response.incomplete"):
                         result = event["response"]
                         if result.get("model") != relay.model:
                             relay.error = "OpenRouter returned a different model"
                             return
                         relay.completed.append(result.get("usage") or {})
                         cost = relay.completed[-1].get("cost")
+                        if event["type"] == "response.incomplete":  # billed in full, but the work is cut off
+                            reason = (result.get("incomplete_details") or {}).get("reason")
+                            relay.error = "OpenRouter reply was cut off: " + (
+                                "output limit" if reason == "max_output_tokens" else "incomplete")
                     elif event.get("type") in ("error", "response.failed"):
                         relay.error = "OpenRouter response failed"
                 self.wfile.write(line)
@@ -216,7 +221,7 @@ def execute(workspace, prompt, cfg, result, timeout, run_plain, before_spawn):
             raise ValueError("OpenRouter requires a Windows Codex installation and OpenRouter key.")
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+", model or ""):
             raise ValueError("Use an explicit provider/model slug for OpenRouter.")
-        limit = cfg.get("max_requests", 16)
+        limit = cfg.get("max_requests", 60)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("OpenRouter max_requests must be an integer from 1 to 100.")
         if not cfg.get("_budget"):

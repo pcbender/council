@@ -228,7 +228,7 @@ DEFAULT_CONFIG = {
                 "standard": {"model": "qwen/qwen3-coder-next"},
                 "deep": {"model": council_openrouter.DEFAULT_MODEL},
             },
-            "max_requests": 16, "auto_assign": True,
+            "max_requests": 60, "auto_assign": True,
             "role": "Implement the assigned change and verify it in the isolated worktree.",
         },
         "ollama": {

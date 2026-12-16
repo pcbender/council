@@ -120,6 +120,38 @@ class IsolatedWorker(unittest.TestCase):
         self.assertEqual(self.result.billing["cost"], .02)
         self.assertEqual(self.result.billing["input_tokens"], 7)
 
+    def test_cut_off_reply_fails_with_its_real_cost(self):
+        https = http.client.HTTPSConnection
+
+        def run(argv, stdin, cwd, timeout, env):
+            if argv[1] == "sandbox":
+                return subprocess.CompletedProcess(argv, 0, "ISOLATED", "")
+            config = (Path(env["CODEX_HOME"]) / "config.toml").read_text()
+            conn = http.client.HTTPConnection("127.0.0.1", int(config.split("127.0.0.1:")[1].split("/")[0]), timeout=3)
+            try:
+                conn.request("POST", "/api/v1/responses", json.dumps({"model": router.DEFAULT_MODEL, "stream": True}),
+                             {"Authorization": "Bearer " + env["COUNCIL_ROUTER_NONCE"]})
+                conn.getresponse().read()
+            finally:
+                conn.close()
+            Path(argv[argv.index("-o") + 1]).write_text("half an answer")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        bank = unittest.mock.Mock()
+        with patch.object(http.client, "HTTPSConnection", spec=https) as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.__iter__.return_value = [b'data: {"type":"response.incomplete","response":'
+                b'{"model":"deepseek/deepseek-v4-pro","incomplete_details":{"reason":"max_output_tokens"},'
+                b'"usage":{"cost":0.01,"input_tokens":7,"output_tokens":4096}}}\n']
+            self.execute(run, bank)
+            sent = json.loads(connection.return_value.request.call_args.args[2])
+        self.assertEqual(sent["max_output_tokens"], router.MAX_OUTPUT_TOKENS)
+        self.assertFalse(self.result.ok)
+        self.assertIn("cut off: output limit", self.result.notes[0])
+        self.assertEqual(self.result.billing["cost"], .01)
+        self.assertEqual(bank.settle.call_args.args[1], .01)
+
 
 class Credentials(unittest.TestCase):
     def test_shared_file_and_overrides_never_fall_back_to_pi(self):

@@ -23,7 +23,7 @@ class Admission(unittest.TestCase):
         self.body = {"max_output_tokens": 4096}
 
     def test_cross_task_reservations_and_incomplete_charge(self):
-        with patch.object(money, "estimate", return_value=300000):
+        with patch.object(money, "estimate", return_value=300000), patch.dict(money.LIMITS, task=500_000):
             first = self.bank.reserve("key", self.body)
             with self.assertRaisesRegex(money.BudgetError, "task"):
                 money.Budget(council, self.folder, "one").reserve("key", self.body)
@@ -41,12 +41,12 @@ class Admission(unittest.TestCase):
 
     def test_limits_and_windows(self):
         self.assertEqual({k:v["limit"] for k,v in self.bank.report().items()},
-                         dict(task=.50, run=2, day=3, week=10, month=25))
+                         dict(task=3, run=2, day=15, week=10, month=25))
         for field in money.LIMITS:
             with self.subTest(field=field), patch.dict(money.LIMITS, {field: 10}):
                 with self.assertRaisesRegex(money.BudgetError, field):
                     self.bank.reserve("key", self.body)
-        with patch.object(money, "estimate", return_value=400_000):
+        with patch.object(money, "estimate", return_value=400_000), patch.dict(money.LIMITS, task=500_000):
             token = self.bank.reserve("key", self.body)
             self.assertTrue(self.bank.report()["task"]["warning"])
             self.bank.settle(token, .39)

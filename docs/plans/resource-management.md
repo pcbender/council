@@ -104,7 +104,7 @@ Build on [Swarm capacity and assignment](../../scripts/council_swarm.py), [the e
 
 **Price and permission are different from competence.** A premium model through OpenRouter may qualify for difficult work. A cheaper model may also qualify if it meets the same rubric. Compare matched tasks on correctness, rework, tooling, latency, confidentiality and total cost. Include a native route as a baseline. Treat API compatibility, agent behavior and review authority as distinct checks.
 
-Today the [Windows relay](../../scripts/council_openrouter.py) defaults to DeepSeek V4 Pro, accepts explicit provider/model slugs and checks returned model identity. Swarm can automatically select it. It is a non-voting worker and has no Swarm effort override. Current [budget code](../../scripts/council_budget.py) applies $1 input and $4 output ceilings per million tokens, a zero request-fee ceiling and limits of $0.50 per task, $2 per run, $3 per local day, $10 per rolling week and $25 per calendar month with a $5 balance floor. The relay sets price filters. Those filters do not guarantee zero retention.
+Today the [Windows relay](../../scripts/council_openrouter.py) defaults to DeepSeek V4 Pro, accepts explicit provider/model slugs and checks returned model identity. Swarm can automatically select it. It is a non-voting worker and has no Swarm effort override. Current [budget code](../../scripts/council_budget.py) applies $1 input and $4 output ceilings per million tokens, a zero request-fee ceiling and limits of $3 per task, $2 per run, $15 per local day, $10 per rolling week and $25 per calendar month with a $5 balance floor. The relay sets price filters. Those filters do not guarantee zero retention.
 
 ### Proposed guardrails
 

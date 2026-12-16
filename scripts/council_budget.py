@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 SCALE = 1_000_000
-LIMITS = dict(task=500_000, run=2_000_000, day=3_000_000, week=10_000_000, month=25_000_000)
+LIMITS = dict(task=3_000_000, run=2_000_000, day=15_000_000, week=10_000_000, month=25_000_000)
 FLOOR = 5 * SCALE
 
 
