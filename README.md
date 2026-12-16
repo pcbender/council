@@ -1,14 +1,24 @@
 # Council
 
-Council is a coding skill that helps you put unused subscription quota to work and get independent input on design decisions and code changes. It works inside Claude Code, Codex, or Antigravity. The agent you’re already using chairs the run and brings in the other two through their own signed-in CLIs.
+Council helps you use spare AI subscription capacity and get independent reviews of your code. Start in Claude Code, Codex or Antigravity. The agent you’re using chairs the work and calls other signed-in tools.
 
-## What Council adds
+## What Council does today
 
-If most of your work goes through one coding agent, its subscription can run low while your other subscriptions still have quota available. Subagents and model switches within one account draw on that account’s allowances. Council can dispatch a suitable task through a different signed-in provider. It ranks candidate assignments using reported quota for the worker and any required reviewers, so the chair can choose a route with capacity to spare.
+Compare independent plans, delegate bounded changes in Git worktrees and ask reviewers to check the exact staged change. If the diff changes, the reviewers need to look again. One ready voting peer can answer a consultation. By default, `chair init` requires as many votes as there are enabled non-chair members (two in the shipped configuration). Swarm initializes a one-vote policy. Both workflows must satisfy reviewer eligibility and any stricter repository rules. A second session on one subscription cannot provide independent cross-provider review.
 
-Council also brings separate judgments from Claude, Codex, and Gemini into the same decision. When you ask for a plan, the chair writes down its own proposal before reading the others, then explains where they disagree and which tradeoffs drive its recommendation. A patch passes Council’s review gate when the required reviewers approve the exact staged diff. If the diff changes, the reviewers need to look again.
+[Swarm](#swarm) assigns work by available capacity and holds back review capacity. The chair can accept a submission, but integration still requires the applicable gate. Local Ollama and metered OpenRouter workers can contribute without voting. **On Windows, automatic OpenRouter assignment is enabled by default. With a key available, balanced routing can spend credits and send prompts, code in model context and tool results to OpenRouter.** Check [routing and spending settings](#openrouter-worker-on-windows) before dispatch.
 
-For implementation, workers make changes in isolated Git worktrees. Council can give well-scoped edits and unit tests to a local Ollama worker, saving subscription quota for harder changes and review.
+## Where Council is heading
+
+**Council — The learning software factory.**
+
+*Incremental progress toward the ideal.*
+
+Most AI companies are trying to build a better worker. Council is trying to build a better organization.
+
+Our [long-term goal](docs/vision.md) is to show which engineering practices improve delivery, explain the evidence and leave you in control.
+
+Today, `council report` counts records. The [next milestone](docs/roadmap.md) connects assignments to tests, reviews and integration so you can see where work had to be repeated. Guided single-resource workflows and optional learning across projects are longer-term goals.
 
 ## When to use Council
 
@@ -144,7 +154,7 @@ python "$HOME/.council/app/scripts/council.py" check --chairman claude
 
 The installer copies Council to `~/.council/app/`. You can delete the extracted download. It registers one skill per host in `~/.claude/skills/council`, `~/.agents/skills/council` (Codex), and `~/.gemini/config/skills/council` (Antigravity). Use `--target claude`, `--target codex`, or `--target gemini` for a subset. Windows uses per-user directory junctions. Council migrates identifiable legacy Codex links and reports conflicting user-managed paths. If you have inspected a reported dangling link, use `install --force` to repair it.
 
-Sign in to your chair and at least one voting peer before running `check`. Start a new session in your project and try a Council Ask to confirm the peer can answer. `check` lists missing peers, quota cooldowns, and optional Ollama availability. Git supports repository operations such as task worktrees and staged reviews.
+Sign in to your chair and at least one voting peer for a readiness check. Passing `check` does not guarantee a review quorum. For the default gate with the shipped roster, plan for two eligible peer reviews. Agree on any lower vote count explicitly before initializing the run. Start a new session in your project and try a Council Ask to confirm the peer can answer. `check` lists missing peers, quota cooldowns, and optional Ollama availability. Git supports repository operations such as task worktrees and staged reviews.
 
 Put personal settings in `~/.council/council.config.json` to preserve them across releases. Use `--with-hooks` on `install` to enable the optional policy hooks for Claude Code and Antigravity. If you already enabled Council hooks in a linked checkout, the installer can repair their paths during migration.
 

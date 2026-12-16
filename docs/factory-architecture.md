@@ -35,7 +35,7 @@ Keep product management, engineering, QA, operations, finance, marketing and gov
 
 ## 2. Existing foundations and module boundaries
 
-As of v0.3.0, Council already provides CLI dispatch, subscription readiness and quota probes, tiered model routing, isolated worktrees, independent review gates, chair ledgers and handoff, a backlog ranking workflow, and an evaluation harness. These remain useful and should be preserved.
+As of v0.4.0, Council provides CLI dispatch, quota probes, tiered model routing, isolated worktrees, independent review gates, chair ledgers and handoff, backlog ranking and an evaluation harness. Claude, Codex and Gemini can chair. Pi chairs are retired.
 
 | Existing surface | Factory role |
 | --- | --- |
@@ -43,11 +43,26 @@ As of v0.3.0, Council already provides CLI dispatch, subscription readiness and 
 | scripts/council.py | Existing execution, review, task and recovery machinery |
 | scripts/council_quota*.py | Readiness and quota-aware admission |
 | scripts/policy_gate.py | Governance and commit policy |
-| scripts/pi_chair_*.py | Optional restricted chair interface |
+| scripts/council_swarm.py | Capacity routing, reviewer reservation and submission handling |
+| scripts/council_openrouter.py and scripts/council_budget.py | Metered worker, cost reservations and spending limits |
+| scripts/council_events.py and scripts/council_report.py | Dispatch and classification evidence, read-only record counts |
 | evals/ and tests/ | Process evaluation and regression protection |
 | docs/backlog.md | Engineering work awaiting decisions or delivery |
 
 Move repeatable state transitions and validation into deterministic code rather than expanding host-specific prose. Add discrete factory, workspace, source-control, evidence, learning and forecasting modules alongside the existing engine; avoid a wholesale rewrite or further unnecessary growth of council.py. Preserve existing CLI and skill compatibility. Actual module boundaries and integration contracts require review.
+
+### Responsibility boundaries proposed on 2026-12-16
+
+The four domains describe responsibilities within the existing design. They require no service split. CLI and skill workflows remain supported without a browser, a trained model or network participation.
+
+| Domain | Responsibility | Limit |
+| --- | --- | --- |
+| Core | Own authoritative work state, inventory, permissions, budgets, gates and integration. | Recheck eligibility and authority at action time even when a client already checked. |
+| Intelligence | Retrieve decisions, build local profiles, advise and evaluate. | Can abstain. Cannot authorize work, spend or its own promotion. |
+| Control Room | Present local read-only projections first. | Show source, scope, freshness and unknowns. Future commands must use Core’s authorization and reject stale state. |
+| Network | Exchange optional, evaluated observations or updates. | No production credentials, votes or automatic promotion. |
+
+Start the Control Room with a static snapshot of report and Swarm status data. Show what is waiting, which verification is missing and which costs are reserved or settled. Never infer a gate from activity counts. Evaluate a server or event stream only after demonstrating a need and reviewing the stack under ADR-001.
 
 ## 3. Initialization, identity and provisioning
 
@@ -168,6 +183,8 @@ Initial integration points include record_usage(), cmd_task(), cmd_run(), cmd_ga
 
 Minimize sensitive data. Record references and structured metrics rather than copying prompts, code, secrets, raw customer information or provider auth. Keep learning data separate from authorization evidence. Cross-factory aggregation should be local and opt-in initially, with explicit export controls.
 
+**Proposed provenance additions.** Record the runtime artifact digest or development revision and dirty state alongside VERSION. Separate requested model and effort from observed identity. Mark unresolved versions unknown. Distinguish self-development, reference exercises and ordinary work. Link Swarm offers, attempts, returns, checkpoints, approvals and charges without counting reservations as settled costs. Preserve gaps across older schemas. Trusted lifecycle evidence waits for F-010.
+
 ## 6. Learning and allocation
 
 Start with descriptive statistics and advisory recommendations. Track comparable cohorts and sample sizes by task type, language, scope, resource version and workflow. Separate execution failures from implementation failures. Avoid comparing unadjusted success rates where one worker receives systematically easier tasks.
@@ -179,6 +196,18 @@ Resource selection first filters on hard constraints: authorization, capability,
 Treat 30 recorded dogfood runs as an **observation checkpoint**, not as enough statistical evidence for adaptive routing. At the checkpoint, review sample sizes per cohort, missing-data rates and whether the reports changed any decision, then decide what to measure next. Adaptive routing needs comparable cohorts with adequate samples, adjustment for task difficulty, and a predeclared comparison against existing routing. Until those exist, recommendations stay descriptive and advisory.
 
 Introduce controlled, bounded exploration among eligible options to learn about underused resources. Start in shadow/advisory mode, compare against existing policy, and promote changes only with evidence and appropriate approval. Use stable evaluation cases and holdout comparisons where practical. Preserve the previous routing policy for rollback.
+
+### Proposed resource profiles and institutional memory
+
+The chair describes role, complexity, risk, privacy, deadline, budget and verification needs. Core reserves review capacity and filters assignments. If the last eligible reviewer would have to author the work, surface the block. Intelligence compares feasible combinations by role, model revision, provider-specific effort, hardware and environment. Record source, date, coverage and uncertainty. Requalify after drift. Discovery grants no access to code or spending authority.
+
+Keep provider claims, independent evaluations, local outcomes and imported observations distinguishable. Start with a curated catalog. Automate discovery when stale entries cause documented mistakes. Record significant dissent in the run synthesis and link consequential decisions to an ADR. Capture alternatives, the minority prediction, confidence, a testable failure, a revisit trigger and an owner. Append dated, independently supported outcomes, including false alarms and unresolved predictions. Measure foresight against comparable opportunities, never agreement with the chair.
+
+### Research questions without delivery milestones
+
+- **Local training.** Compare retrieval, rules and statistics first. Reopen fine-tuning only for repeated errors with enough independent cases across revisions. Keep related retries together, hold out later releases or projects and include maintenance cost. Require an independently measured gain over the strongest simple baseline, owner approval and rollback. Use external tooling and preserve operation without local acceleration.
+- **Collective learning.** Start with public fixtures and manually inspectable summaries. Compare pooled advice with local-only advice on held-out factories. Stop if gains fail to transfer. A central operator would need additional justification over exchanging files.
+- **Private exchange.** Before any contribution, require separate opt-ins for sending and receiving, field previews, coarse cohorts and rare-group suppression. Exclude code, prompts, secrets, customer data, free text and persistent project identifiers. Define retention, withdrawal, deletion and limits on recalling distributed data. Quarantine anomalies, limit contributor influence and test poisoning. Verify signed versions and independently evaluate, reject or roll back updates locally.
 
 ## 7. Customer feedback and Rank
 
@@ -202,6 +231,8 @@ Store each forecast before execution and compare it against observed scope, timi
 
 Preserve existing fail-closed review semantics, diff-bound approvals, worktree protections, author/ reviewer separation, fixed review policy and chair handoff ownership rules. Worktrees are isolation aids, not an OS security boundary. Fix existing containment and process-liveness defects where they affect safety or evidence integrity.
 
+Swarm currently initializes a one-vote policy and reserves a reviewer. Chair acceptance of a submission supplies no gate vote. Preserve stricter repository requirements. A fresh session with the same model can critique a draft but cannot substitute for a required independent peer. The existing opt-in chair review is subject to authorship and eligibility restrictions.
+
 A future scheduler may persist tasks, dependencies, leases and recovery states, but must reconcile against existing chair ledgers and recorded workspace/integration state. Prevent duplicate dispatch and stale authority. On startup, distinguish pending, running, interrupted and terminal work. Escalate ambiguity rather than guessing whether changes were accepted.
 
 Support supervised, managed and autonomous operation as explicit delegations of authority. Budget, scope, policy and irreversible actions remain subject to their authorization requirements. Autonomy is not a prerequisite for learning.
@@ -215,6 +246,14 @@ Support supervised, managed and autonomous operation as explicit delegations of 
 Changes that only add new evidence, which no gate, approval or ownership decision reads, may proceed before F-010 under the current worktree separation, provided existing gate semantics stay unchanged. Examples are the A-1 read-only report and the A-2 dispatch events. Their tests must isolate state through `COUNCIL_STATE_PATH` and temporary directories. Increment 2, which records gate, verification and integration evidence, must wait for F-010.
 
 For Council's own development, keep the trusted release and candidate separate. Pin the trusted execution and governance version for a run. Independently test and review candidate changes; require human approval for changes to guardrails, evaluation criteria or learning promotion. Candidate-generated evidence cannot by itself authorize its own deployment. Keep the previous release available for rollback.
+
+**Proposed F-010 operating model (not yet implemented).** Retain worktrees, optional commit enforcement and explicit user overrides. Record overrides separately from passes. Keep `install --link` for development only. No special dogfooding exemption is needed.
+
+1. **Stable** runs trusted operations. Bootstrap from an independently checked release with owner authorization. Pin its digest, governance version and evaluation baseline for each run.
+2. **Candidate** consists of successor source and packaged output. Review the exact artifact independently. Keep candidate-generated evidence insufficient for promotion.
+3. **Experimental** is a disposable execution context for the candidate. Isolate writable state and identities, broker capped resource access and test attempted writes to approvals, policy, evaluation fixtures, quota, evidence and release pointers. A temporary directory alone is insufficient. If isolation cannot be enforced, disclose it and move trusted promotion to a capable host.
+
+Require owner authorization for sensitive promotion, including allocation and learning policy. Exercise rollback to the retained release. These are two managed versions and three contexts.
 
 ## 10. Decisions to validate before implementation
 

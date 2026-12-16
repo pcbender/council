@@ -25,7 +25,7 @@ Outstanding bugs, features, and decisions across Council. Each item describes th
 | B-06 | Chair continuity follow-ups | Open | Logged from step 2 of chair continuity (branch `claude/chair-continuity`, plan in `.council/runs/20261202-pi-member-plugins/synthesis.md`). Minor: `chair status` suggests `chair reconcile` for adopted ops that are still live (build the list from `pending_reconcile()` only). Minor: an older Council that writes an offer or accept without journaling it invalidates a journaled ledger; release soon after merging and add a ledger schema version so older code refuses newer ledgers. Nits: a `chair.json` writer can forge a journaled offer+accept pair (cross-check that an accept during a task lists that op as adopted); `checkpoint()` compares superseded artifact paths as raw strings (use `_same_path` or the `.superseded-` pattern); private `op-<id>.*` inputs accumulate after current-epoch publication. Known: the policy-gate commit check can approve a Git mutation that then runs after a transfer. Step 3 (restricted pi chair, merged f618481): minor, a commit stamp written by another chair under global diff settings (`diff.noprefix`, `diff.algorithm`) gives a different fingerprint, so the pi chair's `git_commit` is denied (fails closed; pin prefixes/algorithm in both fingerprints). Old `~/.council/pi-policy/<sha>` copies accumulate with no cleanup, uninstall included. pi cannot edit `~/.council` config by design. If a pi reload fails to load the extension, pi starts with no tools at all (built-ins stay off). Process-group cleanup on POSIX misses descendants that start their own session. Step 4 (chair continuity & Pi handoff docs, merged with 4 findings from `20261202-pi-chair-docs-v2` Round 2): Major (`SKILL.md:99, 126`): pre-dispatch and standalone-review checks point to plain `chair status` instead of `chair status --json` + enabled roster + availability. Major (`SKILL.md:14`): claiming the entire workflow applies to Pi with only `CHAIR` changed conflicts with Pi's typed tools (no `git add` in standalone review or source edits; test/commit/merge require confirmation). Minor (`README.md:146`): PowerShell 5.1 walkthrough needs `$LASTEXITCODE` checks after `chair init` and `chair takeover` before launching Pi. Minor (`SKILL.md:165`): `chair cancel` example omits `--dir <dir> --chairman CHAIR --epoch N --user-confirmed`. |
 | B-07 | Let the chair take over a worker task | Open | Preserve partial worker changes, record the chair as author, and give cleanup, review, and reconciliation a supported way to handle the takeover. See [task takeover requirements](#task-takeover-requirements). |
 | B-08 | Allow reduced review quorum during a member outage | Open | Keep the author out of review, require evidence that the third member is unavailable, and record the reduced quorum. See [reduced quorum requirements](#reduced-quorum-requirements). |
-| B-09 | Add an OpenRouter worker | Open | Add an opt-in non-voting delegate that reuses Ollama's confined tool loop. Route eligible bounded tasks to it after Ollama and before cloud subscription workers. See [OpenRouter requirements](#openrouter-requirements). |
+| B-09 | Reconcile metered delegation with original requirements | Partly done | The Windows OpenRouter delegate and spending controls shipped in 0.4.0. Review remaining consent, disclosure and provider controls against the [original requirements](#openrouter-requirements). |
 | B-10 | Scope eval-harness re-reviews | Decided | Folded into **Bound review rounds for all changes**: harness code follows the general rule, and for harness code a major is a defect that misgrades a bundled case. [Eval PR](https://github.com/pcbender/council/pull/7) |
 | B-11 | Bound review rounds for all changes | Decided | Adopted in `SKILL.md` as **Bounded review rounds**: state the threat model in the first brief; choose the design with the least surface before review; run targeted tests while iterating and the full suite once alongside the final review; scope follow-up rounds to confirming the previous findings and to blockers and majors in the changed lines; after two REVISE rounds, ask the user whether to merge with the rest logged or to redesign. Origin: Batch A took five review rounds, each mostly finding edge cases in the previous round's fix. |
 | B-12 | Speed up the test suite | Open | The full suite (281 tests) takes about 9 minutes on Windows, mostly Git subprocesses and worktree setup in task and chair tests. Profile it, share fixture repositories across tests, and consider a fast subset for iteration. |
@@ -46,6 +46,12 @@ The skill already directs the chair to take over after a worker fails two rounds
 - Record `quorum: "reduced"`, the unavailable member, and its status in `gate.json`. Note the reduced quorum in the merge commit message. Keep explicit user approval when `.council/enforce-commit-gate` is enabled, and update the cross-review validator to recognize the approved review shape.
 
 ### OpenRouter requirements
+
+**Delivered in 0.4.0.** The [shipped worker](../README.md#openrouter-worker-on-windows) uses an isolated Codex CLI and relay instead of Ollama’s tool loop. Credentials can come from a file or environment variable. Reservations and costs use a separate shared ledger. Task, run and calendar limits apply.
+
+**Remaining gaps.** The delegate and automatic assignment are enabled by default without the originally proposed per-repository opt-in. The relay requests price limits without a zero-data-retention restriction. Verify whether transmitted context stays within allowed paths and excludes secrets before claiming either guarantee. Check readiness and model selection and reconcile credential and ledger choices with the owner.
+
+**Historical acceptance targets**
 
 - Make enabling the worker a per-repo Tier 2 config change. Configure models by tier and surface readiness in `check`.
 - Enforce per-run and per-day spend caps. Record cost in `~/.council/state.json` and read the key only from `OPENROUTER_API_KEY`.
@@ -94,7 +100,7 @@ From the Council backlog ranking `20261203-1530-rank-increment1` (chair claude; 
 | 8 | F-010 | Trusted-release execution boundary (roadmap) | After #5 and #6. With increment 1 complete, opens increment 2. | Own PR |
 | 9 | B-26 | A-2 telemetry follow-ups | Before increment 2 expands the event writer; land evidence-path changes under F-010. | Own PR |
 | 10 | B-27 | A-1 report mixed-version follow-up | Decide before mixed-version dogfooding whether coexistence must be supported. If not, verify active publishers use `_replace_file()` and close it without a patch. | Decision |
-| 11 | B-17, B-06 (docs), B-01 | Instruction correctness fixes | Right after #7 is archived, then re-run the affected cases against the baseline for a before-and-after comparison. Separate REJECT from REVISE in review mode; the B-06 `SKILL.md`/`README.md` findings from the Pi chair docs review; document supported shells for printed `chair` commands. | Docs PR |
+| 11 | B-17, B-06 (docs), B-01 | Instruction correctness fixes | After #7, re-run affected cases against baseline. Separate REJECT from REVISE, check surviving host instructions and document supported shells. Pi is retired. Keep Pi-specific B-06 notes as history and check shared recovery paths separately. | Docs PR |
 | 12 | B-23 | Extend the cases from real Council runs | After #7 archives the original case set. | Own PR |
 | 13 | B-24 | Define the review rule for skill changes | Uses #7 and #12 to evaluate acceptance criteria; line and token counts; the pre-PR comparison command. | Own PR |
 | 14 | B-06 (code) | Chair continuity correctness | The policy-gate commit/transfer race, ledger compatibility and schema version (align with increment 2's versioned records), the stale `chair reconcile` suggestion, then the remaining nits. Before #16. Disjoint from #15. | Focused PRs |
@@ -105,7 +111,7 @@ From the Council backlog ranking `20261203-1530-rank-increment1` (chair claude; 
 | 19 | B-19 | Improve skill discovery cues | After #18; measured against #7 with #12 and #13. | Own PR |
 | 20 | B-20 | Move optional skill instructions into references | After #5, #7 and #16's handoff design. | Own PR |
 | 21 | B-21 | Shorten the skill and automate repeatable steps | After #19 and #20; verified with #12 and #13. | Own PR |
-| 22 | B-09 | Add an OpenRouter worker | Optional non-voting capacity last; requires per-repo Tier 2 approval, spend caps, secret exclusion and zero-data-retention controls. | Own PR |
+| 22 | B-09 | Resolve remaining OpenRouter requirements | Retain the original rank for follow-up work. Confirm per-repo Tier 2 consent and privacy requirements before expanding usage. | Own PR |
 
 Lanes 1–4 run in parallel during increment 1; sequence edits that share runner tests or fixtures. Keep #19–#21 in separate PRs so each effect is measured on its own.
 
@@ -116,6 +122,19 @@ Waiting and recurring items:
 - **B-15 Recheck Codex and Antigravity adapter flags** after each major host release, before the next live run for that host (including B-22's live subset).
 
 ## Factory roadmap alignment
+
+### December 16 follow-ups
+
+These items refine the [evidence and usability trials](roadmap.md#evidence-and-usability-trials) without reranking the December 3 queue.
+
+| ID | Status | Work and acceptance |
+| --- | --- | --- |
+| B-28 | Decision needed | Confirm the intended scope of Swarm’s one-vote default, its authorization history relative to F-010 and stricter repository policies. Document the distinction between submission acceptance and the integration gate. Preserve current safeguards pending a decision. |
+| B-29 | Open | Inventory missing Swarm and metered evidence during increment 1 without blocking its exit. Specify runtime digest, model provenance and unknowns. After F-010 and increment 1, cover attempt linkage, returns, approvals, retries and charges in increment 2. Reconcile against actual records after interruption and restore. |
+| B-30 | Decision needed | Choose an external fixture and first novice participant. Set success criteria and budgets before F-008 comparisons. Record blocked verification separately. Use results to scope the 0.6 handoff trial. |
+| B-31 | Open | After the baseline, compare a static local status view with CLI diagnosis on complete and interrupted runs. Measure blocker identification time and accuracy. Keep missing evidence visible and commands out of scope. |
+
+### Existing dependencies
 
 Reconciled with the [strategic roadmap](roadmap.md) after the 2026-12-03 factory review (Council run `20261203-factory-vision-review`, owner-approved with amendments). The ranked order above remains the engineering sequence. This table records only the engineering items that gate strategic work, and why.
 

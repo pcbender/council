@@ -1,8 +1,14 @@
-# Council — A learning, distributed AI software factory that builds itself
+# Council — The learning software factory
+
+*Incremental progress toward the ideal.*
+
+Most AI companies are trying to build a better worker. Council is trying to build a better organization.
+
+Our motto guides how we pursue this vision. Each increment should solve a real problem and give us evidence to decide what to improve next. What we learn may change our understanding of the ideal itself.
 
 Status: product direction approved in principle by the product owner on 2026-12-03, with amendments, after the Council review `20261203-factory-vision-review`. See [factory architecture](factory-architecture.md), [strategic roadmap](roadmap.md) and [ADR-001](adr/ADR-001-core-programming-environment.md).
 
-This is the long-term product vision. Capabilities that the roadmap defers (factory initialization and provisioning, Git-free production workspaces, adaptive routing, external feedback ingestion, forecasting, continuous operation and cross-factory learning) remain strategic objectives. Each is pursued when evidence shows it is needed, not on a fixed schedule, and deferral is not abandonment.
+On 2026-12-16 the owner authorized documentation amendments after independent Claude and Gemini consultation. Implementation decisions remain separate. The vision below describes our long-term goal. See the [README](../README.md) for what ships today. Factory provisioning, Git-free production workspaces, adaptive routing, automated feedback ingestion, forecasting, continuous operation and cross-factory learning remain future objectives to pursue when evidence warrants them. The first user remains a maintainer making better use of existing subscriptions. The first proof of learning is an improvement in a real engineering decision.
 
 ## The proposition
 
@@ -10,13 +16,17 @@ Council turns a software concept into a persistent, governed production environm
 
 The product owner defines the desired outcomes and retains authority over consequential commitments. Agents are replaceable participants in a durable factory, not the owners of its knowledge or state.
 
-The goal is not simply more code, more agent activity or greater autonomy. It is more customer value delivered reliably, at an understood cost and within agreed constraints.
+We measure progress by the value we deliver to customers, the reliability of that delivery and how well we understand costs and respect constraints. More code, agent activity or autonomy alone cannot demonstrate progress.
+
+Provider independence means the owner can change eligible resources without rewriting the rules for verification or release. The owner keeps control of spending, evidence and any sharing. Software engineering is the proving ground. Expansion into other industries would need a demonstrated use case.
 
 ## The user experience
 
 A developer opens a coding agent or a standalone Council interface in a new or existing project directory and invokes `council init`. Council establishes a factory identity, inventories resources, elicits the product concept and constraints, and proposes the tools and capabilities needed to produce, verify and deliver the product. Missing tools and permissions are surfaced; provisioning that changes the environment requires appropriate authorization. A factory may be initialized before all resources are ready.
 
 The user can return through a different supported agent without losing the product definition, work history, decisions or production state. A factory can operate under direct supervision or within delegated budgets and policies. It must remain useful even with one available coding provider, while honestly reporting any independent verification it cannot perform.
+
+A beginner with one Gemini subscription should be able to turn a request into a scoped brief, acceptance examples and a handoff. Show missing capabilities before dispatch. Distinguish tests, fresh-session critique, independent votes and release authority. If required reviewers are unavailable, explain what is blocked and how to resume. Extra resources expand what the factory can verify and deliver.
 
 Examples of questions a mature factory should answer:
 
@@ -71,6 +81,8 @@ The first user is Council's product owner, developing Council with Council. Dogf
 
 The first falsifiable hypothesis: durable, linked production evidence lets the owner answer delivery questions (for example, how often a task passes its first gate, and which member most often needs a second review round) without reading raw run files, and those answers change at least one routing, briefing or prioritization decision. If the evidence changes no decision, the learning investment should be reconsidered before it grows.
 
+Follow the changed decision into the next comparable cases. For example, if unclear acceptance criteria caused repeated reviews, try a revised brief and measure rework, elapsed time and escaped defects. Report inconclusive or adverse results. A changed decision alone does not demonstrate better delivery.
+
 ## Dogfooding as a development strategy
 
 Council's current implementation is the seed factory. Each useful increment should be used to develop the next increment as early as practical. Record the baseline before changing behavior; use independent evaluations and measurable outcomes to judge improvements.
@@ -79,4 +91,4 @@ The trusted released factory builds a candidate successor. A candidate must not 
 
 Success is demonstrated by trends in accepted work, total cost, delivery time, rework, human intervention, escaped defects, forecast calibration and observed customer value, with uncertainty and tradeoffs visible. These are goals and measures, not claims about current performance.
 
-The strategic roadmap describes an incremental route from Council v0.3.0, while the [engineering backlog](backlog.md) remains the source of outstanding implementation and reliability work.
+Compare Council’s own work with a reproducible external workload before generalizing. The [strategic roadmap](roadmap.md) sets evidence requirements for each step, and the [engineering backlog](backlog.md) tracks outstanding implementation and reliability work.

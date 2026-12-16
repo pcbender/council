@@ -4,9 +4,9 @@ Status: proposed milestones, amended on 2026-12-03 after the Council review `202
 
 ## Strategy
 
-Evolve Council from v0.3.0 without replacing its working dispatch, review, quota and recovery machinery. Measure before learning; learn before making strong predictive claims. Dogfood every increment, retain backward compatibility, and fix reliability issues that threaten the next milestone.
+**2026-12-16 update.** The owner authorized these documentation changes only. Implementation and policy changes require separate decisions. Release 0.4.0 shipped Swarm capacity routing and metered OpenRouter delegation. The 0.4 measurable-factory exit criteria below remain open. Preserve dispatch, review, quota and recovery machinery. Measure each improvement against a baseline. Learn from observed outcomes before making predictive claims. Dogfood every increment, preserve backward compatibility and fix reliability issues that threaten the next milestone.
 
-The long-term vision is unchanged. Deferred capabilities remain strategic objectives, pursued when evidence shows they are needed. The first step builds trustworthy evidence over the existing checkout-rooted factory and Git worktree backend. Telemetry does not depend on factory identity or on workspace separation. Separating production from Git stays a strategic track whose start is triggered by profiling evidence (see [production workspaces](production-workspaces.md#investigation-trigger)).
+Build trustworthy evidence in the checkout-rooted factory first. Telemetry can proceed independently of factory identity and workspace separation. Keep the [profiling trigger](production-workspaces.md#investigation-trigger) for investigating workspace changes.
 
 A milestone is complete when its exit criteria are demonstrated, not when its features have merely been coded. Do not block useful early experiments on arbitrary version numbers.
 
@@ -41,6 +41,14 @@ Neither change modifies gate, review, approval or chair-ownership semantics, and
 | 3 | Workspace investigation | Apply the W-001 investigation trigger. Decide between in-place worktree and fixture optimization, a W-003 pilot behind an opt-in flag, or deferral, with evidence. | W-001 profile |
 | 4 | Advisory routing and predictions | Record predicted duration and review rounds in task briefs; at the 30-run observation checkpoint, review cohort coverage and decide next measurements; shadow-mode advisory notes in `check` and synthesis, with no automatic overrides. | Increment 2 |
 | 5 | Owner feedback in Rank | F-009 manual feedback records included in Rank input; trace one record end to end. | A-1 |
+
+### Evidence and usability trials
+
+- **Increment 1.** Specify runtime identity and distinguish configured models from observed versions. Inventory gaps between Swarm status, budget records and reports. This B-29 planning work can run alongside the ranked queue and does not gate increment 1 exit.
+- **F-010 and increment 2.** After B-13 and B-14, demonstrate pinned execution, isolation and rollback under F-010. Address B-26 under that boundary before expanding the writer. Resolve B-27 before mixed-version trials. After both increment 1 and F-010, link Swarm offers, retries, returns, approvals and charges to attempts and verification. Reconcile failures, interruption, replay and restore without duplicate claims.
+- **F-008 extension.** Retain the Council baseline. Add one owner-approved maintenance fixture with a seeded regression and hidden tests. Compare a native agent, a single subscription and multiple resources on the same revision, rubric, toolchain and budgets. Record correctness, rework, elapsed time, quota, charges, human intervention and missed defects. Score a correctly blocked gate separately from delivery. Keep pre-boundary observations labeled.
+- **Control Room before 1.0.** After the baseline, render a static local view from report and Swarm status. Compare time and accuracy identifying blockers on completed and interrupted runs against the CLI. Expand only if it helps. Revisit authorized controls alongside recovery and budget tests at 0.9.
+
 
 ### Factory items
 
@@ -85,7 +93,11 @@ Do not relax gate requirements to collect more telemetry or make the baseline lo
 
 **0.5:** define task classification and comparable cohorts; build competency summaries; capture workflow variables; evaluate predictions against observed outcomes; introduce advisory recommendations and controlled experiments; evaluate any adaptive routing change against the existing policy. The 30-run mark is an observation checkpoint: review coverage and decide what to measure next, rather than treating it as sufficient evidence.
 
+Begin with a curated resource catalog, role-specific evidence and a decision log including dissent. Record advice before outcomes. Compare the capacity rule with a simple statistical alternative on matched tasks under approved time, quota and cash limits. Predeclare worthwhile rework reduction and quality, cost and latency bounds. Use independent scoring and stop on policy violations. Shadow predictions alone cannot establish what an unchosen worker would have done. Apply the same safeguards to adaptive membership.
+
 **0.6:** build on F-009 manual owner feedback records; define requirement identities; extend Rank with feedback evidence, cost, deadlines and dependencies; connect released features to post-release signals; keep prioritization and acceptance separate. Automated import (for example GitHub issues) only after its quarantine, privacy, deletion and attribution requirements are specified and a real external source exists.
+
+Trial a guided one-subscription handoff with a novice. Compare the brief and acceptance examples with a native CLI session. Show missing reviewers before dispatch. Defer solo draft writes until the owner defines permitted scope and the trial demonstrates value. Preserve all existing gates.
 
 **0.7:** define release plans, quota and metered-cost units and forecast snapshots; build a simple dependency-aware estimation baseline; expose scenarios for scope, budget and deadline; log actuals and calibrate uncertainty; report when evidence is insufficient. Do not report per-task subscription cost as measured.
 
@@ -110,6 +122,8 @@ Before behavior changes, capture the baseline for the current trusted Council. R
 Do not optimize a single metric at the expense of correctness or value. Compare cohorts, disclose sample sizes and missing evidence, and avoid asserting causality from simple before/after changes. Early baseline collection is an experiment, not a promise of a particular performance improvement.
 
 ## Council deliberation record
+
+**[2026-12-16 strategic review](plans/2026-12-16-strategic-review.md) (run `20261216-0711-vision`).** Claude opposed numbered Intelligence or Network milestones. Gemini favored mapping responsibilities onto the existing ladder and keeping Network beyond 1.0 at earliest. Retain 0.5 advisory work and leave local training and centralized collection unscheduled. Reopen only under the [research criteria](factory-architecture.md#research-questions-without-delivery-milestones). Both reviewers favored a static first view. The tagline expresses the destination.
 
 **2026-12-03, `council approach` (run `20261203-factory-vision-review`).** Chair claude; voting members codex and gemini, each writing an independent assessment before synthesis. Consensus: the direction is sound as a supervised experiment, but the architecture was over-scoped for the evidence that exists. Build trustworthy evidence over the existing factory before the institution. Preserved disagreements: whether the first step records new telemetry (codex favored a read-only report first), whether reliability work must precede the report (gemini), storage form, and early customer-feedback tracing (codex). The product owner approved the direction with eight amendments, reflected in these documents: preserve the long-term vision; separate outcome levels; per-repository authoritative event logs with the global quota ledger preserved; the 10% Git threshold as an investigation trigger; manual owner feedback records; the trusted-release boundary before governance-affecting self-modification; ADR-001; and 30 runs as an observation checkpoint.
 
