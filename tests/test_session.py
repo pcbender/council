@@ -762,13 +762,13 @@ class SessionTest(unittest.TestCase):
         self.running_chair("a")
         self.exhaust("a")
         self.to_stage("RESTORE")
-        real, slow = self.agents["c"].status, [1801, 1801]
+        real, slow = self.agents["b"].status, [1801, 1801]
 
         def status():
             if (self.session.read()["transition"] or {}).get("stage") == "RESTORE" and slow:
                 self.world.now += slow.pop()
             return real()
-        self.agents["c"].status = status
+        self.agents["b"].status = status
         s = self.until("RUNNING")
         self.assertEqual((slow, s["lease"]["chair"], s["failures"], self.agents["b"].starts), ([], "b", {}, 1))
 
@@ -832,6 +832,25 @@ class SessionTest(unittest.TestCase):
         s = self.until("HIBERNATING")
         self.assertEqual(self.agents["b"].starts, 0)
         self.assertEqual(s["state"], "HIBERNATING")
+
+    def test_surrogate_pool_id_does_not_collide_with_replacement_char(self):
+        self.running_chair("a")
+        self.agents["c"].status = lambda: {"pools": [{"id": "acct" + chr(0xD800), "used": 100}]}
+        self.agents["b"].status = lambda: {"pools": [{"id": "acct\ufffd", "used": 10}]}
+        self.exhaust("a")
+        s = self.until("RUNNING")
+        self.assertEqual(s["lease"]["chair"], "b")
+
+    def test_non_builtin_confidence_string_does_not_block_succession(self):
+        import collections
+        self.running_chair("a")
+        self.agents["c"].status = lambda: {
+            "pools": [{"id": "p", "used": 1, "confidence": collections.UserString("measured")}]
+        }
+        self.agents["b"].status = lambda: {"pools": [{"id": "p", "used": 10}]}
+        self.exhaust("a")
+        s = self.until("RUNNING")
+        self.assertEqual(s["lease"]["chair"], "b")
 
 
 if __name__ == "__main__":

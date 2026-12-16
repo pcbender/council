@@ -77,10 +77,11 @@ def _reading(raw) -> dict:
     for pool in raw["pools"] if isinstance(raw.get("pools"), (list, tuple)) else ():
         if isinstance(pool, dict) and isinstance(pool.get("id"), str):
             used, resets, trust = pool.get("used"), pool.get("resets_at"), pool.get("confidence", "measured")
-            pid = pool["id"].encode("utf-8", "replace").decode("utf-8")
-            pools.append({"id": pid, "used": used if _finite(used) else None,
-                          "resets_at": resets if _finite(resets) else None,
-                          "confidence": trust if _finite(used) and trust in tuple(CONFIDENCE) else "unknown"})
+            pid = str(pool["id"]).encode("utf-8", "surrogatepass").hex()
+            uval = (float(used) if isinstance(used, float) else int(used)) if _finite(used) else None
+            rval = (float(resets) if isinstance(resets, float) else int(resets)) if _finite(resets) else None
+            conf = next((c for c in CONFIDENCE if uval is not None and trust == c), "unknown")
+            pools.append({"id": pid, "label": _plain(pool["id"]), "used": uval, "resets_at": rval, "confidence": conf})
     error = raw.get("error")
     return {"auth": "expired" if raw.get("auth") == "expired" else None, "pools": pools,
             "error": (_plain(error).strip() or type(error).__name__) if error else None}
@@ -118,7 +119,7 @@ def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
             row.update(kind="auth", reason="login expired")
         elif spent:
             resets = [p.get("resets_at") for p in spent]
-            row.update(kind="quota", reason=_plain(f"{', '.join(p['id'] for p in spent)} at {row['used']}%"),
+            row.update(kind="quota", reason=_plain(f"{', '.join(p.get('label') or p['id'] for p in spent)} at {row['used']}%"),
                        recovers_at=None if None in resets else max(resets))
         elif session["failures"].get(name, 0) >= FAILURES:
             row.update(kind="failing", reason=f"failed {session['failures'][name]} times in a row as chair")
