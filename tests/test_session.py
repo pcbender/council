@@ -1,0 +1,410 @@
+"""Automatic chairman succession with scripted agents and a fake clock: no CLI, network or quota is used."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import council  # noqa: E402
+from council_session import Session, SessionError  # noqa: E402
+
+HOUR = 3600
+
+
+class World:
+    """Pools and processes that exist outside Council, so they survive a runtime restart."""
+
+    def __init__(self):
+        self.now = 1_000_000.0
+        self.pools = {}
+        self.running = {}  # process -> agent name
+        self.keys = {}
+        self.most_chairs = 0
+
+    def chairs(self):
+        return [p for p in self.running if p.startswith("chair")]
+
+
+class MockAgent:
+    def __init__(self, world, name, *pools):
+        self.world, self.name, self.pools = world, name, pools or (name,)
+        for pool in self.pools:
+            world.pools.setdefault(pool, {"used": 10, "resets_at": world.now + 5 * HOUR})
+        self.auth, self.measured = "ok", True
+        self.starts, self.silent, self.helpful, self.unstoppable = 0, False, True, False
+        self.briefs, self.asked = [], []
+
+    def status(self):
+        pools = [{"id": p, **self.world.pools[p], "confidence": "measured"} for p in self.pools]
+        return {"auth": self.auth, "pools": pools if self.measured else []}
+
+    def start(self, brief, key):
+        if key not in self.world.keys:
+            self.starts += 1
+            self.briefs.append(json.loads(brief))
+            self.world.keys[key] = f"chair-{self.name}-{self.starts}"
+            self.world.running[self.world.keys[key]] = self.name
+            self.world.most_chairs = max(self.world.most_chairs, len(self.world.chairs()))
+        return self.world.keys[key]
+
+    def alive(self, process):
+        return process in self.world.running
+
+    def request_checkpoint(self, process):
+        self.asked.append(process)
+
+    def stop(self, process):
+        if not self.unstoppable:
+            self.world.running.pop(process, None)
+        return process not in self.world.running
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name).resolve() / "repo"
+        self.repo.mkdir()
+        git = ["git", "-C", str(self.repo), "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run([*git, "init", "-q"], check=True, capture_output=True)
+        (self.repo / "a.txt").write_text("a\n")
+        subprocess.run([*git, "add", "."], check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-qm", "init"], check=True, capture_output=True)
+        self.world = World()
+        self.agents = {n: MockAgent(self.world, n) for n in ("a", "b", "c")}
+        self.session = self.create("s1")
+
+    def create(self, name, **limits):
+        return Session.create(council, self.repo / ".council" / "sessions" / name, self.repo, "ship the parser",
+                              ["a", "b", "c"], constraints=["no new dependencies"],
+                              clock=lambda: self.world.now, **limits)
+
+    # -- driving ---------------------------------------------------------------
+    def step(self, seconds=1):
+        """One runtime tick, then whatever live agents would do by themselves."""
+        self.world.now += seconds
+        state = self.session.tick(self.agents)
+        s = self.session.read()
+        lease = s["lease"]
+        if lease and lease["process"] in self.world.running:
+            agent = self.agents[lease["chair"]]
+            if not lease["acknowledged"] and not agent.silent:
+                self.session.acknowledge(lease["chair"], s["epoch"])
+            if agent.helpful and (s["transition"] or {}).get("stage") == "CHECKPOINT":
+                self.session.checkpoint(lease["chair"], s["epoch"], f"notes from {lease['chair']}")
+        return state
+
+    def until(self, state, limit=40, seconds=1):
+        for _ in range(limit):
+            if self.step(seconds) == state and not (state == "RUNNING" and self.session.read()["transition"]):
+                return self.session.read()
+        self.fail(f"never reached {state}: {json.dumps(self.session.read()['journal'][-6:], indent=1)}")
+
+    def running_chair(self, name):
+        s = self.until("RUNNING")
+        self.assertEqual(s["lease"]["chair"], name)
+        return name, s["epoch"]
+
+    def exhaust(self, pool, used=95):
+        self.world.pools[pool]["used"] = used
+
+    def next_chair(self):
+        """Run until the chair changes, then until it is running."""
+        epoch = self.session.read()["epoch"]
+        for _ in range(40):
+            self.step()
+            s = self.session.read()
+            if s["epoch"] > epoch and s["state"] == "RUNNING":
+                return s
+        self.fail("no succession")
+
+    def chairs(self):
+        return [e["chair"] for e in self.session.read()["journal"] if e["event"] == "chair"]
+
+    # -- succession --------------------------------------------------------------
+    def test_proactive_succession_before_quota_runs_out(self):
+        self.running_chair("a")
+        self.exhaust("a", 91)
+        s = self.next_chair()
+        self.assertEqual((s["lease"]["chair"], s["epoch"]), ("b", 2))
+        self.assertEqual(self.agents["b"].briefs[0]["notes"], "notes from a")
+        self.assertEqual(self.world.chairs(), ["chair-b-1"])  # the retired chair is gone
+        self.assertEqual(self.world.most_chairs, 1)
+
+    def test_three_chairs_then_hibernate_then_resume_without_anyone_helping(self):
+        self.running_chair("a")
+        for pool, after in (("a", "b"), ("b", "c")):
+            self.exhaust(pool)
+            self.assertEqual(self.next_chair()["lease"]["chair"], after)
+        for index, name in enumerate("abc"):
+            self.world.pools[name]["resets_at"] = self.world.now + (3 - index) * HOUR  # c recovers first
+        self.exhaust("c")
+        s = self.until("HIBERNATING")
+        self.assertIsNone(s["lease"])
+        self.step()
+        self.assertEqual(self.world.running, {})  # nothing runs, so nothing is spent, while it waits
+        self.assertEqual(s["recovers_at"], self.world.pools["c"]["resets_at"])
+        self.assertEqual(self.session.tick(self.agents), "HIBERNATING")
+        self.world.now = s["recovers_at"]
+        self.world.pools["c"] = {"used": 0, "resets_at": self.world.now + 5 * HOUR}
+        s = self.next_chair()
+        self.assertEqual((self.chairs(), s["epoch"]), (["a", "b", "c", "c"], 4))
+
+    def test_chair_killed_without_warning(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "write it")
+        self.session.record(chair, epoch, "decisions", "use a hand-written lexer")
+        self.world.running.clear()
+        s = self.next_chair()
+        self.assertEqual(s["lease"]["chair"], "b")
+        brief = self.agents["b"].briefs[0]  # no notes existed; the records carry the session
+        self.assertEqual((brief["notes"], brief["objective"], brief["constraints"], brief["decisions"]),
+                         ("", "ship the parser", ["no new dependencies"], ["use a hand-written lexer"]))
+        self.assertIn("t1", brief["tasks"])
+        self.assertEqual(self.agents["a"].asked, [])
+
+    def test_unhelpful_chair_is_replaced_after_a_time_limit(self):
+        self.running_chair("a")
+        self.agents["a"].helpful = False
+        self.exhaust("a")
+        for _ in range(6):
+            self.step()
+        self.assertEqual(self.session.read()["transition"]["stage"], "CHECKPOINT")
+        self.world.now += 120
+        self.assertEqual(self.next_chair()["lease"]["chair"], "b")
+
+    def test_incomplete_handoff_moves_on_to_another_successor(self):
+        self.running_chair("a")
+        self.agents["b"].silent = True
+        self.exhaust("a")
+        while (self.session.read()["lease"] or {}).get("chair") != "b" or not self.world.chairs():
+            self.step()
+        for _ in range(3):
+            self.step()
+        self.world.now += 180
+        s = self.until("RUNNING")
+        self.assertEqual((s["lease"]["chair"], self.world.chairs()), ("c", ["chair-c-1"]))
+        self.assertEqual(self.world.most_chairs, 1)
+
+    def test_retired_chair_that_will_not_stop_keeps_its_successor_from_starting(self):
+        self.running_chair("a")
+        self.agents["a"].unstoppable = True
+        self.exhaust("a")
+        for _ in range(8):
+            self.step(20)
+        s = self.session.read()
+        self.assertEqual((s["blocked"]["kind"], self.agents["b"].starts), ("containment", 0))
+        with self.assertRaises(SessionError):
+            self.session.add_task("a", 1, "t", "stale work")  # it runs, but has no authority
+        self.agents["a"].unstoppable = False
+        self.assertEqual(self.until("RUNNING")["lease"]["chair"], "b")
+
+    def test_stale_chair_cannot_act_or_regain_authority_by_reconnecting(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        s = self.next_chair()
+        for call in (lambda: self.session.acknowledge("a", 1), lambda: self.session.acknowledge("a", s["epoch"]),
+                     lambda: self.session.checkpoint("a", 1), lambda: self.session.complete("a", 1),
+                     lambda: self.session.add_task("b", 1, "t", "right chair, old epoch")):
+            with self.assertRaises(SessionError):
+                call()
+        self.assertEqual(self.session.read()["lease"]["chair"], "b")
+
+    def test_only_one_runtime_ticks_at_a_time(self):
+        self.running_chair("a")
+        with council._file_lock(self.session.folder / "tick.lock", required=True):
+            self.assertEqual(self.session.tick(self.agents), "busy")
+
+    def test_owner_can_choose_the_chair(self):
+        self.running_chair("a")
+        self.session.prefer("c")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        with self.assertRaises(SessionError):
+            self.session.prefer("stranger")
+
+    def test_needed_reviewer_is_the_last_choice(self):
+        self.running_chair("a")
+        with self.session._txn() as s:
+            s["reviewers"] = ["b"]
+        self.exhaust("a")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+
+    # -- resources -----------------------------------------------------------------
+    def test_members_on_one_pool_are_exhausted_together(self):
+        self.agents = {"a": MockAgent(self.world, "a", "shared"), "b": MockAgent(self.world, "b", "shared"),
+                       "c": MockAgent(self.world, "c", "other")}
+        self.running_chair("a")
+        self.exhaust("shared")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        self.assertEqual(self.agents["b"].starts, 0)
+
+    def test_unknown_quota_is_used_only_after_measured_quota(self):
+        self.agents["a"].measured = False
+        self.exhaust("b", 80)
+        self.running_chair("c")
+        self.exhaust("c")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "b")
+        self.exhaust("b")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "a")
+
+    def test_expired_logins_block_for_the_owner_and_recover_by_themselves(self):
+        for agent in self.agents.values():
+            agent.auth = "expired"
+        s = self.until("BLOCKED")
+        self.assertIn("login expired", s["blocked"]["reason"])
+        self.agents["b"].auth = "ok"
+        self.world.now += 900
+        self.assertEqual(self.until("RUNNING")["lease"]["chair"], "b")
+
+    # -- the runtime dies ------------------------------------------------------------
+    def test_runtime_restart_at_every_write_recovers_with_one_chair(self):
+        """Crash just before and just after each state write of a full succession, then tick from disk."""
+        class Crash(BaseException):
+            pass
+
+        points = 0
+        for after in (False, True):
+            for crash_at in range(1, 60):
+                self.world = World()
+                self.agents = {n: MockAgent(self.world, n) for n in ("a", "b", "c")}
+                self.session = self.create(f"crash-{after}-{crash_at}")
+                self.running_chair("a")
+                self.exhaust("a")
+                real, count = Session._save, [0]
+
+                def save(this, s):
+                    count[0] += 1
+                    if count[0] == crash_at and not after:
+                        raise Crash
+                    real(this, s)
+                    if count[0] == crash_at:
+                        raise Crash
+
+                crashed = False
+                Session._save = save
+                try:
+                    self.next_chair()
+                except Crash:
+                    crashed = True
+                finally:
+                    Session._save = real
+                self.session = Session(council, self.session.folder, lambda: self.world.now)
+                s = self.session.read()
+                if s["epoch"] == 1 or s["state"] != "RUNNING":
+                    s = self.next_chair() if s["epoch"] == 1 else self.until("RUNNING")
+                with self.subTest(after=after, crash_at=crash_at):
+                    self.assertEqual((s["lease"]["chair"], s["epoch"], self.chairs()), ("b", 2, ["a", "b"]))
+                    self.assertEqual((self.world.chairs(), self.world.most_chairs), (["chair-b-1"], 1))
+                if not crashed:
+                    break
+                points += 1
+        self.assertGreater(points, 20)
+
+    # -- work --------------------------------------------------------------------------
+    def test_uncommitted_work_and_assignments_survive_succession(self):
+        chair, epoch = self.running_chair("a")
+        for task in ("t1", "t2", "t3"):
+            self.session.add_task(chair, epoch, task, task)
+        self.world.running.update({"w1": "c", "w2": "c"})
+        one = self.session.assign(chair, epoch, "t1", "c", "w1")
+        two = self.session.assign(chair, epoch, "t2", "c", "w2")
+        (self.repo / "a.txt").write_text("uncommitted\n")
+        self.exhaust("a")
+        self.step()
+        with self.assertRaises(SessionError):
+            self.session.assign(chair, epoch, "t3", "c", "w3")  # quiesced
+        del self.world.running["w2"]
+        s = self.next_chair()
+        self.assertEqual((self.repo / "a.txt").read_text(), "uncommitted\n")
+        self.assertEqual(s["workspace"], council.git_state(self.repo))
+        self.assertEqual((s["assignments"][one]["status"], s["assignments"][two]["status"]), ("running", "interrupted"))
+        self.session.report(one, "done in worktree w1")  # reports to the session, not to the departed chair
+        self.assertEqual(self.session.read()["assignments"][one]["status"], "reported")
+        with self.assertRaisesRegex(SessionError, "reconcile"):
+            self.session.assign("b", s["epoch"], "t2", "c", "w9")  # never replayed over unknown writes
+
+    def test_cancel_during_hibernation_and_while_running(self):
+        for pool in "abc":
+            self.exhaust(pool)
+        self.until("HIBERNATING")
+        self.session.cancel()
+        for pool in "abc":
+            self.exhaust(pool, 0)
+        self.world.now += 10 * HOUR
+        self.assertEqual((self.step(), self.world.running), ("CANCELLED", {}))
+        self.session = self.create("s2")
+        self.running_chair("a")
+        self.session.cancel()
+        self.assertEqual((self.step(), self.world.running), ("CANCELLED", {}))
+
+    def test_pause_stops_new_work_and_succession(self):
+        chair, epoch = self.running_chair("a")
+        self.session.pause()
+        self.exhaust("a")
+        self.assertEqual((self.step(), self.session.read()["epoch"]), ("RUNNING", 1))
+        with self.assertRaises(SessionError):
+            self.session.add_task(chair, epoch, "t", "t")
+        self.session.pause(False)
+        self.assertEqual(self.next_chair()["lease"]["chair"], "b")
+
+    def test_completion_needs_every_task(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        with self.assertRaisesRegex(SessionError, "t1"):
+            self.session.complete(chair, epoch)
+        self.session.finish_task(chair, epoch, "t1", "done")
+        self.session.complete(chair, epoch)
+        self.assertEqual((self.step(), self.world.running), ("COMPLETED", {}))
+
+    # -- delegated actions ------------------------------------------------------------------
+    def test_ungranted_push_waits_while_other_work_continues_then_blocks(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        self.session.add_task(chair, epoch, "t2", "t2")
+        self.assertEqual(self.session.request_action(chair, epoch, "t1", "push", gate_passed=True, branch="x"), "queued")
+        self.assertEqual(self.step(), "RUNNING")
+        self.session.finish_task(chair, epoch, "t2", "done")
+        self.assertEqual(self.until("BLOCKED")["blocked"]["kind"], "approval")
+        self.step()
+        self.assertEqual(self.world.running, {})
+        self.session.grant(["push"], tasks=["t1"], limits={"branch": "x"})
+        s = self.until("RUNNING")
+        self.assertEqual(s["actions"][0]["status"], "approved")
+
+    def test_grant_survives_succession_but_not_a_failed_gate_or_wider_scope(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1", phase="p1")
+        grant = self.session.grant(["merge"], phase="p1", limits={"branch": "main"})
+        self.session.add_task(chair, epoch, "t2", "added later", phase="p1")
+        self.exhaust("a")
+        epoch = self.next_chair()["epoch"]
+
+        def ask(task, action="merge", gate=True, **details):
+            return self.session.request_action("b", epoch, task, action, gate_passed=gate, **details)
+
+        self.assertEqual(ask("t1", branch="main"), "approved")
+        self.assertEqual(ask("t2", branch="main"), "queued")  # not in the phase when it was granted
+        self.assertEqual(ask("t1", branch="release"), "queued")
+        self.assertEqual(ask("t1", "push", branch="main"), "queued")  # merge does not imply push
+        for refused in (lambda: ask("t1", gate=False, branch="main"), lambda: ask("t1", "force_push")):
+            with self.assertRaises(SessionError):
+                refused()
+        self.session.revoke(grant)
+        self.assertEqual(ask("t1", branch="main"), "queued")
+
+    def test_spending_grant_is_capped(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        with self.assertRaises(SessionError):
+            self.session.grant(["spend"], tasks=["t1"])
+        self.session.grant(["spend"], tasks=["t1"], limits={"amount": 5})
+        ask = lambda n: self.session.request_action(chair, epoch, "t1", "spend", gate_passed=True, amount=n)  # noqa: E731
+        self.assertEqual([ask(3), ask(3), ask(2)], ["approved", "queued", "approved"])
+
+
+if __name__ == "__main__":
+    unittest.main()

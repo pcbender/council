@@ -107,6 +107,8 @@ Trial a guided one-subscription handoff with a novice. Compare the brief and acc
 
 **0.8 (evidence-gated):** build a capability registry and inventory; propose product-specific provisioning; approve changes; verify installed versions and test readiness; ensure safe reruns and recovery. Prefer integrations with existing build and CI tools. Includes F-002 and F-003.
 
+**Automatic chairman succession (owner priority, 2026-12-16).** Brought forward from 0.9 as an opt-in track. See the [succession plan](plans/chairman-succession.md). Unattended use on real work still waits for F-010 and B-04.
+
 **0.9 (evidence-gated):** establish durable queue and task dependencies, resource leases and scheduling; define supervised/managed/autonomous authorization; recover interrupted operations using the existing ownership ledger; enforce budget and time constraints; test failure paths.
 
 **1.0:** integrate the experience across supported hosts; document operations, security, privacy and migration; evaluate real dogfooding results and compare with baseline alternatives. Expand distribution and adoption only where supported by evidence.
