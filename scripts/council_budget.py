@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 SCALE = 1_000_000
-LIMITS = dict(task=3_000_000, run=2_000_000, day=15_000_000, week=10_000_000, month=25_000_000)
+LIMITS = dict(task=3_000_000, run=10_000_000, day=15_000_000, week=50_000_000, month=50_000_000)
 FLOOR = 5 * SCALE
 
 
@@ -107,7 +107,7 @@ class Budget:
                     raise BudgetError(f"OpenRouter {scope} budget would be exceeded.")
                 if projected * 4 >= LIMITS[scope] * 3:
                     print(f"OpenRouter {scope} budget at least 75% committed.", file=sys.stderr)
-            if balance(key) - totals["day"]["reserved"] - cost < FLOOR:
+            if balance(key) - totals["day"]["reserved"] - totals["day"]["uncertain"] - cost < FLOOR:
                 raise BudgetError("OpenRouter must retain $5 in credits.")
             token = uuid.uuid4().hex
             entries[token] = dict(run=self.run, task=self.task, at=time.time(), amount=cost, state="reserved")

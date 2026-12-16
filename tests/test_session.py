@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
-from council_session import Session, SessionError  # noqa: E402
+from council_session import Session, SessionError, assess  # noqa: E402
 
 HOUR = 3600
 
@@ -374,7 +374,7 @@ class SessionTest(unittest.TestCase):
         self.assertEqual((self.step(), self.world.running), ("COMPLETED", {}))
 
     # -- delegated actions ------------------------------------------------------------------
-    def ask(self, chair, epoch, task, action="push", commit="c1", gate=True, **details):
+    def ask(self, chair, epoch, task, action="push", commit="1" * 40, gate=True, **details):
         return self.session.request_action(chair, epoch, task, action, gate_passed=gate, commit=commit, **details)
 
     def test_ungranted_push_waits_while_other_work_continues_then_blocks(self):
@@ -415,16 +415,17 @@ class SessionTest(unittest.TestCase):
     def test_approval_is_used_once_for_its_commit_while_the_grant_holds(self):
         chair, epoch = self.running_chair("a")
         self.session.add_task(chair, epoch, "t1", "t1")
-        use = lambda row, commit="c1": self.session.use_action(chair, epoch, row["id"], commit)  # noqa: E731
+        use = lambda row, commit="1" * 40: self.session.use_action(chair, epoch, row["id"], commit)  # noqa: E731
         grant = self.session.grant(["push"], tasks=["t1"], limits={"branch": "x"}, expires=self.world.now + HOUR)
         first, second, third = (self.ask(chair, epoch, "t1", branch="x") for _ in range(3))
         with self.assertRaises(SessionError):
-            use(first, "another commit")
+            use(first, "2" * 40)
         use(first)
         with self.assertRaises(SessionError):
             use(first)
-        self.world.now += 2 * HOUR
-        self.session.renew(chair, epoch)
+        for _ in range(5):
+            self.world.now += HOUR / 4
+            self.session.renew(chair, epoch)
         with self.assertRaisesRegex(SessionError, "expired"):
             use(second)
         self.session.revoke(grant)
@@ -526,6 +527,98 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.step(), "STOPPING")
         self.agents["a"].unstoppable = False
         self.assertEqual(self.step(), "CANCELLED")
+
+    # -- found by the independent review -------------------------------------------------------
+    def test_expired_or_lost_chair_cannot_renew_itself(self):
+        chair, epoch = self.running_chair("a")
+        self.world.now += 1800
+        for act in (lambda: self.session.renew(chair, epoch), lambda: self.session.checkpoint(chair, epoch, "late")):
+            with self.assertRaisesRegex(SessionError, "lease has ended"):
+                act()
+        self.assertEqual(self.next_chair()["lease"]["chair"], "b")
+        self.world.running.clear()
+        self.session.tick(self.agents)  # b is recorded as lost, but nobody has replaced it yet
+        s = self.session.read()
+        self.assertEqual((s["lease"]["chair"], s["transition"]["lost"]), ("b", True))
+        with self.assertRaisesRegex(SessionError, "lease has ended"):
+            self.session.record("b", s["epoch"], "decisions", "still here")
+
+    def test_names_must_be_text_and_lists_must_be_lists(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t", "t")
+        self.session.add_task(chair, epoch, "1", "one")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        for act in (lambda: self.session.add_task(chair, epoch, 1, "collides in JSON"),
+                    lambda: self.session.add_task(chair, epoch, "t2", "t2", needs="t1"),
+                    lambda: self.session.grant(["push"], tasks="t1", limits={"branch": "x"}),
+                    lambda: self.session.grant("push", tasks=["t1"], limits={"branch": "x"}),
+                    lambda: self.session.grant(["push"], tasks=["t1"], limits={"branch": "x"}, expires=float("nan")),
+                    lambda: Session.create(council, self.repo / "s", self.repo, "x", "abc")):
+            with self.assertRaises(SessionError):
+                act()
+
+    def test_approval_ends_with_its_task_and_needs_a_full_commit_and_a_live_grant(self):
+        chair, epoch = self.running_chair("a")
+        for task in ("t1", "t2"):
+            self.session.add_task(chair, epoch, task, task)
+        with self.assertRaisesRegex(SessionError, "full commit"):
+            self.ask(chair, epoch, "t1", commit="HEAD", branch="x")
+        old = self.session.grant(["push"], tasks=["t1", "t2"], limits={"branch": "x"})
+        done, kept = self.ask(chair, epoch, "t1", branch="x"), self.ask(chair, epoch, "t2", branch="x")
+        self.session.finish_task(chair, epoch, "t1", "done")
+        with self.assertRaises(SessionError):
+            self.session.use_action(chair, epoch, done["id"], "1" * 40)
+        self.session.revoke(old)
+        new = self.session.grant(["push"], tasks=["t2"], limits={"branch": "x"})
+        self.session.use_action(chair, epoch, kept["id"], "1" * 40)  # the replacement grant covers it
+        self.assertEqual(self.session.read()["actions"][1]["grant"], new)
+        self.session.add_task(chair, epoch, "t3", "t3")
+        self.session.grant(["push"], tasks=["t3"], limits={"branch": "x"}, expires=0)
+        self.assertEqual(self.ask(chair, epoch, "t3", branch="x")["status"], "queued")
+
+    def test_spending_is_summed_exactly(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        self.session.grant(["spend"], tasks=["t1"], limits={"amount": 0.3})
+        ask = lambda n: self.ask(chair, epoch, "t1", "spend", commit="", amount=n)["status"]  # noqa: E731
+        self.assertEqual([ask(0.1), ask(0.2), ask(0.000001)], ["approved", "approved", "queued"])
+        for bad in (1e-17, 0, -1, float("nan"), float("inf"), "x", None, True):
+            with self.subTest(bad=bad), self.assertRaises(SessionError):
+                ask(bad)
+
+    def test_creation_can_be_repeated_after_a_crash_but_never_overwrites(self):
+        folder = self.repo / ".council" / "sessions" / "half"
+        folder.mkdir()
+        self.assertEqual(self.create("half").read()["state"], "INITIALIZING")
+        with self.assertRaisesRegex(SessionError, "already holds"):
+            self.create("half")
+
+    def test_successor_is_checked_again_after_a_slow_stop(self):
+        self.running_chair("a")
+        self.agents["a"].unstoppable = True
+        self.exhaust("a")
+        for _ in range(12):
+            self.step()
+        self.assertEqual(self.session.read()["lease"]["chair"], "b")
+        self.exhaust("b")
+        self.agents["a"].unstoppable = False
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        self.assertEqual(self.agents["b"].starts, 0)
+
+    def test_invalid_usage_never_hides_a_spent_pool(self):
+        for first, second in (("a", "b"), ("b", "a")):
+            readings = {first: {"pools": [{"id": "p", "used": float("nan"), "resets_at": None}]},
+                        second: {"pools": [{"id": "p", "used": 100, "resets_at": None}]}}
+            rows = assess(self.session.read(), readings, self.world.now)
+            self.assertFalse(rows["a"]["eligible"] or rows["b"]["eligible"])
+
+    def test_dead_worker_does_not_hold_off_a_needed_approval(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        self.session.assign(chair, epoch, "t1", "c", "never-seen")
+        self.ask(chair, epoch, "t1", branch="x")
+        self.assertEqual(self.step(), "RUNNING")  # it may still be starting
+        self.assertEqual(self.until("BLOCKED", seconds=60)["blocked"]["kind"], "approval")
 
 
 if __name__ == "__main__":

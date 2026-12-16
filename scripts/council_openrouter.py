@@ -159,11 +159,15 @@ class Responses(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            final = None
             for line in response:
-                if line.startswith(b"data: {"):
-                    event = json.loads(line[6:])
-                    if event.get("type") in ("response.completed", "response.incomplete"):
-                        result = event["response"]
+                if line.startswith(b"data:") and line[5:].lstrip().startswith(b"{"):
+                    event = json.loads(line[5:])
+                    if event.get("type") in ("response.completed", "response.incomplete") and final is not None:
+                        if event != final:  # one request has one price: trust neither
+                            cost, relay.error = None, "OpenRouter sent conflicting results"
+                    elif event.get("type") in ("response.completed", "response.incomplete"):
+                        final, result = event, event["response"]
                         if result.get("model") != relay.model:
                             relay.error = "OpenRouter returned a different model"
                             return

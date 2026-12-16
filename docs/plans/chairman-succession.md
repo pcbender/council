@@ -53,7 +53,7 @@ Commands write these as work happens. Handoff notes are an optional addition, so
 briefed from records and Git alone.
 
 **Lease.** Chair, epoch, process key and the time it was last renewed. The epoch is the fencing token and only
-increases. A chair renews by recording work or with `renew`; a chair that is silent for
+increases. A chair whose lease has ended, or that was found lost, is refused at once and cannot renew itself. A chair renews by recording work or with `renew`; a chair that is silent for
 30 minutes, or whose process is gone, is replaced. One that only cannot be reached, or whose login or configuration
 looks broken, is replaced after three such observations in a row. A session transfer also moves the chair ledger of each open run, through the existing code.
 
@@ -69,7 +69,7 @@ and only when no other eligible chair or task can proceed.
 **Chair adapter.** One narrow contract over the existing adapters: `status()`, `start(brief, key)`, `alive(key)`,
 `request_checkpoint(key)` and `stop(key)`. The session records the key *before* it starts anything, and one key never
 starts two processes. `stop` returns true only when nothing started under that key is left, even if the start failed
-or its caller died. Until it does, no successor starts. Capability and quota discovery stay in the existing modules. The mock agent implements the same contract.
+or its caller died. Until it does, no successor starts; then its quota and login are checked once more. Capability and quota discovery stay in the existing modules. The mock agent implements the same contract.
 
 **Trigger.** Soft threshold 90% of any applicable window by default, configurable. A successor needs 5 points of
 headroom below it, or it would hand off again at once. Buckets are keyed by account and
@@ -118,7 +118,8 @@ Merges, pushes, releases and extra spending wait for the owner, who can delegate
 - *Scope:* one work item, or a phase. A phase grant covers the items in that phase when it was granted. Items
   added later need their own grant, so a chair cannot widen its authority by adding work.
 - *Limits:* target branch for merge and push, version for release, an amount for spend. Every grant must set them.
-- *Use:* a request names the exact commit. Using it checks the grant again, works once, and covers only that commit.
+- *Use:* a request names the full commit ID. Using it checks the grant again, works once, and covers only that commit. An
+  unused approval ends with its work item.
 
 **Rules**
 - Only the owner grants. `session grant` goes through the policy hook's approval prompt, as transfers do now. A

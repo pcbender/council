@@ -8,7 +8,7 @@ An agent adapter provides:
   status() -> {"auth": "ok"|"expired", "pools": [{"id", "used", "resets_at", "confidence"}]}
   start(brief, key)          the same key never starts a second process
   alive(key) -> bool
-  request_checkpoint(key)
+  request_checkpoint(key)    may be repeated for one key after a crash, so it must be harmless to repeat
   stop(key) -> bool          True only when nothing started under key is left, even if start() failed or
                              its caller died. The engine records the key before it calls start().
 
@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
+import re
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 STATES = ("INITIALIZING", "RUNNING", "SUCCESSION", "HIBERNATING", "REACTIVATING", "BLOCKED", "COMPLETED", "CANCELLED")
@@ -38,15 +41,41 @@ class SessionError(RuntimeError):
     pass
 
 
+def _names(values, what: str) -> list[str]:
+    """A plain string here would silently become a list of its letters, and 1 would collide with "1" in JSON."""
+    values = [] if isinstance(values, str) else list(values)
+    if not values or not all(isinstance(v, str) and v.strip() for v in values):
+        raise SessionError(f"{what} must be a list of non-empty names.")
+    return values
+
+
+def _micros(amount) -> int:
+    """Money as whole millionths, so that sums are exact."""
+    try:
+        value = Decimal(str(amount)) * 1_000_000
+        if value > 0 and value == value.to_integral_value():
+            return int(value)
+    except (InvalidOperation, ValueError, OverflowError):
+        pass
+    raise SessionError("An amount must be a positive number with at most six decimals.")
+
+
+def _percent(pool: dict) -> dict:
+    used = pool.get("used")
+    valid = isinstance(used, (int, float)) and not isinstance(used, bool) and math.isfinite(used)
+    return pool if valid else dict(pool, used=None, confidence="unknown")
+
+
 def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
     """Eligibility of each mandated chair. Members that share a pool share its worst reading."""
     pools: dict[str, dict] = {}
     for reading in readings.values():
-        for pool in reading.get("pools", ()):
+        for pool in map(_percent, reading.get("pools", ())):
             if pool.get("resets_at") and pool["resets_at"] <= now:
                 pool = dict(pool, used=None, confidence="unknown")  # measured before its own reset
             worst = pools.get(pool["id"])
-            if worst is None or (pool["used"] or 0) > (worst["used"] or 0):
+            if worst is None or (-1 if pool["used"] is None else pool["used"]) > (
+                    -1 if worst["used"] is None else worst["used"]):
                 pools[pool["id"]] = pool
     rows, mandate = {}, session["mandate"]
     for name in mandate["chairs"]:
@@ -105,18 +134,21 @@ class Session:
     @classmethod
     def create(cls, core, folder: Path, checkout: Path, objective: str, chairs, *, constraints=(),
                clock=time.time, **limits) -> "Session":
-        unknown = set(limits) - set(MANDATE)
-        if not objective.strip() or not chairs or len(set(chairs)) != len(chairs) or unknown:
+        unknown, chairs = set(limits) - set(MANDATE), _names(chairs, "Chairs")
+        if not objective.strip() or len(set(chairs)) != len(chairs) or unknown:
             raise SessionError("A session needs an objective, distinct chairs and known limits.")
         self = cls(core, folder, clock)
-        self.folder.mkdir(parents=True)
-        self._save({"version": 1, "id": uuid.uuid4().hex, "checkout": str(checkout), "state": "INITIALIZING",
-                    "objective": objective, "constraints": list(constraints), "decisions": [], "questions": [],
-                    "tests": [], "tasks": {}, "assignments": {}, "actions": [], "grants": {}, "reviewers": [],
-                    "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
-                    "epoch": 0, "lease": None, "transition": None, "checkpoint": None, "processes": [],
-                    "cooldowns": {}, "failures": {}, "strikes": 0, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
-                    "blocked": None, "journal": []})
+        self.folder.mkdir(parents=True, exist_ok=True)  # a crash may have left it without a session
+        with core._file_lock(self.folder / "session.lock", timeout=60, required=True):
+            if self.path.exists():
+                raise SessionError(f"{self.folder} already holds a session.")
+            self._save({"version": 1, "id": uuid.uuid4().hex, "checkout": str(checkout), "state": "INITIALIZING",
+                        "objective": objective, "constraints": list(constraints), "decisions": [], "questions": [],
+                        "tests": [], "tasks": {}, "assignments": {}, "actions": [], "grants": {}, "reviewers": [],
+                        "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
+                        "epoch": 0, "lease": None, "transition": None, "checkpoint": None, "processes": [],
+                        "cooldowns": {}, "failures": {}, "strikes": 0, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
+                        "blocked": None, "journal": []})
         return self
 
     def read(self) -> dict:
@@ -151,6 +183,8 @@ class Session:
         lease = s["lease"]
         if s["state"] in FINAL or not lease or (lease["chair"], s["epoch"]) != (chair, epoch):
             raise SessionError(f"{chair} at epoch {epoch} does not hold the chair; stop working on this session.")
+        if (s["transition"] or {}).get("lost") or self.clock() - lease["renewed_at"] >= s["mandate"]["lease_seconds"]:
+            raise SessionError(f"{chair}'s lease has ended; stop working on this session.")
         if not during_succession and (s["state"] != "RUNNING" or s["paused"]):
             raise SessionError("No new work starts while the session is paused or changing chairs.")
         lease["renewed_at"] = self.clock()
@@ -182,7 +216,8 @@ class Session:
     def add_task(self, chair: str, epoch: int, task: str, title: str, *, phase: str = "", needs=()) -> None:
         with self._txn() as s:
             self._authorize(s, chair, epoch)
-            if task in s["tasks"] or not set(needs) <= set(s["tasks"]):
+            _names([task], "Task ids")
+            if isinstance(needs, str) or task in s["tasks"] or not set(needs) <= set(s["tasks"]):
                 raise SessionError(f"Task {task} exists or needs an unknown task.")
             s["tasks"][task] = {"title": title, "phase": phase, "needs": list(needs), "status": "open", "result": None}
 
@@ -192,6 +227,9 @@ class Session:
             if task not in ready_tasks(s):
                 raise SessionError(f"Task {task} is unknown, done, or waits for other work or an approval.")
             s["tasks"][task].update(status="done", result=result)
+            for row in s["actions"]:
+                if row["task"] == task and row["status"] == "approved":
+                    row["status"] = "withdrawn"  # the approval ends with its work item
 
     def assign(self, chair: str, epoch: int, task: str, member: str, process: str) -> str:
         with self._txn() as s:
@@ -202,7 +240,7 @@ class Session:
                 raise SessionError(f"Task {task} already has an assignment; reconcile it first.")
             ident = uuid.uuid4().hex
             s["assignments"][ident] = {"task": task, "member": member, "process": process, "epoch": epoch,
-                                       "status": "running", "result": None}
+                                       "since": self.clock(), "status": "running", "result": None}
             return ident
 
     def report(self, assignment: str, result: str) -> None:
@@ -237,8 +275,10 @@ class Session:
             raise SessionError(f"{action} cannot be delegated, or does not state exactly its commit and limit.")
         if not gate_passed:
             raise SessionError(f"{action} needs a passing gate on the exact change first.")
-        if action == "spend" and not details["amount"] > 0:
-            raise SessionError("An amount must be positive.")
+        if commit and not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", commit):
+            raise SessionError("Give the full commit ID. A name like HEAD could point elsewhere later.")
+        if action == "spend":
+            _micros(details["amount"])
         with self._txn() as s:
             self._authorize(s, chair, epoch)
             if (s["tasks"].get(task) or {}).get("status") != "open":
@@ -256,8 +296,12 @@ class Session:
             row = next((a for a in s["actions"] if a["id"] == action and a["status"] == "approved"), None)
             if row is None or row["commit"] != commit:
                 raise SessionError("No unused approval for this exact action and commit.")
-            valid = self._holds(s["grants"][row["grant"]], row)
-            row["status"] = "used" if valid else "queued"
+            if not self._holds(s, s["grants"][row["grant"]], row):
+                row.update(status="queued", grant=None)
+                self._settle(s, row)  # another grant may cover it by now
+            valid = row["status"] == "approved"
+            if valid:
+                row["status"] = "used"
             self._note(s, "action used" if valid else "approval lapsed", action=row["action"], task=row["task"])
         if not valid:
             raise SessionError("The grant was revoked or has expired; the action waits for the owner again.")
@@ -273,10 +317,16 @@ class Session:
     def grant(self, actions, *, tasks=(), phase: str | None = None, limits: dict | None = None,
               expires: float | None = None) -> str:
         """Owner only. A phase covers the items it holds now, so later additions need their own grant."""
-        limits = limits or {}
+        limits, actions = limits or {}, _names(actions, "Actions")
+        if tasks:
+            tasks = _names(tasks, "Tasks")
+        if "amount" in limits:
+            _micros(limits["amount"])
+        if expires is not None and not (isinstance(expires, (int, float)) and math.isfinite(expires)):
+            raise SessionError("An expiry must be a time.")
         with self._txn() as s:
             covered = sorted({*tasks, *(t for t, i in s["tasks"].items() if phase and i["phase"] == phase)})
-            if not actions or not set(actions) <= set(ACTIONS) or not covered or not set(covered) <= set(s["tasks"]):
+            if not set(actions) <= set(ACTIONS) or not covered or not set(covered) <= set(s["tasks"]):
                 raise SessionError("A grant names delegable actions and existing work items.")
             if set(limits) != {ACTIONS[a] for a in actions} or not all(limits.values()):
                 raise SessionError("A grant sets a branch for merge and push, a version for release, an amount for spend.")
@@ -296,16 +346,17 @@ class Session:
             s["grants"][grant]["revoked"] = True
             self._note(s, "revoke", grant=grant)
 
-    def _holds(self, grant: dict, row: dict) -> bool:
+    def _holds(self, s: dict, grant: dict, row: dict) -> bool:
         name = ACTIONS[row["action"]]
-        return (not grant["revoked"] and not (grant["expires"] and grant["expires"] <= self.clock())
+        return (not grant["revoked"] and not (grant["expires"] is not None and grant["expires"] <= self.clock())
+                and s["tasks"][row["task"]]["status"] == "open"
                 and row["action"] in grant["actions"] and row["task"] in grant["tasks"]
                 and (name == "amount" or row["details"][name] == grant["limits"][name]))
 
     def _settle(self, s: dict, row: dict) -> None:
-        amount = row["details"].get("amount", 0)
+        amount = _micros(row["details"]["amount"]) if row["action"] == "spend" else 0
         for ident, g in s["grants"].items():
-            if self._holds(g, row) and (not amount or g["spent"] + amount <= g["limits"]["amount"]):
+            if self._holds(s, g, row) and (not amount or g["spent"] + amount <= _micros(g["limits"]["amount"])):
                 g["spent"] += amount
                 row.update(status="approved", grant=ident)
                 self._note(s, "action approved", action=row["action"], task=row["task"], grant=ident)
@@ -432,9 +483,13 @@ class Session:
         chair, now = seen["lease"]["chair"], self.clock()
         alive = self._alive(agents, chair, seen["lease"]["key"])
         row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate", "kind": "config"}
+        gone = [ident for ident, a in seen["assignments"].items() if a["status"] == "running"
+                and now - a["since"] >= seen["mandate"]["start_seconds"]
+                and self._alive(agents, a["member"], a["process"]) is False]
         with self._step(seen) as s:
             if not s:
                 return
+            self._interrupt(s, gone)
             # One failed probe proves nothing; the same doubt several times in a row does.
             doubt = "cannot be reached" if alive is None else row["reason"] if row["kind"] in ("config", "auth") else ""
             s["strikes"] = s["strikes"] + 1 if doubt else 0
@@ -536,6 +591,7 @@ class Session:
             if not s:
                 return
             t = s["transition"]
+            t.pop("lost", None)  # that was the previous chair
             self._retire(s)
             s["epoch"] += 1
             if s["override"] == t["target"]:
@@ -559,6 +615,14 @@ class Session:
                     self._note(s, "blocked", **s["blocked"])
             return
         if not lease["started"]:
+            row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate"}
+            if not row["eligible"]:  # stopping the last chair can take long enough for this to change
+                with self._step(seen) as s:
+                    if s:
+                        self._note(s, "successor no longer eligible", chair=chair, reason=row["reason"])
+                        self._retire(s)
+                        self._stage(s, "SELECT", target=None)
+                return
             try:
                 agents[chair].start(self.brief(), lease["key"])
             except Exception as exc:
@@ -576,10 +640,16 @@ class Session:
                 self._retire(s)
                 self._stage(s, "SELECT", target=None)
             elif not lease["started"]:
-                s["lease"]["started"] = True
+                s["lease"].update(started=True, renewed_at=self.clock())
                 s["transition"]["since"] = self.clock()
             elif s["lease"]["acknowledged"]:
                 self._stage(s, "RESUME")
+
+    @staticmethod
+    def _interrupt(s: dict, gone: list[str]) -> None:
+        for ident in gone:
+            if s["assignments"][ident]["status"] == "running":
+                s["assignments"][ident]["status"] = "interrupted"
 
     def _on_resume(self, seen, agents):
         """Work whose worker vanished is held for the chair to inspect, never replayed."""
@@ -588,9 +658,7 @@ class Session:
         with self._step(seen) as s:
             if not s:
                 return
-            for ident in gone:
-                if s["assignments"][ident]["status"] == "running":
-                    s["assignments"][ident]["status"] = "interrupted"
+            self._interrupt(s, gone)
             s.update(state="RUNNING", transition=None, blocked=None)
             s["lease"].update(since=self.clock(), renewed_at=self.clock())
             self._note(s, "running", chair=s["lease"]["chair"])

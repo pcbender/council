@@ -120,7 +120,7 @@ class IsolatedWorker(unittest.TestCase):
         self.assertEqual(self.result.billing["cost"], .02)
         self.assertEqual(self.result.billing["input_tokens"], 7)
 
-    def test_cut_off_reply_fails_with_its_real_cost(self):
+    def relay(self, frames):
         https = http.client.HTTPSConnection
 
         def run(argv, stdin, cwd, timeout, env):
@@ -142,13 +142,16 @@ class IsolatedWorker(unittest.TestCase):
             response = connection.return_value.getresponse.return_value
             response.status = 200
             response.getheader.return_value = "gen-1-abc"
-            response.__iter__.return_value = [b'data: {"type":"response.incomplete","response":'
-                b'{"model":"deepseek/deepseek-v4-pro","incomplete_details":{"reason":"max_output_tokens"},'
-                b'"usage":{"cost":0.01,"input_tokens":7,"output_tokens":4096,'
-                b'"output_tokens_details":{"reasoning_tokens":4000}}}}\n']
+            response.__iter__.return_value = frames
             self.result.effort_used = "low"
             self.execute(run, bank)
-            sent = json.loads(connection.return_value.request.call_args.args[2])
+            return bank, json.loads(connection.return_value.request.call_args.args[2])
+
+    def test_cut_off_reply_fails_with_its_real_cost(self):
+        bank, sent = self.relay([b'data: {"type":"response.incomplete","response":'
+                b'{"model":"deepseek/deepseek-v4-pro","incomplete_details":{"reason":"max_output_tokens"},'
+                b'"usage":{"cost":0.01,"input_tokens":7,"output_tokens":4096,'
+                b'"output_tokens_details":{"reasoning_tokens":4000}}}}\n'])
         self.assertEqual(sent["max_output_tokens"], router.MAX_OUTPUT_TOKENS)
         self.assertEqual(sent["reasoning"], {"effort": "low"})
         self.assertFalse(self.result.ok)
@@ -157,6 +160,22 @@ class IsolatedWorker(unittest.TestCase):
         self.assertEqual(bank.settle.call_args.args[1], .01)
         self.assertEqual(self.result.billing["generations"], ["gen-1-abc"])
         self.assertEqual(self.result.billing["reasoning_tokens"], 4000)
+
+    def test_one_request_has_one_price(self):
+        def frame(cost, kind="completed", prefix="data:"):
+            return (prefix + json.dumps({"type": "response." + kind, "response": {
+                "model": "deepseek/deepseek-v4-pro", "usage": {"cost": cost, "input_tokens": 7, "output_tokens": 2}}})
+                + "\n").encode()
+        for frames, reported, settled, note in (
+                ([frame(.08), frame(.08)], .08, .08, None),  # repeated, and without the optional space
+                ([frame(.08, "incomplete"), frame(0)], .08, None, "conflicting")):
+            with self.subTest(note=note):
+                self.result = council.RunResult(member="openrouter", ok=False, model_used=router.DEFAULT_MODEL)
+                bank, _ = self.relay(frames)
+                self.assertEqual(self.result.billing["cost"], reported)
+                self.assertEqual(bank.settle.call_args.args[1], settled)
+                self.assertEqual(self.result.ok, note is None)
+                self.assertIn(note or "", "".join(self.result.notes))
 
 
 class Credentials(unittest.TestCase):

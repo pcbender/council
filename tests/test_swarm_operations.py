@@ -34,14 +34,14 @@ class Admission(unittest.TestCase):
             with self.assertRaisesRegex(money.BudgetError, "Unconfirmed"):
                 other.settle(second, None)
             self.assertEqual(other.report()["run"]["uncertain"], .30)
-            self.assertEqual(other.report()["run"]["remaining"], 1.69)
+            self.assertEqual(other.report()["run"]["remaining"], 9.69)
             self.balance.return_value = 5_200_000
             with self.assertRaisesRegex(money.BudgetError, "retain"):
                 self.bank.reserve("key", self.body)
 
     def test_limits_and_windows(self):
         self.assertEqual({k:v["limit"] for k,v in self.bank.report().items()},
-                         dict(task=3, run=2, day=15, week=10, month=25))
+                         dict(task=3, run=10, day=15, week=50, month=50))
         for field in money.LIMITS:
             with self.subTest(field=field), patch.dict(money.LIMITS, {field: 10}):
                 with self.assertRaisesRegex(money.BudgetError, field):
