@@ -6,24 +6,31 @@ No model is called here. Phase 1: exercised by mock agents only, with no command
 
 An agent adapter provides:
   status() -> {"auth": "ok"|"expired", "pools": [{"id", "used", "resets_at", "confidence"}]}
-  start(brief, key) -> process   the same key returns the same process, never a second one
-  alive(process) -> bool
-  request_checkpoint(process)
-  stop(process) -> bool          True only when the whole process tree is verified gone
+  start(brief, key)          the same key never starts a second process
+  alive(key) -> bool
+  request_checkpoint(key)
+  stop(key) -> bool          True only when nothing started under key is left, even if start() failed or
+                             its caller died. The engine records the key before it calls start().
+
+`gate_passed` is the caller's claim. Whatever wires this to real merges must verify the gate record itself.
 """
 from __future__ import annotations
 
 import contextlib
 import json
+import os
 import time
 import uuid
 from pathlib import Path
 
 STATES = ("INITIALIZING", "RUNNING", "SUCCESSION", "HIBERNATING", "REACTIVATING", "BLOCKED", "COMPLETED", "CANCELLED")
 FINAL = ("COMPLETED", "CANCELLED")
-ACTIONS = ("merge", "push", "release", "spend")  # what the owner may delegate; anything else never is
-MANDATE = {"soft_percent": 90, "checkpoint_seconds": 120, "start_seconds": 180, "stop_seconds": 60,
-           "cooldown_seconds": 600, "recheck_seconds": 900}
+# What the owner may delegate, with the limit each grant must set. Anything else is never delegated.
+ACTIONS = {"merge": "branch", "push": "branch", "release": "version", "spend": "amount"}
+MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "start_seconds": 180,
+           "stop_seconds": 60, "lease_seconds": 1800, "cooldown_seconds": 600, "recheck_seconds": 900}
+STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
+FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
 CONFIDENCE = {"measured": 0, "estimated": 1, "unknown": 2}
 
 
@@ -41,12 +48,15 @@ def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
             worst = pools.get(pool["id"])
             if worst is None or (pool["used"] or 0) > (worst["used"] or 0):
                 pools[pool["id"]] = pool
-    rows = {}
-    for name in session["mandate"]["chairs"]:
+    rows, mandate = {}, session["mandate"]
+    for name in mandate["chairs"]:
+        # A newcomer needs some headroom, or it would hand off again at once.
+        current = name == (session["lease"] or {}).get("chair")
+        limit = mandate["soft_percent"] - (0 if current else mandate["margin_percent"])
         reading = readings.get(name) or {"error": "no adapter"}
         mine = [pools[p["id"]] for p in reading.get("pools", ())]
         known = [p for p in mine if p["used"] is not None]
-        spent = [p for p in known if p["used"] >= session["mandate"]["soft_percent"]]
+        spent = [p for p in known if p["used"] >= limit]
         row = {"name": name, "eligible": False, "kind": "", "reason": "", "recovers_at": None,
                "used": max((p["used"] for p in known), default=None),
                "confidence": max((p.get("confidence", "measured") for p in mine), key=CONFIDENCE.get,
@@ -60,6 +70,8 @@ def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
             resets = [p.get("resets_at") for p in spent]
             row.update(kind="quota", reason=f"{', '.join(p['id'] for p in spent)} at {row['used']}%",
                        recovers_at=None if None in resets else max(resets))
+        elif session["failures"].get(name, 0) >= FAILURES:
+            row.update(kind="failing", reason=f"failed {session['failures'][name]} times in a row as chair")
         elif cooldown > now:
             row.update(kind="cooldown", reason="recently failed as chair", recovers_at=cooldown)
         else:
@@ -75,6 +87,13 @@ def select(session: dict, rows: dict[str, dict]) -> str | None:
     ready.sort(key=lambda r: (r["name"] != session["override"], r["name"] in session["reviewers"],
                               CONFIDENCE[r["confidence"]], r["used"] or 0, order.index(r["name"])))
     return ready[0]["name"] if ready else None
+
+
+def ready_tasks(session: dict) -> list[str]:
+    """Open work that waits neither for another task nor for the owner's approval."""
+    tasks, queued = session["tasks"], {a["task"] for a in session["actions"] if a["status"] == "queued"}
+    return [t for t, item in tasks.items() if item["status"] == "open" and t not in queued
+            and all(tasks[n]["status"] == "done" for n in item["needs"])]
 
 
 class Session:
@@ -96,7 +115,7 @@ class Session:
                     "tests": [], "tasks": {}, "assignments": {}, "actions": [], "grants": {}, "reviewers": [],
                     "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
                     "epoch": 0, "lease": None, "transition": None, "checkpoint": None, "processes": [],
-                    "cooldowns": {}, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
+                    "cooldowns": {}, "failures": {}, "strikes": 0, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
                     "blocked": None, "journal": []})
         return self
 
@@ -110,7 +129,12 @@ class Session:
         return data
 
     def _save(self, s: dict) -> None:
-        self.core._write_utf8_atomic(self.path, json.dumps(s, indent=1))
+        tmp = self.path.with_name(f".session.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            json.dump(s, fh, indent=1)
+            fh.flush()
+            os.fsync(fh.fileno())  # a session must survive a reboot, not only a crash
+        self.core._replace_file(tmp, self.path)
 
     @contextlib.contextmanager
     def _txn(self):
@@ -123,13 +147,13 @@ class Session:
         # In the same file as the state, so history and state can never disagree after a crash.
         s["journal"].append({"at": self.clock(), "event": event, "epoch": s["epoch"], **details})
 
-    @staticmethod
-    def _authorize(s: dict, chair: str, epoch: int, *, during_succession: bool = False) -> None:
+    def _authorize(self, s: dict, chair: str, epoch: int, *, during_succession: bool = False) -> None:
         lease = s["lease"]
         if s["state"] in FINAL or not lease or (lease["chair"], s["epoch"]) != (chair, epoch):
             raise SessionError(f"{chair} at epoch {epoch} does not hold the chair; stop working on this session.")
         if not during_succession and (s["state"] != "RUNNING" or s["paused"]):
             raise SessionError("No new work starts while the session is paused or changing chairs.")
+        lease["renewed_at"] = self.clock()
 
     # -- the chair's commands -----------------------------------------------
     def acknowledge(self, chair: str, epoch: int) -> None:
@@ -137,6 +161,11 @@ class Session:
         with self._txn() as s:
             self._authorize(s, chair, epoch, during_succession=True)
             s["lease"]["acknowledged"] = True
+
+    def renew(self, chair: str, epoch: int) -> None:
+        """Any command proves the chair is working; this one does only that."""
+        with self._txn() as s:
+            self._authorize(s, chair, epoch, during_succession=True)
 
     def record(self, chair: str, epoch: int, kind: str, value) -> None:
         if kind not in ("decisions", "questions", "tests"):
@@ -160,15 +189,16 @@ class Session:
     def finish_task(self, chair: str, epoch: int, task: str, result: str) -> None:
         with self._txn() as s:
             self._authorize(s, chair, epoch)
+            if task not in ready_tasks(s):
+                raise SessionError(f"Task {task} is unknown, done, or waits for other work or an approval.")
             s["tasks"][task].update(status="done", result=result)
 
     def assign(self, chair: str, epoch: int, task: str, member: str, process: str) -> str:
         with self._txn() as s:
             self._authorize(s, chair, epoch)
-            item = s["tasks"].get(task)
-            if item is None or item["status"] != "open" or any(s["tasks"][n]["status"] != "done" for n in item["needs"]):
+            if task not in ready_tasks(s):
                 raise SessionError(f"Task {task} is not ready.")
-            if any(a["task"] == task and a["status"] in ("running", "interrupted") for a in s["assignments"].values()):
+            if any(a["task"] == task and a["status"] != "closed" for a in s["assignments"].values()):
                 raise SessionError(f"Task {task} already has an assignment; reconcile it first.")
             ident = uuid.uuid4().hex
             s["assignments"][ident] = {"task": task, "member": member, "process": process, "epoch": epoch,
@@ -183,6 +213,15 @@ class Session:
                 raise SessionError("This assignment already has an outcome.")
             row.update(status="reported", result=result)
 
+    def reconcile(self, chair: str, epoch: int, assignment: str, note: str) -> None:
+        """The chair inspected what an interrupted or reported worker left; the task can be assigned again."""
+        with self._txn() as s:
+            self._authorize(s, chair, epoch)
+            row = s["assignments"].get(assignment)
+            if row is None or row["status"] not in ("interrupted", "reported") or not note.strip():
+                raise SessionError("Only an interrupted or reported assignment is reconciled, with a note.")
+            row.update(status="closed", note=note)
+
     def complete(self, chair: str, epoch: int) -> None:
         with self._txn() as s:
             self._authorize(s, chair, epoch)
@@ -191,33 +230,58 @@ class Session:
             self._end(s, "COMPLETED")
 
     # -- delegated actions ----------------------------------------------------
-    def request_action(self, chair: str, epoch: int, task: str, action: str, *, gate_passed: bool, **details) -> str:
-        """`approved` when a grant covers it now, else `queued` for the owner. A grant never replaces the gate."""
-        if action not in ACTIONS:
-            raise SessionError(f"{action} cannot be delegated or requested.")
+    def request_action(self, chair: str, epoch: int, task: str, action: str, *, gate_passed: bool, commit: str = "",
+                       **details) -> dict:
+        """The recorded request: `approved` when a grant covers it now, else `queued` for the owner."""
+        if action not in ACTIONS or set(details) != {ACTIONS[action]} or (action != "spend" and not commit):
+            raise SessionError(f"{action} cannot be delegated, or does not state exactly its commit and limit.")
         if not gate_passed:
             raise SessionError(f"{action} needs a passing gate on the exact change first.")
+        if action == "spend" and not details["amount"] > 0:
+            raise SessionError("An amount must be positive.")
         with self._txn() as s:
             self._authorize(s, chair, epoch)
-            if s["tasks"][task]["status"] == "done":
-                raise SessionError(f"Task {task} is done, and its grants ended with it.")
-            row = {"id": uuid.uuid4().hex, "task": task, "action": action, "details": details, "status": "queued",
-                   "grant": None}
+            if (s["tasks"].get(task) or {}).get("status") != "open":
+                raise SessionError(f"Task {task} is not open, so no grant applies to it.")
+            row = {"id": uuid.uuid4().hex, "task": task, "action": action, "commit": commit, "details": details,
+                   "status": "queued", "grant": None}
             s["actions"].append(row)
             self._settle(s, row)
-            return row["status"]
+            return dict(row)
+
+    def use_action(self, chair: str, epoch: int, action: str, commit: str = "") -> None:
+        """Call immediately before acting. An approval works once, for its own commit, while its grant holds."""
+        with self._txn() as s:
+            self._authorize(s, chair, epoch)
+            row = next((a for a in s["actions"] if a["id"] == action and a["status"] == "approved"), None)
+            if row is None or row["commit"] != commit:
+                raise SessionError("No unused approval for this exact action and commit.")
+            valid = self._holds(s["grants"][row["grant"]], row)
+            row["status"] = "used" if valid else "queued"
+            self._note(s, "action used" if valid else "approval lapsed", action=row["action"], task=row["task"])
+        if not valid:
+            raise SessionError("The grant was revoked or has expired; the action waits for the owner again.")
+
+    def withdraw_action(self, chair: str, epoch: int, action: str) -> None:
+        with self._txn() as s:
+            self._authorize(s, chair, epoch)
+            row = next((a for a in s["actions"] if a["id"] == action and a["status"] == "queued"), None)
+            if row is None:
+                raise SessionError("No such queued action.")
+            row["status"] = "withdrawn"
 
     def grant(self, actions, *, tasks=(), phase: str | None = None, limits: dict | None = None,
               expires: float | None = None) -> str:
         """Owner only. A phase covers the items it holds now, so later additions need their own grant."""
+        limits = limits or {}
         with self._txn() as s:
             covered = sorted({*tasks, *(t for t, i in s["tasks"].items() if phase and i["phase"] == phase)})
             if not actions or not set(actions) <= set(ACTIONS) or not covered or not set(covered) <= set(s["tasks"]):
                 raise SessionError("A grant names delegable actions and existing work items.")
-            if "spend" in actions and not (limits or {}).get("amount"):
-                raise SessionError("A spending grant needs an amount.")
+            if set(limits) != {ACTIONS[a] for a in actions} or not all(limits.values()):
+                raise SessionError("A grant sets a branch for merge and push, a version for release, an amount for spend.")
             ident = uuid.uuid4().hex
-            s["grants"][ident] = {"actions": list(actions), "tasks": covered, "limits": limits or {}, "spent": 0,
+            s["grants"][ident] = {"actions": list(actions), "tasks": covered, "limits": limits, "spent": 0,
                                   "expires": expires, "revoked": False}
             self._note(s, "grant", grant=ident, actions=list(actions), tasks=covered)
             for row in s["actions"]:
@@ -227,23 +291,25 @@ class Session:
 
     def revoke(self, grant: str) -> None:
         with self._txn() as s:
+            if grant not in s["grants"]:
+                raise SessionError("No such grant.")
             s["grants"][grant]["revoked"] = True
             self._note(s, "revoke", grant=grant)
 
+    def _holds(self, grant: dict, row: dict) -> bool:
+        name = ACTIONS[row["action"]]
+        return (not grant["revoked"] and not (grant["expires"] and grant["expires"] <= self.clock())
+                and row["action"] in grant["actions"] and row["task"] in grant["tasks"]
+                and (name == "amount" or row["details"][name] == grant["limits"][name]))
+
     def _settle(self, s: dict, row: dict) -> None:
-        details, amount = row["details"], row["details"].get("amount", 0)
+        amount = row["details"].get("amount", 0)
         for ident, g in s["grants"].items():
-            if (g["revoked"] or (g["expires"] and g["expires"] <= self.clock()) or row["action"] not in g["actions"]
-                    or row["task"] not in g["tasks"]
-                    or any(details.get(k) != v for k, v in g["limits"].items() if k != "amount")
-                    or (row["action"] == "spend" and (amount <= 0 or g["spent"] + amount > g["limits"]["amount"]))):
-                continue
-            g["spent"] += amount if row["action"] == "spend" else 0
-            row.update(status="approved", grant=ident)
-            s["tasks"][row["task"]]["status"] = "open"
-            self._note(s, "action", action=row["action"], task=row["task"], grant=ident)
-            return
-        s["tasks"][row["task"]]["status"] = "waiting"
+            if self._holds(g, row) and (not amount or g["spent"] + amount <= g["limits"]["amount"]):
+                g["spent"] += amount
+                row.update(status="approved", grant=ident)
+                self._note(s, "action approved", action=row["action"], task=row["task"], grant=ident)
+                return
 
     # -- the owner's controls ---------------------------------------------------
     def cancel(self) -> None:
@@ -263,6 +329,13 @@ class Session:
                 raise SessionError(f"{chair} is not in this session's mandate.")
             s["override"] = chair
 
+    def retry(self, chair: str) -> None:
+        """The owner fixed a member that kept failing."""
+        with self._txn() as s:
+            s["failures"].pop(chair, None)
+            s["cooldowns"].pop(chair, None)
+            self._note(s, "retry", chair=chair)
+
     def _end(self, s: dict, state: str) -> None:
         self._retire(s)
         s.update(state=state, transition=None, wake_at=None, recovers_at=None, blocked=None)
@@ -273,20 +346,35 @@ class Session:
     def _retire(s: dict) -> None:
         """End the current chair's authority at once. Its process is stopped, and verified, separately."""
         for p in s["processes"]:
-            p["status"] = "retiring" if p["status"] == "running" else p["status"]
+            p["status"] = "retiring" if p["status"] == "open" else p["status"]
         s["lease"] = None
 
     def _begin(self, s: dict, reason: str, stage: str, state: str = "SUCCESSION") -> None:
         s["transition"] = {"id": uuid.uuid4().hex, "from": (s["lease"] or {}).get("chair"), "reason": reason,
-                           "stage": stage, "since": self.clock(), "target": None}
-        s.update(state=state, wake_at=None, recovers_at=None, blocked=None)
+                           "stage": stage, "since": self.clock(), "began": self.clock(), "target": None}
+        s.update(state=state, wake_at=None, recovers_at=None, blocked=None, strikes=0)
         self._note(s, "succession", reason=reason)
+
+    def _failed(self, s: dict, chair: str, reason: str) -> None:
+        """Each failure in a row waits twice as long, up to a limit where only the owner can help."""
+        count = s["failures"][chair] = s["failures"].get(chair, 0) + 1
+        s["cooldowns"][chair] = self.clock() + s["mandate"]["cooldown_seconds"] * 2 ** (count - 1)
+        self._note(s, "chair failed", chair=chair, reason=reason, count=count)
+
+    @staticmethod
+    def _alive(agents: dict, name: str, key: str) -> bool | None:
+        """None when the adapter cannot tell, which is neither life nor death."""
+        try:
+            return bool(agents[name].alive(key))
+        except Exception:
+            return None
 
     def _stage(self, s: dict, stage: str, **changes) -> None:
         s["transition"].update(stage=stage, since=self.clock(), **changes)
 
     def tick(self, agents: dict) -> str:
-        """Advance by at most one step. Only one runtime ticks at a time; another finds it busy."""
+        """Advance by at most one step. Returns the state, "busy" when another runtime is ticking, or
+        "STOPPING" while an ended session still has a process to stop: keep ticking until it is gone."""
         lock = self.core._file_lock(self.folder / "tick.lock", timeout=0, required=True)
         try:
             lock.__enter__()
@@ -298,20 +386,22 @@ class Session:
             if s["state"] not in FINAL and not s["paused"]:
                 step = s["transition"]["stage"].lower() if s["transition"] else s["state"].lower()
                 getattr(self, f"_on_{step}")(s, agents)
-            return self.read()["state"]
+            s = self.read()
+            stopping = s["state"] in FINAL and any(p["status"] == "retiring" for p in s["processes"])
+            return "STOPPING" if stopping else s["state"]
         finally:
             lock.__exit__(None, None, None)
 
     def _stop_retired(self, agents: dict) -> None:
         for p in [p for p in self.read()["processes"] if p["status"] == "retiring"]:
             try:
-                gone = agents[p["agent"]].stop(p["process"])
+                gone = agents[p["agent"]].stop(p["key"])
             except Exception:  # an adapter fault is never proof that a writer stopped
                 gone = False
             if gone:
                 with self._txn() as s:
                     for row in s["processes"]:
-                        if row["process"] == p["process"]:
+                        if row["key"] == p["key"]:
                             row["status"] = "stopped"
 
     def _observe(self, agents: dict) -> dict[str, dict]:
@@ -339,51 +429,68 @@ class Session:
                 self._begin(s, "session started", "SELECT", "INITIALIZING")
 
     def _on_running(self, seen, agents):
-        lease = seen["lease"]
-        chair, agent = lease["chair"], agents.get(lease["chair"])
-        lost = agent is None or not agent.alive(lease["process"])
+        chair, now = seen["lease"]["chair"], self.clock()
+        alive = self._alive(agents, chair, seen["lease"]["key"])
         row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate", "kind": "config"}
         with self._step(seen) as s:
             if not s:
                 return
-            open_tasks = [t for t in s["tasks"].values() if t["status"] != "done"]
-            if lost:
-                s["cooldowns"][chair] = self.clock() + s["mandate"]["cooldown_seconds"]
-                self._begin(s, "chair lost", "SELECT")
-            elif not row["eligible"] and row["kind"] != "cooldown":
+            # One failed probe proves nothing; the same doubt several times in a row does.
+            doubt = "cannot be reached" if alive is None else row["reason"] if row["kind"] in ("config", "auth") else ""
+            s["strikes"] = s["strikes"] + 1 if doubt else 0
+            if now - s["lease"]["since"] >= s["mandate"]["cooldown_seconds"]:
+                s["failures"].pop(chair, None)
+            silent = now - s["lease"]["renewed_at"] >= s["mandate"]["lease_seconds"]
+            wanted = s["resources"].get(s["override"]) or {}
+            ready, running = ready_tasks(s), any(a["status"] == "running" for a in s["assignments"].values())
+            if alive is False or silent or (alive is None and s["strikes"] >= STRIKES):
+                reason = "chair stopped responding" if silent else "chair lost"
+                self._failed(s, chair, reason)
+                self._begin(s, reason, "SELECT")
+                s["transition"]["lost"] = True
+            elif row["kind"] == "quota" or s["strikes"] >= STRIKES:
                 self._begin(s, row["reason"], "QUIESCE")
-            elif s["override"] not in (None, chair) and s["resources"][s["override"]]["eligible"]:
+            elif s["override"] == chair:
+                s["override"] = None
+            elif wanted.get("eligible"):
                 self._begin(s, "owner's choice", "QUIESCE")
-            elif open_tasks and all(t["status"] == "waiting" for t in open_tasks):
+            elif not ready and not running and any(a["status"] == "queued" for a in s["actions"]):
                 self._retire(s)
                 self._block(s, "approval", "every open work item waits for the owner's approval")
 
     def _on_quiesce(self, seen, agents):
         with contextlib.suppress(Exception):  # continuity does not depend on the outgoing chair's help
-            agents[seen["lease"]["chair"]].request_checkpoint(seen["lease"]["process"])
+            agents[seen["lease"]["chair"]].request_checkpoint(seen["lease"]["key"])
         with self._step(seen) as s:
             if s:
                 self._stage(s, "CHECKPOINT")
 
     def _on_checkpoint(self, seen, agents):
         lease = seen["lease"]
-        alive = agents[lease["chair"]].alive(lease["process"])
+        alive = self._alive(agents, lease["chair"], lease["key"])
         with self._step(seen) as s:
             if s:
-                saved = (s["checkpoint"] or {}).get("epoch") == s["epoch"]
+                last = s["checkpoint"] or {"epoch": 0, "at": 0}
+                saved = last["epoch"] == s["epoch"] and last["at"] >= s["transition"]["began"]
                 late = self.clock() - s["transition"]["since"] >= s["mandate"]["checkpoint_seconds"]
-                if saved or late or not alive:
+                if saved or late or alive is False:
                     self._stage(s, "SELECT")
 
     def _on_select(self, seen, agents):
         rows = self._observe(agents)
-        workspace = self.core.git_state(Path(seen["checkout"]))
+        try:
+            workspace = self.core.git_state(Path(seen["checkout"]))
+        except Exception:
+            workspace = "unreadable"
         with self._step(seen) as s:
             if not s:
                 return
             s["workspace"] = workspace
             target = select(s, rows)
-            if target:
+            if target and s["lease"] and target == s["lease"]["chair"] and not s["transition"].get("lost"):
+                s.update(state="RUNNING", transition=None)  # it recovered, and nobody is better placed
+                self._note(s, "running", chair=target)
+            elif target:
                 self._stage(s, "TRANSFER", target=target)
             else:
                 self._retire(s)
@@ -421,7 +528,7 @@ class Session:
         if seen["blocked"]["kind"] == "no_chair":
             return self._on_hibernating(seen, agents)
         with self._step(seen) as s:
-            if s and any(t["status"] == "open" for t in s["tasks"].values()):
+            if s and ready_tasks(s):
                 self._begin(s, "approval received", "SELECT", "REACTIVATING")
 
     def _on_transfer(self, seen, agents):
@@ -431,13 +538,19 @@ class Session:
             t = s["transition"]
             self._retire(s)
             s["epoch"] += 1
-            s["lease"] = {"chair": t["target"], "process": None, "acknowledged": False, "since": self.clock()}
+            if s["override"] == t["target"]:
+                s["override"] = None  # one request, one try
+            key = f"{s['id']}:{s['epoch']}"
+            s["lease"] = {"chair": t["target"], "key": key, "started": False, "acknowledged": False,
+                          "since": self.clock(), "renewed_at": self.clock()}
+            # Recorded before anything starts, so no crash or fault can leave a process nobody stops.
+            s["processes"].append({"agent": t["target"], "key": key, "epoch": s["epoch"], "status": "open"})
             self._note(s, "chair", chair=t["target"], previous=t["from"], reason=t["reason"])
             self._stage(s, "RESTORE")
 
     def _on_restore(self, seen, agents):
         lease, age = seen["lease"], self.clock() - seen["transition"]["since"]
-        chair, failure, process = lease["chair"], None, lease["process"]
+        chair, failure = lease["chair"], None
         if any(p["status"] == "retiring" for p in seen["processes"]):
             # Authority has moved, but two writers must never share the checkout: keep trying to stop the old one.
             with self._step(seen) as s:
@@ -445,43 +558,33 @@ class Session:
                     s["blocked"] = {"kind": "containment", "reason": "a retired chair's process will not stop"}
                     self._note(s, "blocked", **s["blocked"])
             return
-        if process is None:
+        if not lease["started"]:
             try:
-                process = agents[chair].start(self.brief(), f"{seen['id']}:{seen['epoch']}")
+                agents[chair].start(self.brief(), lease["key"])
             except Exception as exc:
                 failure = f"did not start ({type(exc).__name__})"
-        elif not agents[chair].alive(process):
+        elif self._alive(agents, chair, lease["key"]) is False:
             failure = "exited before it was ready"
         elif not lease["acknowledged"] and age >= seen["mandate"]["start_seconds"]:
             failure = "did not become ready"
         with self._step(seen) as s:
-            if process and not (s and s["lease"]) and lease["process"] is None:
-                # Cancelled or paused while starting: track the new process so that it is stopped.
-                with contextlib.suppress(Exception):
-                    agents[chair].stop(process)
             if not s:
-                return
-            if process and lease["process"] is None:
-                s["lease"]["process"] = process
-                s["processes"].append({"agent": chair, "process": process, "epoch": s["epoch"], "status": "running"})
-                s["blocked"] = None
-                s["transition"]["since"] = self.clock()
+                return  # paused: the same key finds the same process later. Cancelled: its record is retiring
+            s["blocked"] = None
             if failure:
-                s["cooldowns"][chair] = self.clock() + s["mandate"]["cooldown_seconds"]
-                self._note(s, "chair failed", chair=chair, reason=failure)
+                self._failed(s, chair, failure)
                 self._retire(s)
                 self._stage(s, "SELECT", target=None)
+            elif not lease["started"]:
+                s["lease"]["started"] = True
+                s["transition"]["since"] = self.clock()
             elif s["lease"]["acknowledged"]:
                 self._stage(s, "RESUME")
 
     def _on_resume(self, seen, agents):
         """Work whose worker vanished is held for the chair to inspect, never replayed."""
-        gone = []
-        for ident, a in seen["assignments"].items():
-            if a["status"] == "running":
-                with contextlib.suppress(Exception):
-                    if not agents[a["member"]].alive(a["process"]):
-                        gone.append(ident)
+        gone = [ident for ident, a in seen["assignments"].items()
+                if a["status"] == "running" and not self._alive(agents, a["member"], a["process"])]
         with self._step(seen) as s:
             if not s:
                 return
@@ -489,6 +592,7 @@ class Session:
                 if s["assignments"][ident]["status"] == "running":
                     s["assignments"][ident]["status"] = "interrupted"
             s.update(state="RUNNING", transition=None, blocked=None)
+            s["lease"].update(since=self.clock(), renewed_at=self.clock())
             self._note(s, "running", chair=s["lease"]["chair"])
 
     def brief(self) -> str:
@@ -498,4 +602,4 @@ class Session:
                 "workspace", "checkout", "epoch")
         return json.dumps({**{k: s[k] for k in keep}, "chair": (s["lease"] or {}).get("chair"),
                            "history": [e for e in s["journal"] if e["event"] == "chair"],
-                           "notes": (s["checkpoint"] or {}).get("notes", "")}, indent=1)
+                           "last_checkpoint": s["checkpoint"]}, indent=1)  # dated and signed: it may be old

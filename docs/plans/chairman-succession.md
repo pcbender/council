@@ -52,8 +52,10 @@ runs, assignments, open questions, test results, pending external actions, grant
 Commands write these as work happens. Handoff notes are an optional addition, so an emergency successor can be
 briefed from records and Git alone.
 
-**Lease.** `{chair, epoch, process identity, renewed_at, expires_at}`. The epoch is the fencing token and only
-increases. A session transfer also moves the chair ledger of each open run, through the existing code.
+**Lease.** Chair, epoch, process key and the time it was last renewed. The epoch is the fencing token and only
+increases. A chair renews by recording work or with `renew`; a chair that is silent for
+30 minutes, or whose process is gone, is replaced. One that only cannot be reached, or whose login or configuration
+looks broken, is replaced after three such observations in a row. A session transfer also moves the chair ledger of each open run, through the existing code.
 
 **Runtime.** One deterministic step, `session tick`: read state, observe, take at most one journaled transition,
 save. A supervisor process calls it in a loop. Because each tick is idempotent, a crash or restart just runs the
@@ -64,10 +66,13 @@ while it waits.
 exhaustion leads to HIBERNATING. An expired login, invalid configuration or a required approval leads to BLOCKED,
 and only when no other eligible chair or task can proceed.
 
-**Chair adapter.** One narrow contract over the existing adapters: `status`, `start(brief)`, `alive`,
-`stop`. Capability and quota discovery stay in the existing modules. The mock agent implements the same contract.
+**Chair adapter.** One narrow contract over the existing adapters: `status()`, `start(brief, key)`, `alive(key)`,
+`request_checkpoint(key)` and `stop(key)`. The session records the key *before* it starts anything, and one key never
+starts two processes. `stop` returns true only when nothing started under that key is left, even if the start failed
+or its caller died. Until it does, no successor starts. Capability and quota discovery stay in the existing modules. The mock agent implements the same contract.
 
-**Trigger.** Soft threshold 90% of any applicable window by default, configurable. Buckets are keyed by account and
+**Trigger.** Soft threshold 90% of any applicable window by default, configurable. A successor needs 5 points of
+headroom below it, or it would hand off again at once. Buckets are keyed by account and
 provider bucket, so two models on one pool are exhausted together. Unknown quota is never treated as healthy: such
 a member ranks after measured ones.
 
@@ -80,7 +85,7 @@ a member ranks after measured ones.
 | CHECKPOINT | The outgoing chair gets a bounded time to add notes. Without them, use the structured records. |
 | SELECT | No candidate: HIBERNATING until the earliest reset. |
 | TRANSFER | One atomic write under the lock. It either happened or it did not; the transition ID prevents a repeat. |
-| RESTORE | The successor fails to start or does not acknowledge: end it, exclude it for a cooldown, select again. |
+| RESTORE | The successor fails to start or does not acknowledge: end it, exclude it for a cooldown that doubles each time, select again. After four failures in a row it waits for the owner's `retry`. |
 | RESUME | Reconcile interrupted work from evidence. Ambiguous writes are held, never replayed. |
 
 ## 4. Phases
@@ -112,7 +117,8 @@ Merges, pushes, releases and extra spending wait for the owner, who can delegate
 - *Actions:* `merge`, `push`, `release`, `spend`. Each is named separately; merge does not imply push.
 - *Scope:* one work item, or a phase. A phase grant covers the items in that phase when it was granted. Items
   added later need their own grant, so a chair cannot widen its authority by adding work.
-- *Limits:* target branch for merge and push, version for release, an amount for spend.
+- *Limits:* target branch for merge and push, version for release, an amount for spend. Every grant must set them.
+- *Use:* a request names the exact commit. Using it checks the grant again, works once, and covers only that commit.
 
 **Rules**
 - Only the owner grants. `session grant` goes through the policy hook's approval prompt, as transfers do now. A
