@@ -103,7 +103,7 @@ The chair chooses the settings for each task. `--tier` covers most work. To over
 python scripts/council.py swarm dispatch --chairman codex --epoch 1 --dir .council/runs/export --task-id locking --brief .council/runs/export/locking.md --member claude --model opus --effort high
 ```
 
-Model names and effort levels differ by provider, so both flags require `--member` and the values go to that CLI unchanged. `ollama` and `openrouter` accept `--model` only. Swarm checks quota against the chosen model, stores the settings with the task and reuses them for the offer, answers and revision rounds. If the task moves to another worker, Swarm prints a note and uses that worker's tier preset.
+Model names and effort levels differ by provider, so both flags require `--member` and the values go to that CLI unchanged. `ollama` accepts `--model` only. Use `--effort low` for DeepSeek on OpenRouter: it thinks at high effort by default and can spend a whole reply on it. Swarm checks quota against the chosen model, stores the settings with the task and reuses them for the offer, answers and revision rounds. If the task moves to another worker, Swarm prints a note and uses that worker's tier preset.
 
 #### Offers and recovery
 
@@ -135,7 +135,7 @@ Each invocation gets a temporary Codex home, ephemeral login storage, a restrict
 
 Council checks every paid request, including offers, retries and revisions. The limits are **$3 per task**, **$2 per run**, **$15 per local calendar day**, **$10 per rolling seven days** and **$25 per local calendar month**. The lowest remaining limit applies, so a run still stops at $2 and a week at $10. It preserves a **$5 account balance** and warns at 75%. A fresh balance is required. Use `swarm status --dir ... --task-id ...` for the full breakdown.
 
-The shared ledger beside Council's state file reserves an estimate under a lock before forwarding each request. It uses encoded prompt size, framing overhead, the full output allowance and OpenRouter provider price filters. Verified costs replace reservations. Missing usage counts conservatively. The task ID and run directory determine attribution across worker changes. The default ceiling is 16 requests per implementation round and 4,096 output tokens per request. Local controls cannot guarantee a provider-side dollar cap or account for simultaneous spending by other apps. Use a dedicated OpenRouter key with a provider spending limit for additional protection.
+The shared ledger beside Council's state file reserves an estimate under a lock before forwarding each request. It uses encoded prompt size, framing overhead, the full output allowance and OpenRouter provider price filters. Verified costs replace reservations. Missing usage counts conservatively. The task ID and run directory determine attribution across worker changes. The default ceiling is 60 requests per implementation round and 32,768 output tokens per request, thinking included. A reply that reaches it fails the round with `cut off: output limit`. Each task's `billing` record lists OpenRouter's generation IDs, for looking up a request with OpenRouter's `/generation` API. Local controls cannot guarantee a provider-side dollar cap or account for simultaneous spending by other apps. Use a dedicated OpenRouter key with a provider spending limit for additional protection.
 
 ## Requirements
 

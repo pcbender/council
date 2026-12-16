@@ -132,8 +132,8 @@ def settings_error(args):
             return f"--{flag} cannot be empty."
         if not args.member:
             return f"--{flag} requires --member because its values are provider specific."
-    if args.effort is not None and args.member in ("ollama", "openrouter"):
-        return f"{args.member} has no effort setting. Use --model or --tier."
+    if args.effort is not None and args.member == "ollama":
+        return "ollama has no effort setting. Use --model or --tier."
     return None
 
 
@@ -278,7 +278,7 @@ def show(args, workers, tasks, billing, budget):
         if t.get("worktree"):
             print(f"  {t['worktree']} | {t['report']}")
         if t.get("billing"):
-            print(f"  OpenRouter this round: {t['billing']}")
+            print("  OpenRouter this round:", {k: v for k, v in t["billing"].items() if k != "generations"})
         if t.get("question"):
             print(f"  {t['question']}")
 
@@ -346,7 +346,8 @@ An acceptance binds you to the stated allowed paths. Ask about scope changes.
             result = core.council_openrouter.execute(
                 scratch, prompt, dict(cfg, _read_only=True, max_requests=1,
                                      _budget=Budget(core, folder, task["id"])),
-                core.RunResult(member=member, ok=False, model_used=model), timeout, core._run_plain, lambda: None)
+                core.RunResult(member=member, ok=False, model_used=model, effort_used=effort), timeout,
+                core._run_plain, lambda: None)
         else:
             result = core.run_member(member, file, scratch, scratch, cfg, timeout,
                                      write=False, model=model, effort=effort)

@@ -5136,7 +5136,7 @@ def _cmd_task(args, config, events, scope):
                 cfg = dict(cfg, _budget=council_budget.Budget(
                     sys.modules[__name__], run_dir, task_id or "openrouter"))
                 result = council_openrouter.execute(
-                    wt, prompt, cfg, RunResult(member=args.member, ok=False, model_used=model),
+                    wt, prompt, cfg, RunResult(member=args.member, ok=False, model_used=model, effort_used=effort),
                     timeout, _run_plain, check_resumed_launch)
                 (run_dir / f"{input_stem}.raw.md").write_text(result.text, encoding="utf-8")
             else:

@@ -141,16 +141,22 @@ class IsolatedWorker(unittest.TestCase):
         with patch.object(http.client, "HTTPSConnection", spec=https) as connection:
             response = connection.return_value.getresponse.return_value
             response.status = 200
+            response.getheader.return_value = "gen-1-abc"
             response.__iter__.return_value = [b'data: {"type":"response.incomplete","response":'
                 b'{"model":"deepseek/deepseek-v4-pro","incomplete_details":{"reason":"max_output_tokens"},'
-                b'"usage":{"cost":0.01,"input_tokens":7,"output_tokens":4096}}}\n']
+                b'"usage":{"cost":0.01,"input_tokens":7,"output_tokens":4096,'
+                b'"output_tokens_details":{"reasoning_tokens":4000}}}}\n']
+            self.result.effort_used = "low"
             self.execute(run, bank)
             sent = json.loads(connection.return_value.request.call_args.args[2])
         self.assertEqual(sent["max_output_tokens"], router.MAX_OUTPUT_TOKENS)
+        self.assertEqual(sent["reasoning"], {"effort": "low"})
         self.assertFalse(self.result.ok)
         self.assertIn("cut off: output limit", self.result.notes[0])
         self.assertEqual(self.result.billing["cost"], .01)
         self.assertEqual(bank.settle.call_args.args[1], .01)
+        self.assertEqual(self.result.billing["generations"], ["gen-1-abc"])
+        self.assertEqual(self.result.billing["reasoning_tokens"], 4000)
 
 
 class Credentials(unittest.TestCase):

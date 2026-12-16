@@ -264,8 +264,7 @@ class Cycle(unittest.TestCase):
     def test_invalid_settings_start_nothing(self):
         self.configure([], None)
         for flags in (["--model", "opus"], ["--effort", "high"], ["--member", "claude", "--model", " "],
-                      ["--member", "claude", "--effort", ""], ["--member", "ollama", "--effort", "high"],
-                      ["--member", "openrouter", "--effort", "high"]):
+                      ["--member", "claude", "--effort", ""], ["--member", "ollama", "--effort", "high"]):
             with self.subTest(flags=flags):
                 self.assertEqual(self.call("dispatch", *flags, "--brief", self.run_dir/"task.md"), 2)
                 self.assertFalse((self.run_dir/"swarm-demo.json").exists())

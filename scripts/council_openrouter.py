@@ -83,12 +83,13 @@ def readiness():
 
 
 class Relay(HTTPServer):
-    def __init__(self, model, key, limit, budget):
-        self.budget = budget
+    def __init__(self, model, key, limit, budget, effort=None):
+        self.budget, self.effort = budget, effort
         self.model, self.key, self.limit = model, key, limit
         self.nonce = secrets.token_hex(32)
         self.requests = 0
         self.completed = []
+        self.generations = []  # IDs for OpenRouter's /generation and /generation/content lookups
         self.error = None
         super().__init__(("127.0.0.1", 0), Responses)
 
@@ -106,6 +107,11 @@ class Relay(HTTPServer):
             values = [entry.get(field) for entry in self.completed]
             valid = values and all(type(n) in (int, float) and math.isfinite(n) and n >= 0 for n in values)
             stats[field] = sum(values) if valid else None
+        details = [(entry.get("output_tokens_details") or {}).get("reasoning_tokens") for entry in self.completed]
+        if details and all(type(n) is int for n in details):
+            stats["reasoning_tokens"] = sum(details)
+        if self.generations:
+            stats["generations"] = list(self.generations)
         return stats
 
 
@@ -128,6 +134,8 @@ class Responses(BaseHTTPRequestHandler):
             relay.error = relay.error or "OpenRouter request ceiling reached"
             return self.send_error(403)
         body["max_output_tokens"] = MAX_OUTPUT_TOKENS
+        if relay.effort:
+            body["reasoning"] = {**(body.get("reasoning") or {}), "effort": relay.effort}
         try:
             reservation = relay.budget.reserve(relay.key, body)
         except (OSError, ValueError) as exc:
@@ -140,6 +148,9 @@ class Responses(BaseHTTPRequestHandler):
             conn.request("POST", "/api/v1/responses", json.dumps(body).encode(),
                          {"Authorization": "Bearer " + relay.key, "Content-Type": "application/json"})
             response = conn.getresponse()
+            generation = response.getheader("X-Generation-Id")
+            if isinstance(generation, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", generation):
+                relay.generations.append(generation)
             if response.status != 200:
                 if response.status in (400, 401, 402, 403, 404, 429):
                     cost = 0
@@ -227,7 +238,7 @@ def execute(workspace, prompt, cfg, result, timeout, run_plain, before_spawn):
         if not cfg.get("_budget"):
             raise ValueError("Missing OpenRouter budget context.")
         with tempfile.TemporaryDirectory(prefix="council-router-", ignore_cleanup_errors=True) as name, \
-                Relay(model, key, limit, cfg["_budget"]) as relay:
+                Relay(model, key, limit, cfg["_budget"], result.effort_used) as relay:
             root = Path(name)
             home, temp, answer = root / "profile", root / "temp", root / "answer"
             if root.resolve().is_relative_to(workspace.resolve()):
