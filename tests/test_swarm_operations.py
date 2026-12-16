@@ -56,6 +56,23 @@ class Admission(unittest.TestCase):
             for field in ("day", "week", "month"):
                 self.assertEqual(report[field]["spent"], 0)
 
+    def test_floor_counts_charges_the_balance_may_not_show_yet(self):
+        with self.assertRaisesRegex(money.BudgetError, "run and a task"):
+            money.Budget(council, self.folder, None).reserve("key", self.body)
+        self.balance.return_value = 5_200_000
+        with patch.object(money, "estimate", return_value=120_000):
+            self.bank.settle(self.bank.reserve("key", self.body), .12)
+            with self.assertRaisesRegex(money.BudgetError, "retain"):
+                self.bank.reserve("key", self.body)
+            now = time.time()
+            with patch.object(time, "time", return_value=now + 601):  # by now the balance shows it
+                unconfirmed = self.bank.reserve("key", self.body)
+                with self.assertRaisesRegex(money.BudgetError, "Unconfirmed"):
+                    self.bank.settle(unconfirmed, None)
+            with patch.object(time, "time", return_value=now + 2 * 86400), \
+                    self.assertRaisesRegex(money.BudgetError, "retain"):
+                self.bank.reserve("key", self.body)
+
     def test_routing_and_reset(self):
         cfg = {"delegates": {"openrouter": {"auto_assign": True}}}
         paid = dict(name="openrouter", status="ready", usage=dict(runs_5h=0, cooldown_remaining_s=0))

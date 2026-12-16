@@ -23,7 +23,7 @@ import os
 import re
 import time
 import uuid
-from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 
 STATES = ("INITIALIZING", "RUNNING", "SUCCESSION", "HIBERNATING", "REACTIVATING", "BLOCKED", "COMPLETED", "CANCELLED")
@@ -44,7 +44,9 @@ class SessionError(RuntimeError):
 def _names(values, what: str) -> list[str]:
     """A plain string here would silently become a list of its letters, and 1 would collide with "1" in JSON."""
     values = [] if isinstance(values, str) else list(values)
-    if not values or not all(isinstance(v, str) and v.strip() for v in values):
+    # Text that is not valid Unicode can change when it is stored, and then match another name.
+    if not values or not all(isinstance(v, str) and v.strip() and v == v.encode("utf-8", "ignore").decode()
+                             for v in values):
         raise SessionError(f"{what} must be a list of non-empty names.")
     return values
 
@@ -52,25 +54,38 @@ def _names(values, what: str) -> list[str]:
 def _micros(amount) -> int:
     """Money as whole millionths, so that sums are exact."""
     try:
-        value = Decimal(str(amount)) * 1_000_000
-        if value > 0 and value == value.to_integral_value():
+        value = Fraction(str(amount)) * 1_000_000
+        if value > 0 and value.denominator == 1:
             return int(value)
-    except (InvalidOperation, ValueError, OverflowError):
+    except (ValueError, ZeroDivisionError):
         pass
     raise SessionError("An amount must be a positive number with at most six decimals.")
 
 
-def _percent(pool: dict) -> dict:
-    used = pool.get("used")
-    valid = isinstance(used, (int, float)) and not isinstance(used, bool) and math.isfinite(used)
-    return pool if valid else dict(pool, used=None, confidence="unknown")
+def _finite(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _reading(raw) -> dict:
+    """An adapter's report, with every malformed part made harmless and valid evidence kept."""
+    if not isinstance(raw, dict):
+        return {"error": "unreadable status", "pools": []}
+    pools = []
+    for pool in raw["pools"] if isinstance(raw.get("pools"), (list, tuple)) else ():
+        if isinstance(pool, dict) and isinstance(pool.get("id"), str):
+            used, resets, trust = pool.get("used"), pool.get("resets_at"), pool.get("confidence", "measured")
+            pools.append({"id": pool["id"], "used": used if _finite(used) else None,
+                          "resets_at": resets if _finite(resets) else None,
+                          "confidence": trust if _finite(used) and trust in tuple(CONFIDENCE) else "unknown"})
+    return {"auth": raw.get("auth"), "error": raw.get("error"), "pools": pools}
 
 
 def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
     """Eligibility of each mandated chair. Members that share a pool share its worst reading."""
     pools: dict[str, dict] = {}
+    readings = {name: _reading(raw) for name, raw in readings.items()}
     for reading in readings.values():
-        for pool in map(_percent, reading.get("pools", ())):
+        for pool in reading["pools"]:
             if pool.get("resets_at") and pool["resets_at"] <= now:
                 pool = dict(pool, used=None, confidence="unknown")  # measured before its own reset
             worst = pools.get(pool["id"])
@@ -79,8 +94,9 @@ def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
                 pools[pool["id"]] = pool
     rows, mandate = {}, session["mandate"]
     for name in mandate["chairs"]:
-        # A newcomer needs some headroom, or it would hand off again at once.
-        current = name == (session["lease"] or {}).get("chair")
+        # A newcomer needs some headroom, or it would hand off again at once. It stays one until it has started.
+        lease = session["lease"] or {}
+        current = name == lease.get("chair") and lease.get("started")
         limit = mandate["soft_percent"] - (0 if current else mandate["margin_percent"])
         reading = readings.get(name) or {"error": "no adapter"}
         mine = [pools[p["id"]] for p in reading.get("pools", ())]
@@ -183,11 +199,14 @@ class Session:
         lease = s["lease"]
         if s["state"] in FINAL or not lease or (lease["chair"], s["epoch"]) != (chair, epoch):
             raise SessionError(f"{chair} at epoch {epoch} does not hold the chair; stop working on this session.")
-        if (s["transition"] or {}).get("lost") or self.clock() - lease["renewed_at"] >= s["mandate"]["lease_seconds"]:
+        if (s["transition"] or {}).get("lost") or self._expired(s):
             raise SessionError(f"{chair}'s lease has ended; stop working on this session.")
         if not during_succession and (s["state"] != "RUNNING" or s["paused"]):
             raise SessionError("No new work starts while the session is paused or changing chairs.")
         lease["renewed_at"] = self.clock()
+
+    def _expired(self, s: dict) -> bool:
+        return self.clock() - s["lease"]["renewed_at"] >= s["mandate"]["lease_seconds"]
 
     # -- the chair's commands -----------------------------------------------
     def acknowledge(self, chair: str, epoch: int) -> None:
@@ -229,7 +248,8 @@ class Session:
             s["tasks"][task].update(status="done", result=result)
             for row in s["actions"]:
                 if row["task"] == task and row["status"] == "approved":
-                    row["status"] = "withdrawn"  # the approval ends with its work item
+                    self._release(s, row, "withdrawn")  # the approval ends with its work item
+            self._settle_queued(s)
 
     def assign(self, chair: str, epoch: int, task: str, member: str, process: str) -> str:
         with self._txn() as s:
@@ -297,7 +317,7 @@ class Session:
             if row is None or row["commit"] != commit:
                 raise SessionError("No unused approval for this exact action and commit.")
             if not self._holds(s, s["grants"][row["grant"]], row):
-                row.update(status="queued", grant=None)
+                self._release(s, row, "queued")
                 self._settle(s, row)  # another grant may cover it by now
             valid = row["status"] == "approved"
             if valid:
@@ -334,9 +354,7 @@ class Session:
             s["grants"][ident] = {"actions": list(actions), "tasks": covered, "limits": limits, "spent": 0,
                                   "expires": expires, "revoked": False}
             self._note(s, "grant", grant=ident, actions=list(actions), tasks=covered)
-            for row in s["actions"]:
-                if row["status"] == "queued":
-                    self._settle(s, row)
+            self._settle_queued(s)
             return ident
 
     def revoke(self, grant: str) -> None:
@@ -352,6 +370,18 @@ class Session:
                 and s["tasks"][row["task"]]["status"] == "open"
                 and row["action"] in grant["actions"] and row["task"] in grant["tasks"]
                 and (name == "amount" or row["details"][name] == grant["limits"][name]))
+
+    @staticmethod
+    def _release(s: dict, row: dict, status: str) -> None:
+        """Give back what an unused approval had set aside."""
+        if row["action"] == "spend":
+            s["grants"][row["grant"]]["spent"] -= _micros(row["details"]["amount"])
+        row.update(status=status, grant=None)
+
+    def _settle_queued(self, s: dict) -> None:
+        for row in s["actions"]:
+            if row["status"] == "queued":
+                self._settle(s, row)
 
     def _settle(self, s: dict, row: dict) -> None:
         amount = _micros(row["details"]["amount"]) if row["action"] == "spend" else 0
@@ -483,19 +513,22 @@ class Session:
         chair, now = seen["lease"]["chair"], self.clock()
         alive = self._alive(agents, chair, seen["lease"]["key"])
         row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate", "kind": "config"}
-        gone = [ident for ident, a in seen["assignments"].items() if a["status"] == "running"
-                and now - a["since"] >= seen["mandate"]["start_seconds"]
-                and self._alive(agents, a["member"], a["process"]) is False]
+        workers = {ident: self._alive(agents, a["member"], a["process"]) for ident, a in seen["assignments"].items()
+                   if a["status"] == "running" and now - a["since"] >= seen["mandate"]["start_seconds"]}
         with self._step(seen) as s:
             if not s:
                 return
-            self._interrupt(s, gone)
+            for ident, living in workers.items():
+                row_ = s["assignments"][ident]
+                row_["doubts"] = row_.get("doubts", 0) + 1 if living is None else 0
+                if living is False or row_["doubts"] >= STRIKES:
+                    self._interrupt(s, [ident])  # held for the chair to inspect, never replayed
             # One failed probe proves nothing; the same doubt several times in a row does.
             doubt = "cannot be reached" if alive is None else row["reason"] if row["kind"] in ("config", "auth") else ""
             s["strikes"] = s["strikes"] + 1 if doubt else 0
             if now - s["lease"]["since"] >= s["mandate"]["cooldown_seconds"]:
                 s["failures"].pop(chair, None)
-            silent = now - s["lease"]["renewed_at"] >= s["mandate"]["lease_seconds"]
+            silent = self._expired(s)
             wanted = s["resources"].get(s["override"]) or {}
             ready, running = ready_tasks(s), any(a["status"] == "running" for a in s["assignments"].values())
             if alive is False or silent or (alive is None and s["strikes"] >= STRIKES):
@@ -528,6 +561,8 @@ class Session:
                 last = s["checkpoint"] or {"epoch": 0, "at": 0}
                 saved = last["epoch"] == s["epoch"] and last["at"] >= s["transition"]["began"]
                 late = self.clock() - s["transition"]["since"] >= s["mandate"]["checkpoint_seconds"]
+                if alive is False:
+                    s["transition"]["lost"] = True  # its lease is over, even if its quota recovers
                 if saved or late or alive is False:
                     self._stage(s, "SELECT")
 
@@ -542,7 +577,8 @@ class Session:
                 return
             s["workspace"] = workspace
             target = select(s, rows)
-            if target and s["lease"] and target == s["lease"]["chair"] and not s["transition"].get("lost"):
+            if target and s["lease"] and target == s["lease"]["chair"] and not (
+                    s["transition"].get("lost") or self._expired(s)):
                 s.update(state="RUNNING", transition=None)  # it recovered, and nobody is better placed
                 self._note(s, "running", chair=target)
             elif target:
@@ -659,6 +695,11 @@ class Session:
             if not s:
                 return
             self._interrupt(s, gone)
+            if self._expired(s):  # the runtime was down too long; only a new epoch may go on
+                self._failed(s, s["lease"]["chair"], "lease ended before it could resume")
+                self._retire(s)
+                self._stage(s, "SELECT", target=None)
+                return
             s.update(state="RUNNING", transition=None, blocked=None)
             s["lease"].update(since=self.clock(), renewed_at=self.clock())
             self._note(s, "running", chair=s["lease"]["chair"])

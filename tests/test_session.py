@@ -620,6 +620,82 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(self.step(), "RUNNING")  # it may still be starting
         self.assertEqual(self.until("BLOCKED", seconds=60)["blocked"]["kind"], "approval")
 
+    # -- found by the second review -------------------------------------------------------------
+    def to_stage(self, stage):
+        for _ in range(20):
+            if (self.session.read()["transition"] or {}).get("stage") == stage:
+                return self.session.read()
+            self.step()
+        self.fail(f"never reached {stage}")
+
+    def test_lease_that_ended_while_the_runtime_was_down_is_not_revived(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        old = self.to_stage("RESUME")["epoch"]
+        self.world.now += 1800
+        self.session.tick(self.agents)
+        with self.assertRaises(SessionError):
+            self.session.renew("b", old)
+        self.assertGreater(self.until("RUNNING")["epoch"], old)
+
+    def test_chair_that_died_during_its_checkpoint_needs_a_new_epoch(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        self.agents["a"].helpful = False
+        old = self.to_stage("CHECKPOINT")["epoch"]
+        self.world.running.clear()
+        self.session.tick(self.agents)
+        with self.assertRaises(SessionError):
+            self.session.record("a", old, "decisions", "still here")
+        self.exhaust("a", 10)  # its quota recovers before the choice is made
+        s = self.until("RUNNING")
+        self.assertEqual((s["lease"]["chair"], s["epoch"]), ("a", old + 1))
+
+    def test_unused_spending_returns_to_its_grant(self):
+        chair, epoch = self.running_chair("a")
+        for task in ("t1", "t2"):
+            self.session.add_task(chair, epoch, task, task)
+        self.session.grant(["spend"], tasks=["t1", "t2"], limits={"amount": 1})
+        ask = lambda task: self.ask(chair, epoch, task, "spend", commit="", amount=1)["status"]  # noqa: E731
+        self.assertEqual([ask("t1"), ask("t2")], ["approved", "queued"])
+        self.session.finish_task(chair, epoch, "t1", "done")
+        self.assertEqual([a["status"] for a in self.session.read()["actions"]], ["withdrawn", "approved"])
+
+    def test_newcomer_margin_holds_until_it_has_started(self):
+        self.running_chair("a")
+        self.agents["a"].unstoppable = True
+        self.exhaust("a")
+        for _ in range(12):
+            self.step()
+        self.exhaust("b", 87)
+        self.agents["a"].unstoppable = False
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+
+    def test_malformed_readings_do_not_stop_recovery_or_hide_exhaustion(self):
+        self.running_chair("a")
+        real = self.agents["b"].status
+        for bad in (None, [], {"pools": 3}, {"pools": [None, {"id": 1}]},
+                    {"pools": [{"id": "b", "used": 100, "resets_at": "unknown", "confidence": []}]}):
+            self.agents["b"].status = lambda bad=bad: bad
+            with self.subTest(bad=bad):
+                self.assertEqual(self.step(), "RUNNING")
+        self.assertFalse(self.session.read()["resources"]["b"]["eligible"])
+        self.world.running.clear()
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        self.agents["b"].status = real
+
+    def test_worker_nobody_can_reach_is_held_for_the_chair(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        self.session.assign(chair, epoch, "t1", "no such adapter", "w1")
+        self.ask(chair, epoch, "t1", branch="x")
+        self.assertEqual(self.until("BLOCKED", seconds=60)["blocked"]["kind"], "approval")
+
+    def test_text_that_changes_when_stored_is_refused(self):
+        chair, epoch = self.running_chair("a")
+        with self.assertRaises(SessionError):
+            self.session.add_task(chair, epoch, chr(0xD83D) + chr(0xDE00), "two halves of one character")
+
 
 if __name__ == "__main__":
     unittest.main()
