@@ -49,12 +49,13 @@ def add_command(sub, tiers, workers):
             p.add_argument("--workers-stopped", action="store_true")
         elif action == "review":
             p.add_argument("--member", choices=workers)
-            p.add_argument("--ignore-quota", action="store_true",
-                           help="skip Council quota preflight and let the provider enforce its limits")
         else:
             p.add_argument("--fingerprint", required=True, help="Reviewed staged fingerprint")
             if action == "return":
                 p.add_argument("--feedback", required=True, help="Revision instructions")
+        if action in ("dispatch", "answer", "resume", "review", "return"):
+            p.add_argument("--ignore-quota", action="store_true",
+                           help="skip Council quota preflight and let the provider enforce its limits")
 
 
 def number(value):
@@ -710,13 +711,15 @@ def execute(core, args, config, folder, ledger, scope):
         roster_config = dict(config, members={}, chair_hosts={},
                              delegates={"openrouter": config.get("delegates", {}).get("openrouter")})
         pinned = "openrouter"
+    ignore_quota = getattr(args, "ignore_quota", False)
     workers = capacity(core, roster_config, args.chairman, task["tier"], reserved,
-                       self_task=pinned == args.chairman, task=task)
+                       self_task=pinned == args.chairman, task=task, ignore_quota=ignore_quota)
     if pinned == args.chairman:
         excluded = core.barred_reviewers(ledger) if ledger else set()
         if not any(w["name"] in core.CLOUD_MEMBERS and w["name"] != pinned
                    and w["name"] not in excluded and w["name"] not in task["authors"]
-                   and not w["excluded"] for w in capacity(core, config, args.chairman, "standard")):
+                   and not w["excluded"]
+                   for w in capacity(core, config, args.chairman, "standard", ignore_quota=ignore_quota)):
             raise ValueError("No independent reviewer available for chair work.")
     if args.action == "resume" and not task["router_only"] and task["state"] != "queued":
         workers = [w for w in workers if w["name"] != task["worker"]]
