@@ -852,6 +852,20 @@ class SessionTest(unittest.TestCase):
         s = self.until("RUNNING")
         self.assertEqual(s["lease"]["chair"], "b")
 
+    def test_str_enum_pool_id_matches_plain_string_pool_id(self):
+        import enum
+
+        class Pool(str, enum.Enum):
+            SHARED = "shared"
+
+        self.running_chair("a")
+        self.agents["c"].status = lambda: {"pools": [{"id": Pool.SHARED, "used": 100, "resets_at": self.world.now + 3600}]}
+        self.agents["b"].status = lambda: {"pools": [{"id": "shared", "used": 10}]}
+        self.exhaust("a")
+        s = self.until("HIBERNATING")
+        self.assertEqual(self.agents["b"].starts, 0)
+        self.assertEqual(s["state"], "HIBERNATING")
+
 
 if __name__ == "__main__":
     unittest.main()

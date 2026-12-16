@@ -77,7 +77,7 @@ def _reading(raw) -> dict:
     for pool in raw["pools"] if isinstance(raw.get("pools"), (list, tuple)) else ():
         if isinstance(pool, dict) and isinstance(pool.get("id"), str):
             used, resets, trust = pool.get("used"), pool.get("resets_at"), pool.get("confidence", "measured")
-            pid = str(pool["id"]).encode("utf-8", "surrogatepass").hex()
+            pid = str.encode(pool["id"], "utf-8", "surrogatepass").hex()
             uval = (float(used) if isinstance(used, float) else int(used)) if _finite(used) else None
             rval = (float(resets) if isinstance(resets, float) else int(resets)) if _finite(resets) else None
             conf = next((c for c in CONFIDENCE if uval is not None and trust == c), "unknown")
