@@ -40,7 +40,7 @@ Modes:
 
 ## Swarm mode
 
-The `openrouter` delegate uses Windows Codex CLI with DeepSeek and separate metered billing. Balanced routing can choose it automatically. Explicit `--member openrouter` assignments stay isolated from subscriptions. Use `status --dir <dir> --task-id <id>` to report task and run costs, reservations, and calendar limits separately from GasGauge totals. Do not create new IDs to bypass a spending pause. OpenRouter never votes or chairs.
+The `openrouter` delegate uses Windows Codex CLI with tiered DeepSeek and Qwen models and separate metered billing. Balanced routing can choose it automatically. Explicit `--member openrouter` assignments stay isolated from subscriptions. Use `status --dir <dir> --task-id <id>` to report task and run costs, reservations, and calendar limits separately from GasGauge totals. Do not create new IDs to bypass a spending pause. OpenRouter never votes or chairs.
 
 The active chairman orchestrates. Skip consultation, ranking and voting for task acceptance. Use a shell-capable chair (Codex, Claude or Gemini).
 
@@ -124,7 +124,7 @@ Assign each task using live availability (`check --json`) and task fit:
    - `REFUSED`. Rephrase the brief and inspect any existing task worktree before retrying.
    - `QUOTA` / `FAILED` / runtime `AUTH`. Report the failure and inspect any existing task worktree before retrying.
    - In a chair-ledgered run, either `AUTH` also records a **blocked step** and prints its `chair resume` command (see Chair failover).
-5. Review the staged diff (`git -C <worktree> diff --cached`) and run targeted tests in `<worktree>` (see **Bounded review rounds** for the full suite).
+5. Review the staged diff (`git -C <worktree> diff --cached`) and run the applicable checks in `<worktree>` (see **Bounded review rounds**).
 6. **Cross-review & Gate**:
    - Write `<dir>/review.md` describing the goal and acceptance criteria.
    - **Reviewers are derived, not fixed names.** Run `chair status --dir <dir> --json` for the recorded votes, required reviewers, chair history and authors. (Plain `chair status` shows reviewer sets for hypothetical successors, not the current chair's.) Eligible reviewers = the enabled roster excluding chair history and every author of the run (the task's worker included); add a headless chair vote only if the run opted in and the worktree qualifies. The ledger's vote count stays fixed; capacity can shrink after a transfer or a cloud-authored task.
@@ -132,7 +132,7 @@ Assign each task using live availability (`check --json`) and task fit:
    - **If `ollama` or you wrote the code**: run `review` with **every eligible voting council member** in parallel (`--workspace <worktree> --chairman CHAIR --epoch N`), then `gate --dir <dir> --workspace <worktree> --chairman CHAIR --epoch N`. *(One-vote sign-off on a ledgered run is a policy the user explicitly agreed to **before** `chair init --votes 1`; it still honors required reviewers and the enforced commit gate. The standalone `gate --require <peer>` shortcut, for small <50-line low-risk `ollama` edits with passing tests in repos without `.council/enforce-commit-gate`, applies only to unledgered runs; note that you used it.)*
    - **After a transfer**, reconcile adopted or interrupted operations first (see Chair failover); then run fresh reviews. Older verdicts and approvals are void.
 7. **Merge & Cleanup**:
-   - **PASS**: once the full suite passes on the exact staged change (see **Bounded review rounds**), commit inside the worktree (`git -C <worktree> commit -m "<summary> (by <worker>)"`), merge into your feature branch (`git merge --no-ff council/<run>-<unit>`), and clean up (`python "SKILL_DIR/scripts/council.py" cleanup --dir <dir> --chairman CHAIR --epoch N`).
+   - **PASS**: once the applicable checks pass on the exact staged change (see **Bounded review rounds**), commit inside the worktree (`git -C <worktree> commit -m "<summary> (by <worker>)"`), merge into your feature branch (`git merge --no-ff council/<run>-<unit>`), and clean up (`python "SKILL_DIR/scripts/council.py" cleanup --dir <dir> --chairman CHAIR --epoch N`).
    - **REVISE**: append the findings to the task brief and run `task ... --continue` for at most one retry round, or fix them yourself. Re-review under **Bounded review rounds** below.
    - **REJECT**: discard (`cleanup --dir <dir> --chairman CHAIR --epoch N --discard`) and re-plan.
 8. Reply in **under 120 words**: what was done, by which worker(s)/tier, test & gate results, and the branch name.
@@ -149,7 +149,9 @@ Assign each task using live availability (`check --json`) and task fit:
 ### Bounded review rounds
 
 Applies to every reviewed change in task and review mode, including test and eval-harness code.
-- The first review brief states the threat model. While iterating, run targeted tests. The full suite must pass once on the exact final staged change before task mode commits or merges, before review mode reports clear to commit, and before any merge with findings logged.
+- The first review brief states the threat model. Reassess the complete staged diff after every revision.
+- **Documentation only:** Do not run the regression suite for prose-only changes. Run `git diff --cached --check`, verify affected links and anchors, and check examples against current behavior. Report the suite as skipped for documentation only. All review, gate and approval requirements still apply.
+- **All other changes:** This includes mixed changes and edits to executable inputs even in Markdown. Run targeted tests while iterating. The full suite must pass once on the exact final staged change before task mode commits or merges, before review mode reports clear to commit, and before any merge with findings logged.
 - A **round** is a completed review that ends in REVISE because of fresh findings from eligible reviewers. A REJECT never counts toward merging with findings logged: discard and re-plan. A gate that pauses or returns REVISE for missing or stale reviews, an unavailable reviewer, or unreconciled work is not a round: resolve the cause (or wait for capacity) instead.
 - Before each follow-up round, update the review brief with the previous findings, what changed since the last reviewed snapshot, and the narrowed scope; the reviewer still receives the full staged diff. Follow-up rounds only confirm the previous findings were fixed and look for blockers and majors in the changed lines. Log new minors and pre-existing issues instead of fixing them in the round. For harness code, a major is a defect that misgrades a bundled case.
 - After two rounds on the same change, stop and ask the user whether to merge with the remaining findings logged, or to redesign. Merging with findings logged is a Tier 2 action that needs the user's explicit approval, hook or not. Never lower the gate policy to get a PASS. Where `.council/enforce-commit-gate` is set, it requires a `COUNCIL_SKIP=1` commit, which the hook asks the user to approve. Record the open findings in the commit message and the backlog.
@@ -173,6 +175,16 @@ A run survives the current chair running low on quota or its session ending. Run
 
 **Low headroom or failure:** when the user reports it, or a run confirms quota, auth or startup failure:
 `... chair report --member <name> --reason low-headroom|quota|auth|startup [--minutes N]`
+
+**Hand off this session** (the user is working with you, your limit is close, and they want to continue in another CLI). This works with or without a run:
+1. Write the notes to a file under `.council/` (for example `.council/handoff-notes.md`): the goal, what is done, uncommitted work and who wrote it, failures with their evidence, decisions the user made, and the next step. The successor sees only this, so include what the chat knows and the repository does not. No secrets.
+2. After the user confirms the successor, run from the main checkout:
+   `... chair handoff --chairman CHAIR --to <successor> --notes <file> --user-confirmed [--next "<one line>"]`
+   Add `--dir <dir> --epoch N` to hand off a ledgered run instead (required while that run has live workers).
+3. On Windows this opens the successor's CLI interactively in a new window, in this checkout. It accepts the offer, becomes chair, and waits for the user. Elsewhere, or with `--no-launch`, it prints the first prompt for the user to paste.
+4. Tell the user which window to continue in, then **stop working in the checkout**. If the launch fails, the offer is withdrawn and you are still chair. If the window is closed before it accepts, run the printed `chair cancel` and retry commands.
+
+When you are the successor, follow the `handoff-e<N>.md` you were given before anything else.
 
 **Transfer** (the **user** owns the confirmation: ask before any transfer step; `--user-confirmed` records their yes, and a chair never passes it on its own).
 1. `... chair status --dir <dir>`: ranked successors, why the run must wait, and the next command.

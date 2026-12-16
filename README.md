@@ -87,6 +87,16 @@ For account totals, run GasGauge locally on port 4477. Swarm reads aggregate sev
 
 #### Model and effort per task
 
+| Static preset | Fast | Standard | Deep |
+|---|---|---|---|
+| Codex | GPT-6 Luna low | GPT-6.2 Astra medium | GPT-6.3 Astra high |
+| Antigravity | Gemini 4 Hydrogen low | Gemini 4 Hydrogen medium | Gemini 4 Neon high |
+| Claude Code | Sonnet low | Sonnet medium | Opus high |
+| Ollama | Qwen 3.5 9B | Qwen 2.5 Coder 14B | Qwen 3 Coder 30B |
+| OpenRouter | DeepSeek V4 Flash | Qwen 3 Coder Next | DeepSeek V4 Pro |
+
+These presets are a baseline for evaluation. Check `resources --discover` for local availability clues. Catalog entries alone establish neither qualification nor permission to spend. A tier model takes precedence over an agent-level model. To follow the agent default, set the tier's `model` to `null` in personal configuration.
+
 The chair chooses the settings for each task. `--tier` covers most work. To override its preset, pin a member and add `--model`, `--effort` or both:
 
 ```sh
@@ -117,7 +127,7 @@ Balanced Swarm routing can spend OpenRouter credits automatically. Set `delegate
 python scripts/council.py swarm dispatch --chairman codex --epoch 1 --member openrouter --dir .council/runs/export --task-id csv --brief .council/runs/export/csv.md
 ```
 
-The worker uses the native Windows binary from the per-user npm Codex install and defaults to `deepseek/deepseek-v4-pro`. Council and GasGauge read the `openrouter.key` field in `~/.openrouter/auth.json`. Set `OPENROUTER_KEY_PATH` to override the file or `OPENROUTER_API_KEY` to supply a key directly. Keep secrets out of the repository and Council configuration.
+The worker uses the native Windows binary from the per-user npm Codex install and uses `deepseek/deepseek-v4-pro` for deep or untiered work, `deepseek/deepseek-v4-flash` for fast and `qwen/qwen3-coder-next` for standard. Council and GasGauge read the `openrouter.key` field in `~/.openrouter/auth.json`. Set `OPENROUTER_KEY_PATH` to override the file or `OPENROUTER_API_KEY` to supply a key directly. Keep secrets out of the repository and Council configuration.
 
 Each invocation gets a temporary Codex home, ephemeral login storage, a restricted shell environment and a workspace permission profile with network access disabled. Before inference, Council checks that the sandbox refuses access to an outside canary and existing credential files. The runner refuses to proceed if the sandbox check fails. A local relay holds the provider key and accepts only the selected model's Responses requests with a one-run token. The worker sends the prompt, model context and tool results to OpenRouter. Use it only with code suitable for that provider.
 
@@ -201,6 +211,36 @@ Run the test suite with:
 python -m unittest discover -s tests -v
 ```
 
+## Resource inventory and discovery
+
+Run these commands from the Council checkout or use the installed runner path.
+
+```powershell
+python scripts/council.py resources
+python scripts/council.py resources --discover --agent gemini
+python scripts/council.py resources --discover --json
+```
+
+`resources` works offline. It shows the configured runtime, funding channel, supported Council roles and fast, standard and deep settings for each agent. Disabled agents remain visible. Council reads built-in defaults, then the configuration beside the executing skill, then `~/.council/council.config.json`. A model shown as `default` is left to the CLI. Extra arguments can override requests.
+
+To label a profile without changing assignments, merge an optional list of short capability tags into the agent or tier in your personal configuration. Tier tags replace agent tags. These are descriptive notes and confer no permissions, qualifications or routing preference.
+
+```json
+{
+  "members": {
+    "gemini": {
+      "tiers": {
+        "fast": {"inventory_tags": ["documentation", "test-fixtures"]}
+      }
+    }
+  }
+}
+```
+
+`--discover` queries enabled providers. Use `--agent` with `codex`, `gemini`, `claude`, `ollama` or `openrouter` to limit both output and requests. Subscription CLIs report catalog IDs, native effort options when available, observed defaults and shared quota windows. For Antigravity, match the exact model ID to its pool. A pool label alone never adds a model. Ollama lists installed tags. OpenRouter uses the public model catalog without a key. Text output limits OpenRouter to configured matches. JSON includes the full returned catalog and available prompt and completion list prices in USD per million tokens.
+
+The `council-resources/1` JSON separates requested `profiles` from per-agent `discovery` observations. Check each provider's status even when the command succeeds. An unavailable provider leaves other results usable. A listing does not guarantee access or price eligibility. Discovery submits no inference jobs and writes no Council state, reservations or routing settings. Provider CLIs can maintain their own logs and caches.
+
 ## Smart Routing, Tiers & Global Usage Ledger
 
 `council.config.json` defines semantic tiers (`fast`, `standard`, `deep`) mapped to each CLI's `--model` and reasoning `--effort` flags, while `delegates.ollama` configures local worker models, context size (`num_ctx`), and `keep_alive`.
@@ -250,7 +290,22 @@ the source files behind every row.
 
 ## Chair Failover (opt-in)
 
-A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Handoff remains manual and user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility. When the council skill runs a consult, task or review, it initializes this ledger right after creating the run folder and before dispatching anything.
+A run can record who chairs it, so another CLI can take over when the chair runs low on quota or its session ends. Every transfer is user-confirmed. Use `check` for provider quota and `chair status` for the run's successor and reviewer eligibility. When the council skill runs a consult, task or review, it initializes this ledger right after creating the run folder and before dispatching anything.
+
+### Continue this session in another CLI
+
+When your agent is about to hit its limit, tell it to hand off, for example "hand the chair to Claude". It writes the handoff notes and runs:
+
+```powershell
+python scripts/council.py chair handoff --chairman codex --to claude --notes .council/handoff-notes.md --user-confirmed
+```
+
+On Windows this opens the successor in a new, interactive terminal window in the same checkout. It reads the notes, accepts the chair and waits for you. No existing run is needed: the session is recorded as a new `<timestamp>-handoff` run. To hand off a run that already has a ledger, add `--dir <run> --epoch <N>`.
+
+- The chair moves only when the successor accepts. If its CLI does not start, the offer is withdrawn and the original chair keeps the run.
+- While an offer is pending, a second handoff is refused, so you never get two successors. If you close the window before it accepts, use the `chair cancel` and retry commands that `handoff` printed.
+- The new session does not inherit the old agent's identity, Git overrides, or API keys that would bill Claude, Codex or Gemini.
+- On macOS and Linux, or with `--no-launch`, it prints the first prompt for you to paste into the successor.
 
 ### Retired Pi chairs
 

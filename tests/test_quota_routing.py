@@ -78,6 +78,7 @@ class QuotaRoutingTest(unittest.TestCase):
         reading = snapshot(100)
         reading["buckets"][0].update(scope="group", models=["gemini-current"])
         reading["observed_model"] = "gemini-current"
+        self.config["members"]["gemini"]["tiers"]["standard"]["model"] = None  # the shipped tiers pin one
         profiles, _ = council._quota_profiles(self.config["members"]["gemini"], reading)
         self.assertEqual(profiles["standard"]["status"], "unknown")
         self.assertEqual(profiles["standard"]["observed_status"], "exhausted")
