@@ -1,0 +1,474 @@
+"""Command-line coverage for Council sessions, using a temporary repository and fixed clock."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import council  # noqa: E402
+import council_session  # noqa: E402
+from council_session import Session  # noqa: E402
+import council_session_cli as session_cli  # noqa: E402
+
+
+class SessionCliTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls._tmp.name).resolve()
+        cls.repo = cls.root / "repo"
+        cls.repo.mkdir()
+        git = ["git", "-C", str(cls.repo), "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run([*git, "init", "-q"], check=True, capture_output=True)
+        (cls.repo / "README.txt").write_text("initial\n", encoding="utf-8")
+        subprocess.run([*git, "add", "README.txt"], check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-qm", "initial"], check=True, capture_output=True)
+        cls.parser = argparse.ArgumentParser()
+        sub = cls.parser.add_subparsers(dest="command", required=True)
+        session_cli.add_command(sub)
+        cls.config = {"members": {
+            "a": {"enabled": True}, "b": {"enabled": True}, "c": {"enabled": True},
+            "disabled": {"enabled": False},
+        }}
+        cls.tick = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def setUp(self):
+        type(self).tick += 1
+        self.now = 1_700_000_000.0 + self.tick * 86400
+        self.clock = lambda: self.now
+        self.folder = None
+
+    def invoke(self, *argv, cwd=None, clock=None, config=None):
+        args = self.parser.parse_args(["session", *map(str, argv)])
+        out, err = io.StringIO(), io.StringIO()
+        run_config = self.config if config is None else config
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if cwd is not None:
+                with contextlib.chdir(cwd):
+                    code = session_cli.run(args, run_config, council, clock=clock or self.clock)
+            else:
+                code = session_cli.run(args, run_config, council, clock=clock or self.clock)
+        return code, out.getvalue(), err.getvalue()
+
+    def start(self, objective="ship the parser", *extra):
+        code, out, err = self.invoke("start", "--objective", objective, "--chairs", "a,b,c",
+                                     "--user-confirmed", *extra, cwd=self.repo)
+        self.assertEqual(code, 0, err)
+        self.folder = Path(out.strip())
+        return self.folder
+
+    def session(self):
+        return Session(council, self.folder, self.clock)
+
+    def running(self, objective="ship the parser", *extra):
+        self.start(objective, *extra)
+        session = self.session()
+        with session._txn() as state:
+            state.update(state="RUNNING", epoch=1)
+            state["lease"] = {"chair": "a", "key": f"{state['id']}:1", "started": True,
+                              "acknowledged": True, "since": self.now, "renewed_at": self.now}
+            state["journal"].append({"at": self.now, "epoch": 1, "event": "chair", "chair": "a",
+                                     "previous": None, "reason": "initial chair"})
+        return self.folder
+
+    def assert_refused(self, result, contains=None):
+        code, out, err = result
+        self.assertEqual(code, 2, (out, err))
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(len(err.splitlines()), 1, err)
+        if contains is not None:
+            self.assertIn(contains, err)
+        return err
+
+    def test_start_creates_timestamped_folder_and_requires_confirmation(self):
+        sessions = self.repo / ".council" / "sessions"
+        existing = list(sessions.glob("*")) if sessions.exists() else []
+        refused = self.assert_refused(
+            self.invoke("start", "--objective", "Ship the parser!", "--chairs", "a,b,c", cwd=self.repo),
+            "`session start` needs the user's confirmation: ask them, then pass --user-confirmed.")
+        self.assertEqual(refused, "`session start` needs the user's confirmation: ask them, then pass "
+                                  "--user-confirmed.\n")
+        self.assertEqual(list(sessions.glob("*")) if sessions.exists() else [], existing)
+
+        folder = self.start("Ship the parser!", "--constraint", "no deps", "--constraint", "keep API",
+                            "--soft-percent", "80")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.now))
+        self.assertEqual(folder, sessions / f"{stamp}-ship-the-parser")
+        state = self.session().read()
+        self.assertEqual((state["state"], state["objective"]), ("INITIALIZING", "Ship the parser!"))
+        self.assertEqual(state["constraints"], ["no deps", "keep API"])
+        self.assertEqual(state["mandate"]["chairs"], ["a", "b", "c"])
+        self.assertEqual(state["mandate"]["soft_percent"], 80)
+
+    def test_start_slug_is_bounded_lowercase_without_trailing_punctuation(self):
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.now))
+        folder = self.start("A" * 80)
+        self.assertEqual(folder.name, f"{stamp}-{'a' * 40}")
+        for objective in ("b" * 39 + "-tail", "c" * 39 + ".tail"):
+            with self.subTest(objective=objective):
+                folder = self.start(objective)
+                slug = folder.name[len(stamp) + 1:]
+                self.assertLessEqual(len(slug), 40)
+                self.assertEqual(slug, slug.lower())
+                self.assertFalse(slug.endswith(("-", ".")))
+
+    def test_start_refuses_unknown_or_disabled_chairs_and_lists_enabled_members(self):
+        sessions = self.repo / ".council" / "sessions"
+        existing = list(sessions.glob("*")) if sessions.exists() else []
+        for chairs, bad in (("a,zed", "zed"), ("a,disabled", "disabled")):
+            with self.subTest(chairs=chairs):
+                err = self.assert_refused(
+                    self.invoke("start", "--objective", "bad chairs", "--chairs", chairs,
+                                "--user-confirmed", cwd=self.repo),
+                    f"Unknown or disabled session chairs: {bad}.")
+                self.assertIn("Enabled members: a, b, c.", err)
+        self.assertEqual(list(sessions.glob("*")) if sessions.exists() else [], existing)
+
+    def test_soft_percent_must_be_above_zero_and_at_most_100(self):
+        sessions = self.repo / ".council" / "sessions"
+        existing = list(sessions.glob("*")) if sessions.exists() else []
+        for bad in ("0", "-1", "100.01", "101", "nan", "inf", "-inf"):
+            with self.subTest(soft_percent=bad):
+                self.assert_refused(
+                    self.invoke("start", "--objective", "bad percent", "--chairs", "a,b,c",
+                                f"--soft-percent={bad}", "--user-confirmed", cwd=self.repo),
+                    "Soft percent must be above 0 and at most 100.")
+        self.assertEqual(list(sessions.glob("*")) if sessions.exists() else [], existing)
+        for good in ("0.1", "100"):
+            with self.subTest(soft_percent=good):
+                self.start(f"valid percent {good}", "--soft-percent", good)
+                self.assertEqual(self.session().read()["mandate"]["soft_percent"], float(good))
+
+    def test_owner_confirmation_refusals_leave_state_unchanged(self):
+        folder = self.running()
+        before = self.session().read()
+        invocations = [
+            ("pause", "--dir", folder),
+            ("unpause", "--dir", folder),
+            ("cancel", "--dir", folder),
+            ("prefer", "--dir", folder, "b"),
+            ("retry", "--dir", folder, "b"),
+            ("grant", "--dir", folder, "--actions", "push", "--tasks", "t1", "--branch", "main"),
+            ("revoke", "--dir", folder, "missing"),
+        ]
+        for argv in invocations:
+            with self.subTest(argv=argv[0]):
+                self.assert_refused(self.invoke(*argv),
+                                    f"`session {argv[0]}` needs the user's confirmation: ask them, then pass "
+                                    "--user-confirmed.")
+        self.assertEqual(self.session().read(), before)
+
+    def test_owner_controls_and_grant_limits(self):
+        folder = self.running()
+        code, _, err = self.invoke("add-task", "--dir", folder, "--chairman", "a", "--epoch", "1",
+                                   "t1", "first", "--phase", "one")
+        self.assertEqual(code, 0, err)
+        with self.session()._txn() as state:
+            state["failures"]["b"] = 2
+            state["cooldowns"]["b"] = self.now + 100
+
+        for argv in (("pause", "--dir", folder), ("unpause", "--dir", folder),
+                     ("prefer", "--dir", folder, "b"), ("prefer", "--dir", folder, "none"),
+                     ("retry", "--dir", folder, "b")):
+            code, _, err = self.invoke(*argv, "--user-confirmed")
+            self.assertEqual(code, 0, err)
+        state = self.session().read()
+        self.assertFalse(state["paused"])
+        self.assertIsNone(state["override"])
+        self.assertNotIn("b", state["failures"])
+        self.assertNotIn("b", state["cooldowns"])
+
+        code, out, err = self.invoke("grant", "--dir", folder, "--actions", "push,merge", "--tasks", "t1",
+                                     "--branch", "main", "--expires-hours", "2", "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        grant_id = out.strip()
+        grant = self.session().read()["grants"][grant_id]
+        self.assertEqual(set(grant["actions"]), {"push", "merge"})
+        self.assertEqual(grant["tasks"], ["t1"])
+        self.assertEqual(grant["limits"], {"branch": "main"})
+        self.assertEqual(grant["expires"], self.now + 2 * 3600)
+
+        before = self.session().read()
+        self.assert_refused(self.invoke("grant", "--dir", folder, "--actions", "push", "--tasks", "t1",
+                                        "--user-confirmed"), "branch")
+        self.assert_refused(self.invoke("grant", "--dir", folder, "--actions", "push", "--tasks", "t1",
+                                        "--branch", "main", "--version", "1", "--user-confirmed"), "grant")
+        self.assertEqual(self.session().read(), before)
+
+        code, out, err = self.invoke("grant", "--dir", folder, "--actions", "release", "--tasks", "t1",
+                                     "--version", "1.2", "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["grants"][out.strip()]["limits"], {"version": "1.2"})
+        code, _, err = self.invoke("revoke", "--dir", folder, grant_id, "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.session().read()["grants"][grant_id]["revoked"])
+
+        code, _, err = self.invoke("cancel", "--dir", folder, "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["state"], "CANCELLED")
+
+    def test_chair_records_tasks_reconcile_and_complete(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        for argv in (("ack", *owner), ("renew", *owner)):
+            code, _, err = self.invoke(*argv)
+            self.assertEqual(code, 0, err)
+
+        code, _, err = self.invoke("checkpoint", *owner)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["checkpoint"]["notes"], "")
+        notes = folder / "notes.txt"
+        notes.write_text("resume at parser\n", encoding="utf-8")
+        code, _, err = self.invoke("checkpoint", *owner, "--notes", notes)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["checkpoint"]["notes"], "resume at parser\n")
+
+        for kind in ("decisions", "questions", "tests"):
+            code, _, err = self.invoke("record", *owner, kind, f"entry {kind}")
+            self.assertEqual(code, 0, err)
+        self.assert_refused(self.invoke("record", *owner, "unknown", "x"), "Unknown record")
+
+        code, _, err = self.invoke("add-task", *owner, "t1", "first task", "--phase", "one")
+        self.assertEqual(code, 0, err)
+        code, _, err = self.invoke("add-task", *owner, "t2", "second task", "--needs", "t1")
+        self.assertEqual(code, 0, err)
+        self.assert_refused(self.invoke("finish-task", *owner, "t2", "too soon"), "waits")
+        for task in ("t1", "t2"):
+            code, _, err = self.invoke("finish-task", *owner, task, "done")
+            self.assertEqual(code, 0, err)
+
+        session = self.session()
+        with session._txn() as state:
+            state["assignments"]["as1"] = {"task": "t1", "member": "b", "process": "p", "epoch": 1,
+                                            "since": self.now, "status": "interrupted", "result": None}
+        code, _, err = self.invoke("reconcile", *owner, "as1", "checked worktree")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["assignments"]["as1"]["status"], "closed")
+
+        code, _, err = self.invoke("add-task", *owner, "t3", "unfinished")
+        self.assertEqual(code, 0, err)
+        self.assert_refused(self.invoke("complete", *owner), "Unfinished tasks")
+        code, _, err = self.invoke("finish-task", *owner, "t3", "done")
+        self.assertEqual(code, 0, err)
+        code, _, err = self.invoke("complete", *owner)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["state"], "COMPLETED")
+
+    def test_requests_grants_use_withdraw_and_engine_refusals(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        code, _, err = self.invoke("add-task", *owner, "t1", "first")
+        self.assertEqual(code, 0, err)
+        commit = "1" * 40
+
+        code, out, err = self.invoke("request", *owner, "t1", "push", "--commit", commit,
+                                     "--branch", "feature/x", "--gate-passed")
+        self.assertEqual(code, 0, err)
+        queued_id, queued_status = out.split()
+        self.assertEqual(queued_status, "queued")
+        self.assert_refused(self.invoke("request", *owner, "t1", "push", "--commit", commit,
+                                        "--branch", "feature/x"), "passing gate")
+        self.assert_refused(self.invoke("request", *owner, "t1", "push", "--commit", "HEAD",
+                                        "--branch", "feature/x", "--gate-passed"), "full commit")
+        self.assert_refused(self.invoke("request", *owner, "t1", "push", "--commit", commit,
+                                        "--gate-passed"), "commit and limit")
+        self.assert_refused(self.invoke("request", *owner, "t1", "push", "--commit", commit,
+                                        "--branch", "feature/x", "--version", "1", "--gate-passed"), "limit")
+
+        code, _, err = self.invoke("grant", "--dir", folder, "--actions", "push", "--tasks", "t1",
+                                   "--branch", "feature/x", "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["actions"][0]["status"], "approved")
+        code, _, err = self.invoke("use-action", *owner, queued_id, "--commit", commit)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.session().read()["actions"][0]["status"], "used")
+        self.assert_refused(self.invoke("use-action", *owner, queued_id, "--commit", commit), "No unused")
+
+        code, out, err = self.invoke("request", *owner, "t1", "push", "--commit", commit,
+                                     "--branch", "feature/x", "--gate-passed")
+        self.assertEqual(code, 0, err)
+        approved_id, approved_status = out.split()
+        self.assertEqual(approved_status, "approved")
+        self.assertNotEqual(approved_id, queued_id)
+
+        code, out, err = self.invoke("request", *owner, "t1", "release", "--commit", commit,
+                                     "--version", "1.0", "--gate-passed")
+        self.assertEqual(code, 0, err)
+        release_id, release_status = out.split()
+        self.assertEqual(release_status, "queued")
+        code, _, err = self.invoke("withdraw-action", *owner, release_id)
+        self.assertEqual(code, 0, err)
+        state = self.session().read()
+        self.assertEqual(next(row for row in state["actions"] if row["id"] == release_id)["status"],
+                         "withdrawn")
+
+    def test_invalid_amounts_and_durations_are_refused(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        code, _, err = self.invoke("add-task", *owner, "t1", "first")
+        self.assertEqual(code, 0, err)
+        for bad in ("nan", "inf", "-inf", "0", "-1"):
+            with self.subTest(amount=bad):
+                self.assert_refused(self.invoke("grant", "--dir", folder, "--actions", "spend",
+                                                "--tasks", "t1", f"--amount={bad}", "--user-confirmed"))
+                self.assert_refused(self.invoke("request", *owner, "t1", "spend", f"--amount={bad}",
+                                                "--gate-passed"))
+            with self.subTest(hours=bad):
+                self.assert_refused(self.invoke("grant", "--dir", folder, "--actions", "push",
+                                                "--tasks", "t1", "--branch", "main", f"--expires-hours={bad}",
+                                                "--user-confirmed"), "finite positive")
+        self.assertEqual(self.session().read()["grants"], {})
+        self.assertEqual(self.session().read()["actions"], [])
+
+    def test_unknown_ids_refuse_cleanly(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        commands = [
+            ("finish-task", *owner, "missing", "done"),
+            ("reconcile", *owner, "missing", "note"),
+            ("request", *owner, "missing", "spend", "--amount", "1", "--gate-passed"),
+            ("use-action", *owner, "missing"),
+            ("withdraw-action", *owner, "missing"),
+            ("revoke", "--dir", folder, "missing", "--user-confirmed"),
+            ("prefer", "--dir", folder, "missing", "--user-confirmed"),
+            ("add-task", *owner, "t1", "first", "--needs", "missing"),
+        ]
+        for argv in commands:
+            with self.subTest(command=argv[0]):
+                self.assert_refused(self.invoke(*argv))
+        self.assert_refused(self.invoke("status", "--dir", self.root / "missing"), "Cannot read session")
+
+    def test_every_chair_command_refuses_a_stale_epoch(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        code, _, err = self.invoke("add-task", *owner, "t1", "first")
+        self.assertEqual(code, 0, err)
+        stale = ("--dir", folder, "--chairman", "a", "--epoch", "2")
+        commands = [
+            ("ack", *stale), ("renew", *stale), ("checkpoint", *stale),
+            ("record", *stale, "decisions", "x"), ("add-task", *stale, "t2", "second"),
+            ("finish-task", *stale, "t1", "done"), ("reconcile", *stale, "missing", "note"),
+            ("request", *stale, "t1", "spend", "--amount", "1", "--gate-passed"),
+            ("use-action", *stale, "missing"), ("withdraw-action", *stale, "missing"), ("complete", *stale),
+        ]
+        for argv in commands:
+            with self.subTest(command=argv[0]):
+                self.assert_refused(self.invoke(*argv), "does not hold the chair")
+
+    def test_status_plain_text_and_json_in_every_state(self):
+        folder = self.running("status details")
+        session = self.session()
+        with session._txn() as state:
+            state.update(state="BLOCKED", blocked={"kind": "approval", "reason": "owner decision needed"},
+                         recovers_at=self.now + 1900)
+            state["resources"] = {
+                "a": {"name": "a", "eligible": False, "kind": "quota", "used": 93.5,
+                      "confidence": "estimated", "reason": "pool at 93.5%"},
+                "b": {"name": "b", "eligible": True, "kind": "", "used": None,
+                      "confidence": "unknown", "reason": ""},
+            }
+            state["tasks"] = {
+                "t1": {"title": "write", "phase": "one", "needs": [], "status": "open", "result": None},
+                "t2": {"title": "test", "phase": "one", "needs": [], "status": "done", "result": "ok"},
+            }
+            state["actions"] = [{"id": "act1", "task": "t1", "action": "push", "commit": "1" * 40,
+                                 "details": {"branch": "feature/x"}, "status": "queued", "grant": None}]
+            state["journal"] = [{"at": self.now + i, "event": "succession", "epoch": i,
+                                 "reason": f"reason {i}"} for i in range(6)]
+
+        code, out, err = self.invoke("status", "--dir", folder)
+        self.assertEqual(code, 0, err)
+        expected_recovery = time.strftime("%Y-%m-%d %H:%M:%S %Z",
+                                          time.localtime(self.now + 1900))
+        for text in ("state: BLOCKED", "chair: a", "epoch: 1", "blocked: approval: owner decision needed",
+                     f"expected recovery: {expected_recovery}", "a: quota 93.5%", "confidence estimated",
+                     "reason pool at 93.5%", "b: quota unknown", "confidence unknown", "reason eligible",
+                     "open: t1: write", "done: t2: test", "queued actions:", "session grant", "--actions push",
+                     "--tasks t1", "--branch feature/x", "--user-confirmed", "last five succession events:",
+                     "reason 1", "reason 5"):
+            self.assertIn(text, out)
+        self.assertNotIn("reason 0", out)
+
+        code, out, err = self.invoke("status", "--dir", folder, "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "BLOCKED")
+
+        for state_name in council_session.STATES:
+            with self.subTest(state=state_name):
+                with session._txn() as state:
+                    state["state"] = state_name
+                code, out, err = self.invoke("status", "--dir", folder)
+                self.assertEqual(code, 0, err)
+                self.assertIn(f"state: {state_name}", out)
+
+    def test_status_lists_grants_with_usage_expiry_and_state(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        code, _, err = self.invoke("add-task", *owner, "t1", "first")
+        self.assertEqual(code, 0, err)
+
+        code, out, err = self.invoke("grant", "--dir", folder, "--actions", "spend", "--tasks", "t1",
+                                     "--amount", "2.5", "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        spend_grant = out.strip()
+        code, out, err = self.invoke("request", *owner, "t1", "spend", "--amount", "1.25",
+                                     "--gate-passed")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.split()[1], "approved")
+
+        started = self.now
+        code, out, err = self.invoke("grant", "--dir", folder, "--actions", "push", "--tasks", "t1",
+                                     "--branch", "feature/expired", "--expires-hours", "1",
+                                     "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        expired_grant = out.strip()
+        self.now = started + 7200
+
+        code, out, err = self.invoke("grant", "--dir", folder, "--actions", "release", "--tasks", "t1",
+                                     "--version", "1.0", "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        revoked_grant = out.strip()
+        code, _, err = self.invoke("revoke", "--dir", folder, revoked_grant, "--user-confirmed")
+        self.assertEqual(code, 0, err)
+
+        code, out, err = self.invoke("status", "--dir", folder)
+        self.assertEqual(code, 0, err)
+        expiry = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(started + 3600))
+        for text in (
+            "grants:",
+            f"{spend_grant}: active; actions spend; tasks t1; limits amount=$2.5; "
+            "spent $1.25; expires none",
+            f"{expired_grant}: expired; actions push; tasks t1; limits branch=feature/expired; "
+            f"spent $0.00; expires {expiry}",
+            f"{revoked_grant}: revoked; actions release; tasks t1; limits version=1.0; "
+            "spent $0.00; expires none",
+        ):
+            self.assertIn(text, out)
+
+    def test_start_refuses_a_linked_worktree(self):
+        worktree = self.root / f"linked-{self.tick}"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "--detach", "-q", str(worktree), "HEAD"],
+                       check=True, capture_output=True)
+        try:
+            self.assert_refused(self.invoke("start", "--objective", "linked", "--chairs", "a,b,c",
+                                            "--user-confirmed", cwd=worktree), "linked worktree")
+            self.assertFalse((worktree / ".council" / "sessions").exists())
+        finally:
+            subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(worktree)],
+                           check=False, capture_output=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
