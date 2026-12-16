@@ -49,6 +49,8 @@ def add_command(sub, tiers, workers):
             p.add_argument("--workers-stopped", action="store_true")
         elif action == "review":
             p.add_argument("--member", choices=workers)
+            p.add_argument("--ignore-quota", action="store_true",
+                           help="skip Council quota preflight and let the provider enforce its limits")
         else:
             p.add_argument("--fingerprint", required=True, help="Reviewed staged fingerprint")
             if action == "return":
@@ -137,7 +139,7 @@ def settings_error(args):
     return None
 
 
-def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=None):
+def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=None, ignore_quota=False):
     members, delegates, _ = core._roster(chair, config, True)
     workers = []
     for row in members + delegates:
@@ -169,9 +171,9 @@ def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=No
             reason = row["status"]
         elif row["usage"]["cooldown_remaining_s"]:
             reason = "cooldown"
-        elif status == "exhausted":
+        elif not ignore_quota and status == "exhausted":
             reason = status
-        elif peak is not None and (peak >= 95 or (peak >= 90 and tier != "deep")):
+        elif not ignore_quota and peak is not None and (peak >= 95 or (peak >= 90 and tier != "deep")):
             reason = "reserve subscription capacity"
         else:
             try:
@@ -466,7 +468,8 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
     excluded = set(task["authors"]) | {args.chairman}
     if ledger:
         excluded.update(core.barred_reviewers(ledger))
-    workers = capacity(core, config, args.chairman, "standard")
+    ignore_quota = getattr(args, "ignore_quota", False)
+    workers = capacity(core, config, args.chairman, "standard", ignore_quota=ignore_quota)
     candidates = [w for w in workers if w["name"] in core.CLOUD_MEMBERS and w["name"] not in excluded]
     if ledger and ledger["policy"]["reviewers"] and not requested:
         candidates = [w for w in candidates if w["name"] in ledger["policy"]["reviewers"]]
@@ -476,7 +479,9 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
         core._write_utf8_atomic(brief, "Check acceptance criteria and blocking defects.\n" + task["brief"])
         options = core.build_parser().parse_args([
             "review", "--member", name, "--workspace", str(wt), "--brief", str(brief),
-            "--chairman", args.chairman, *(["--epoch", str(args.epoch)] if ledger else [])])
+            "--chairman", args.chairman,
+            *(["--ignore-quota"] if ignore_quota else []),
+            *(["--epoch", str(args.epoch)] if ledger else [])])
         if core.cmd_run(options, config, kind="review"):
             raise ValueError("Review failed. Retry swarm review.")
         current(core, folder, args, ledger)
