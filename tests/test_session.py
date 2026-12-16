@@ -741,6 +741,43 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(SessionError):
             self.session.acknowledge("b", old)
 
+    def test_agent_whose_status_always_fails_does_not_stop_the_others(self):
+        for error in (TimeoutError("offline"), PermissionError()):
+            def status(error=error):
+                raise error
+            self.agents["b"].status = status
+            self.step()
+        self.running_chair("a")
+        self.exhaust("a")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+
+    def test_reported_error_without_a_message_is_still_an_error(self):
+        self.running_chair("a")
+        self.agents["b"].status = lambda: {"error": PermissionError()}
+        self.exhaust("a")
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        self.assertEqual(self.session.read()["resources"]["b"]["reason"], "PermissionError")
+
+    def test_slow_status_before_a_start_costs_the_successor_nothing(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        self.to_stage("RESTORE")
+        real, slow = self.agents["c"].status, [1801, 1801]
+
+        def status():
+            if (self.session.read()["transition"] or {}).get("stage") == "RESTORE" and slow:
+                self.world.now += slow.pop()
+            return real()
+        self.agents["c"].status = status
+        s = self.until("RUNNING")
+        self.assertEqual((slow, s["lease"]["chair"], s["failures"], self.agents["b"].starts), ([], "b", {}, 1))
+
+    def test_long_pool_names_stay_separate(self):
+        self.running_chair("a")
+        self.agents["a"].status = lambda: {"pools": [{"id": "p" * 500 + "a", "used": 100}]}
+        self.agents["b"].status = lambda: {"pools": [{"id": "p" * 500 + "b", "used": 10}]}
+        self.assertEqual(self.next_chair()["lease"]["chair"], "b")
+
     def test_odd_errors_and_numbers_from_one_agent_do_not_stop_a_succession(self):
         self.running_chair("a")
         self.world.running.clear()

@@ -77,10 +77,12 @@ def _reading(raw) -> dict:
     for pool in raw["pools"] if isinstance(raw.get("pools"), (list, tuple)) else ():
         if isinstance(pool, dict) and isinstance(pool.get("id"), str):
             used, resets, trust = pool.get("used"), pool.get("resets_at"), pool.get("confidence", "measured")
-            pools.append({"id": _plain(pool["id"]), "used": used if _finite(used) else None,
+            pools.append({"id": pool["id"], "used": used if _finite(used) else None,
                           "resets_at": resets if _finite(resets) else None,
                           "confidence": trust if _finite(used) and trust in tuple(CONFIDENCE) else "unknown"})
-    return {"auth": raw.get("auth"), "error": _plain(raw["error"]) if raw.get("error") else None, "pools": pools}
+    error = raw.get("error")
+    return {"auth": raw.get("auth"), "pools": pools,  # an exception without a message is still an error
+            "error": (_plain(error).strip() or type(error).__name__) if error else None}
 
 
 def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
@@ -115,7 +117,7 @@ def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
             row.update(kind="auth", reason="login expired")
         elif spent:
             resets = [p.get("resets_at") for p in spent]
-            row.update(kind="quota", reason=f"{', '.join(p['id'] for p in spent)} at {row['used']}%",
+            row.update(kind="quota", reason=_plain(f"{', '.join(p['id'] for p in spent)} at {row['used']}%"),
                        recovers_at=None if None in resets else max(resets))
         elif session["failures"].get(name, 0) >= FAILURES:
             row.update(kind="failing", reason=f"failed {session['failures'][name]} times in a row as chair")
@@ -500,7 +502,7 @@ class Session:
             try:
                 readings[name] = _reading(agent.status())  # one agent's bad report must not stop the others
             except Exception as exc:
-                readings[name] = {"error": f"status failed: {type(exc).__name__}"}
+                readings[name] = _reading({"error": f"status failed: {type(exc).__name__}"})
         with self._txn() as s:
             s["resources"] = rows = assess(s, readings, self.clock())
         return rows
@@ -660,22 +662,19 @@ class Session:
                     self._note(s, "blocked", **s["blocked"])
             return
         if not lease["started"]:
-            if self._expired(seen):  # the runtime was down, or the old chair took long to stop: not this one's fault
-                with self._step(seen) as s:
-                    if s:
-                        s["blocked"] = None
-                        self._note(s, "lease ended before the chair started", chair=chair)
-                        self._retire(s)
-                        self._stage(s, "SELECT", target=None)
-                return
             row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate"}
-            if not row["eligible"]:  # stopping the last chair can take long enough for this to change
-                with self._step(seen) as s:
-                    if s:
-                        self._note(s, "successor no longer eligible", chair=chair, reason=row["reason"])
-                        self._retire(s)
-                        self._stage(s, "SELECT", target=None)
-                return
+            with self._step(seen) as s:
+                if not s:
+                    return
+                # Stopping the last chair, or reading every quota, can take long enough for either to change. A lease
+                # that ended this way, or while the runtime was down, is not the successor's fault.
+                reason = "its lease ended before it started" if self._expired(s) else row["reason"]
+                if reason or not row["eligible"]:
+                    s["blocked"] = None
+                    self._note(s, "successor not started", chair=chair, reason=reason)
+                    self._retire(s)
+                    self._stage(s, "SELECT", target=None)
+                    return
             try:
                 agents[chair].start(self.brief(), lease["key"])
             except Exception as exc:
