@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import re
 import time
@@ -44,9 +43,7 @@ class SessionError(RuntimeError):
 def _names(values, what: str) -> list[str]:
     """A plain string here would silently become a list of its letters, and 1 would collide with "1" in JSON."""
     values = [] if isinstance(values, str) else list(values)
-    # Text that is not valid Unicode can change when it is stored, and then match another name.
-    if not values or not all(isinstance(v, str) and v.strip() and v == v.encode("utf-8", "ignore").decode()
-                             for v in values):
+    if not values or not all(isinstance(v, str) and v.strip() for v in values):
         raise SessionError(f"{what} must be a list of non-empty names.")
     return values
 
@@ -63,7 +60,13 @@ def _micros(amount) -> int:
 
 
 def _finite(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A usable percentage or time. Comparing, unlike math.isfinite, also works for an integer of any size."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e15
+
+
+def _plain(value) -> str:
+    """Text from outside, safe to store and to show."""
+    return str(value)[:500].encode("utf-8", "replace").decode("utf-8")
 
 
 def _reading(raw) -> dict:
@@ -74,16 +77,15 @@ def _reading(raw) -> dict:
     for pool in raw["pools"] if isinstance(raw.get("pools"), (list, tuple)) else ():
         if isinstance(pool, dict) and isinstance(pool.get("id"), str):
             used, resets, trust = pool.get("used"), pool.get("resets_at"), pool.get("confidence", "measured")
-            pools.append({"id": pool["id"], "used": used if _finite(used) else None,
+            pools.append({"id": _plain(pool["id"]), "used": used if _finite(used) else None,
                           "resets_at": resets if _finite(resets) else None,
                           "confidence": trust if _finite(used) and trust in tuple(CONFIDENCE) else "unknown"})
-    return {"auth": raw.get("auth"), "error": raw.get("error"), "pools": pools}
+    return {"auth": raw.get("auth"), "error": _plain(raw["error"]) if raw.get("error") else None, "pools": pools}
 
 
 def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
     """Eligibility of each mandated chair. Members that share a pool share its worst reading."""
     pools: dict[str, dict] = {}
-    readings = {name: _reading(raw) for name, raw in readings.items()}
     for reading in readings.values():
         for pool in reading["pools"]:
             if pool.get("resets_at") and pool["resets_at"] <= now:
@@ -177,9 +179,16 @@ class Session:
         return data
 
     def _save(self, s: dict) -> None:
+        # Text that changes when stored could come back as another task's or branch's name, and take its grant.
+        try:
+            data = json.dumps(s, indent=1, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if json.loads(data) != s:
+                raise ValueError("it would read back differently")
+        except (TypeError, ValueError) as exc:
+            raise SessionError(f"This cannot be stored exactly: {exc}") from exc
         tmp = self.path.with_name(f".session.{os.getpid()}.tmp")
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            json.dump(s, fh, indent=1)
+        with open(tmp, "wb") as fh:
+            fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())  # a session must survive a reboot, not only a crash
         self.core._replace_file(tmp, self.path)
@@ -342,7 +351,7 @@ class Session:
             tasks = _names(tasks, "Tasks")
         if "amount" in limits:
             _micros(limits["amount"])
-        if expires is not None and not (isinstance(expires, (int, float)) and math.isfinite(expires)):
+        if expires is not None and not _finite(expires):
             raise SessionError("An expiry must be a time.")
         with self._txn() as s:
             covered = sorted({*tasks, *(t for t, i in s["tasks"].items() if phase and i["phase"] == phase)})
@@ -489,7 +498,7 @@ class Session:
         readings = {}
         for name, agent in agents.items():
             try:
-                readings[name] = agent.status()
+                readings[name] = _reading(agent.status())  # one agent's bad report must not stop the others
             except Exception as exc:
                 readings[name] = {"error": f"status failed: {type(exc).__name__}"}
         with self._txn() as s:
@@ -651,6 +660,14 @@ class Session:
                     self._note(s, "blocked", **s["blocked"])
             return
         if not lease["started"]:
+            if self._expired(seen):  # the runtime was down, or the old chair took long to stop: not this one's fault
+                with self._step(seen) as s:
+                    if s:
+                        s["blocked"] = None
+                        self._note(s, "lease ended before the chair started", chair=chair)
+                        self._retire(s)
+                        self._stage(s, "SELECT", target=None)
+                return
             row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate"}
             if not row["eligible"]:  # stopping the last chair can take long enough for this to change
                 with self._step(seen) as s:
@@ -671,6 +688,8 @@ class Session:
             if not s:
                 return  # paused: the same key finds the same process later. Cancelled: its record is retiring
             s["blocked"] = None
+            if not failure and self._expired(s):
+                failure = "lease ended before it was ready"
             if failure:
                 self._failed(s, chair, failure)
                 self._retire(s)

@@ -59,6 +59,9 @@ class Admission(unittest.TestCase):
     def test_floor_counts_charges_the_balance_may_not_show_yet(self):
         with self.assertRaisesRegex(money.BudgetError, "run and a task"):
             money.Budget(council, self.folder, None).reserve("key", self.body)
+        for task in (("one",), chr(0xD83D) + chr(0xDE00), " "):
+            with self.subTest(task=repr(task)), self.assertRaisesRegex(money.BudgetError, "run and a task"):
+                money.Budget(council, self.folder, task).reserve("key", self.body)
         self.balance.return_value = 5_200_000
         with patch.object(money, "estimate", return_value=120_000):
             self.bank.settle(self.bank.reserve("key", self.body), .12)

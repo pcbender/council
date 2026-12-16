@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
-from council_session import Session, SessionError, assess  # noqa: E402
+from council_session import Session, SessionError  # noqa: E402
 
 HOUR = 3600
 
@@ -609,7 +609,9 @@ class SessionTest(unittest.TestCase):
         for first, second in (("a", "b"), ("b", "a")):
             readings = {first: {"pools": [{"id": "p", "used": float("nan"), "resets_at": None}]},
                         second: {"pools": [{"id": "p", "used": 100, "resets_at": None}]}}
-            rows = assess(self.session.read(), readings, self.world.now)
+            for name, reading in readings.items():
+                self.agents[name].status = lambda reading=reading: reading
+            rows = self.session._observe(self.agents)
             self.assertFalse(rows["a"]["eligible"] or rows["b"]["eligible"])
 
     def test_dead_worker_does_not_hold_off_a_needed_approval(self):
@@ -691,10 +693,64 @@ class SessionTest(unittest.TestCase):
         self.ask(chair, epoch, "t1", branch="x")
         self.assertEqual(self.until("BLOCKED", seconds=60)["blocked"]["kind"], "approval")
 
-    def test_text_that_changes_when_stored_is_refused(self):
+    def test_text_that_changes_when_stored_is_refused_everywhere(self):
         chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1", phase="p")
+        halves, whole = chr(0xD83D) + chr(0xDE00), chr(0x1F600)
+        before = self.session.read()
+        for attempt in (lambda: self.session.add_task(chair, epoch, halves, "x"),
+                        lambda: self.session.add_task(chair, epoch, "t2", "x", phase=halves),
+                        lambda: self.session.grant(["push"], tasks=["t1"], limits={"branch": halves}),
+                        lambda: self.session.grant(["release"], tasks=["t1"], limits={"version": halves}),
+                        lambda: self.session.grant(["push"], tasks=["t1"], limits={"branch": ("x",)}),
+                        lambda: self.ask(chair, epoch, "t1", branch=halves)):
+            with self.assertRaisesRegex(SessionError, "stored exactly"):
+                attempt()
+        self.assertEqual(self.session.read(), before)
+        self.session.add_task(chair, epoch, whole, "a real character is fine")
+
+    def test_lease_that_ended_before_the_start_was_recorded_is_not_revived(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        old = self.to_stage("RESTORE")["epoch"]
+        while any(p["status"] == "retiring" for p in self.session.read()["processes"]):
+            self.step()
+        key = self.session.read()["lease"]["key"]
+        real, self.session._step = self.session._step, None  # the runtime dies right after the process started
+        with self.assertRaises(TypeError):
+            self.session.tick(self.agents)
+        self.session._step = real
+        self.assertIn(key, self.world.running)
+        self.session.acknowledge("b", old)
+        self.world.now += 1801
+        self.session.tick(self.agents)
         with self.assertRaises(SessionError):
-            self.session.add_task(chair, epoch, chr(0xD83D) + chr(0xDE00), "two halves of one character")
+            self.session.record("b", old, "decisions", "still here")
+        self.assertGreater(self.until("RUNNING")["epoch"], old)
+
+    def test_start_that_outlasts_the_lease_gives_no_authority(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        old, real = self.to_stage("RESTORE")["epoch"], self.agents["b"].start
+
+        def slow(brief, key):
+            real(brief, key)
+            self.world.now += 1801
+        self.agents["b"].start = slow
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        with self.assertRaises(SessionError):
+            self.session.acknowledge("b", old)
+
+    def test_odd_errors_and_numbers_from_one_agent_do_not_stop_a_succession(self):
+        self.running_chair("a")
+        self.world.running.clear()
+        for bad in ({"error": TimeoutError("offline")}, {"error": chr(0xD83D)},
+                    {"pools": [{"id": chr(0xD83D), "used": 10 ** 400, "resets_at": 10 ** 400}]}):
+            self.agents["b"].status = lambda bad=bad: bad
+            with self.subTest(bad=str(bad)[:40]):
+                self.step()
+                self.assertIn("b", self.session.read()["resources"])
+        self.assertEqual(self.until("RUNNING")["lease"]["chair"], "c")
 
 
 if __name__ == "__main__":

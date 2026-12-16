@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import math
+import re
 import sys
 import time
 import uuid
@@ -97,8 +98,9 @@ class Budget:
                     "warning": sum(values.values()) * 4 >= LIMITS[k] * 3} for k, values in totals.items()}
 
     def reserve(self, key, body):
-        if not self.run or not self.task:
-            raise BudgetError("A paid request needs a run and a task.")
+        # An ID that changes when stored would never match its own earlier charges.
+        if not self.run or not isinstance(self.task, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", self.task):
+            raise BudgetError("A paid request needs a run and a task ID as Swarm creates it.")
         cost = estimate(body)
         with self._lock():
             entries = self._read()
