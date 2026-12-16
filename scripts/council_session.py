@@ -77,11 +77,12 @@ def _reading(raw) -> dict:
     for pool in raw["pools"] if isinstance(raw.get("pools"), (list, tuple)) else ():
         if isinstance(pool, dict) and isinstance(pool.get("id"), str):
             used, resets, trust = pool.get("used"), pool.get("resets_at"), pool.get("confidence", "measured")
-            pools.append({"id": pool["id"], "used": used if _finite(used) else None,
+            pid = pool["id"].encode("utf-8", "replace").decode("utf-8")
+            pools.append({"id": pid, "used": used if _finite(used) else None,
                           "resets_at": resets if _finite(resets) else None,
                           "confidence": trust if _finite(used) and trust in tuple(CONFIDENCE) else "unknown"})
     error = raw.get("error")
-    return {"auth": raw.get("auth"), "pools": pools,  # an exception without a message is still an error
+    return {"auth": "expired" if raw.get("auth") == "expired" else None, "pools": pools,
             "error": (_plain(error).strip() or type(error).__name__) if error else None}
 
 
@@ -167,7 +168,7 @@ class Session:
                         "tests": [], "tasks": {}, "assignments": {}, "actions": [], "grants": {}, "reviewers": [],
                         "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
                         "epoch": 0, "lease": None, "transition": None, "checkpoint": None, "processes": [],
-                        "cooldowns": {}, "failures": {}, "strikes": 0, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
+                        "cooldowns": {}, "failures": {}, "strikes": 0, "readings": {}, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
                         "blocked": None, "journal": []})
         return self
 
@@ -505,14 +506,17 @@ class Session:
             except Exception as exc:
                 readings[name] = _reading({"error": f"status failed: {type(exc).__name__}"})
         with self._txn() as s:
-            rows = assess(s, readings, self.clock())
             if only is None:
-                s["resources"] = rows
+                merged = readings
             else:
-                s["resources"] = dict(s["resources"])
-                if only in rows:
-                    s["resources"][only] = rows[only]
-            return s["resources"]
+                merged = dict(s.get("readings") or {})
+                if only in readings:
+                    merged[only] = readings[only]
+                else:
+                    merged.pop(only, None)
+            s["readings"] = merged
+            s["resources"] = rows = assess(s, merged, self.clock())
+            return rows
 
     @contextlib.contextmanager
     def _step(self, seen: dict):

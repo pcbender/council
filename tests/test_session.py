@@ -822,6 +822,17 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(s["lease"]["chair"], "b")
         self.assertNotIn("b", s["failures"])
 
+    def test_successor_reporting_already_exhausted_shared_pool_in_restore_does_not_start(self):
+        self.running_chair("a")
+        self.agents["c"].status = lambda: {"pools": [{"id": "c", "used": 100, "resets_at": self.world.now + 3600}]}
+        self.agents["b"].status = lambda: {"pools": [{"id": "b", "used": 10}]}
+        self.exhaust("a")
+        self.to_stage("RESTORE")
+        self.agents["b"].status = lambda: {"pools": [{"id": "c", "used": 10}]}
+        s = self.until("HIBERNATING")
+        self.assertEqual(self.agents["b"].starts, 0)
+        self.assertEqual(s["state"], "HIBERNATING")
+
 
 if __name__ == "__main__":
     unittest.main()
