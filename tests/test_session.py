@@ -789,6 +789,39 @@ class SessionTest(unittest.TestCase):
                 self.assertIn("b", self.session.read()["resources"])
         self.assertEqual(self.until("RUNNING")["lease"]["chair"], "c")
 
+    def test_permanently_slow_unrelated_adapter_does_not_block_restore(self):
+        self.running_chair("a")
+        self.exhaust("a")
+
+        def slow_fail():
+            self.world.now += 1801
+            raise TimeoutError("always slow")
+
+        self.agents["c"].status = slow_fail
+        s = self.until("RUNNING")
+        self.assertEqual(s["lease"]["chair"], "b")
+        self.assertNotIn("b", s["failures"])
+
+    def test_lease_expiry_during_pre_start_save_charges_no_failure(self):
+        self.running_chair("a")
+        self.exhaust("a")
+        real_save, seen_saves = self.session._save, [0]
+
+        def slow_save(state):
+            real_save(state)
+            if ((state.get("transition") or {}).get("stage") == "RESTORE"
+                    and state.get("lease") and not state["lease"]["started"]
+                    and not any(p["status"] == "retiring" for p in state["processes"])):
+                seen_saves[0] += 1
+                if seen_saves[0] == 2:
+                    self.world.now += 1801
+
+        self.session._save = slow_save
+        s = self.until("RUNNING")
+        self.assertGreaterEqual(seen_saves[0], 2)
+        self.assertEqual(s["lease"]["chair"], "b")
+        self.assertNotIn("b", s["failures"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -496,16 +496,23 @@ class Session:
                         if row["key"] == p["key"]:
                             row["status"] = "stopped"
 
-    def _observe(self, agents: dict) -> dict[str, dict]:
+    def _observe(self, agents: dict, only: str | None = None) -> dict[str, dict]:
+        targets = {only: agents[only]} if only is not None and only in agents else ({} if only is not None else agents)
         readings = {}
-        for name, agent in agents.items():
+        for name, agent in targets.items():
             try:
                 readings[name] = _reading(agent.status())  # one agent's bad report must not stop the others
             except Exception as exc:
                 readings[name] = _reading({"error": f"status failed: {type(exc).__name__}"})
         with self._txn() as s:
-            s["resources"] = rows = assess(s, readings, self.clock())
-        return rows
+            rows = assess(s, readings, self.clock())
+            if only is None:
+                s["resources"] = rows
+            else:
+                s["resources"] = dict(s["resources"])
+                if only in rows:
+                    s["resources"][only] = rows[only]
+            return s["resources"]
 
     @contextlib.contextmanager
     def _step(self, seen: dict):
@@ -662,7 +669,8 @@ class Session:
                     self._note(s, "blocked", **s["blocked"])
             return
         if not lease["started"]:
-            row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate"}
+            row = self._observe(agents, only=chair).get(chair) or {"eligible": False, "reason": "left the mandate"}
+            brief = self.brief()
             with self._step(seen) as s:
                 if not s:
                     return
@@ -675,8 +683,16 @@ class Session:
                     self._retire(s)
                     self._stage(s, "SELECT", target=None)
                     return
+            if self._expired(seen):
+                with self._step(seen) as s:
+                    if s:
+                        s["blocked"] = None
+                        self._note(s, "successor not started", chair=chair, reason="its lease ended before it started")
+                        self._retire(s)
+                        self._stage(s, "SELECT", target=None)
+                return
             try:
-                agents[chair].start(self.brief(), lease["key"])
+                agents[chair].start(brief, lease["key"])
             except Exception as exc:
                 failure = f"did not start ({type(exc).__name__})"
         elif self._alive(agents, chair, lease["key"]) is False:
