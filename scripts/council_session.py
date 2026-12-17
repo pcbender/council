@@ -2,7 +2,7 @@
 
 `Session.tick` is the whole runtime step. It observes, takes at most one step and saves, so a runtime that
 dies anywhere simply ticks again. Effects on agents are idempotent and happen outside the state lock.
-No model is called here. Phase 1: exercised by mock agents only, with no command line yet.
+No model is called here; the command line lives in council_session_cli.py and the loop in council_supervisor.py.
 
 An agent adapter provides:
   status() -> {"auth": "ok"|"expired", "pools": [{"id", "used", "resets_at", "confidence"}]}

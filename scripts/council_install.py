@@ -41,14 +41,21 @@ SWARM_MODULE = "scripts/council_swarm.py"
 OPENROUTER_MODULE = "scripts/council_openrouter.py"
 BUDGET_MODULE = "scripts/council_budget.py"
 RESOURCES_MODULE = "scripts/council_resources.py"
+SESSION_MODULES = (
+    "scripts/council_session.py",
+    "scripts/council_session_cli.py",
+    "scripts/council_supervisor.py",
+    "scripts/council_process.py",
+    "scripts/council_agents.py",
+)
 RELEASE_FILES = ("README.md", "SKILL.md", "VERSION", "council.config.json",
                  "scripts/council.py", EVENTS_MODULE, REPORT_MODULE, "scripts/council_install.py",
                  SWARM_MODULE, OPENROUTER_MODULE, BUDGET_MODULE, RESOURCES_MODULE,
-                 "scripts/policy_gate.py")
+                 *SESSION_MODULES, "scripts/policy_gate.py")
 QUOTA_MODULES = ("scripts/council_quota.py", "scripts/council_quota_probes.py")
 # The evaluation stager uses this existing list to copy the runner's companion modules.
 QUOTA_FILES = (*QUOTA_MODULES, EVENTS_MODULE, REPORT_MODULE, SWARM_MODULE, OPENROUTER_MODULE,
-               BUDGET_MODULE, RESOURCES_MODULE)
+               BUDGET_MODULE, RESOURCES_MODULE, *SESSION_MODULES)
 MAX_RELEASE_SIZE = 4 * 1024 * 1024
 
 

@@ -1376,6 +1376,47 @@ def check_shell_invocation(head: str, words: list[str], clean_lexed: list[ShellW
     return None
 
 
+COUNCIL_INSTALL_ACTIONS = {"install", "update", "uninstall"}
+COUNCIL_CHAIR_ACTIONS = {"handoff", "offer", "accept", "cancel", "takeover"}
+COUNCIL_SESSION_OWNER_ACTIONS = {
+    "start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke",
+}
+
+
+def council_command(words: list[str], lexed: list[ShellWord], dialect: str) -> list[list[str]]:
+    """Lowercase arguments after each mention of council.py or `-m council` in a Python command.
+
+    Launchers differ in the options they take before the script (`py -3`, `py exec`, `python -B`), so any mention
+    counts. A false match only asks the user.
+    """
+    if dialect == "powershell":
+        words = [word for i, word in enumerate(words) if i >= len(lexed) or lexed[i].raw != "--%"]
+    words = [word.lower() for word in words if word != "--"]
+    if not words or not (base_name(words[0]) in ("council.py", "py", "pyw", "pymanager")
+                         or base_name(words[0]).startswith("python")):
+        return []
+    found = []
+    for i, word in enumerate(words):
+        if base_name(word) == "council.py":
+            found.append(words[i + 1:])
+        elif match := re.fullmatch(r"-[a-z]*?m(.*)", word):
+            module, rest = (match[1], words[i + 1:]) if match[1] else ("".join(words[i + 1:i + 2]), words[i + 2:])
+            if module in ("council", "scripts.council"):
+                found.append(rest)
+    return found
+
+
+def check_council(commands: list[list[str]]) -> tuple[str, str] | None:
+    for args in commands:
+        if args and args[0] in COUNCIL_INSTALL_ACTIONS:
+            return "ask", "Changing the user's Council installation needs approval (Tier 2)."
+        if args[:1] == ["chair"] and len(args) > 1 and args[1] in COUNCIL_CHAIR_ACTIONS:
+            return "ask", "Transferring the council chair needs the user's confirmation (Tier 2)."
+        if args[:1] == ["session"] and len(args) > 1 and args[1] in COUNCIL_SESSION_OWNER_ACTIONS:
+            return "ask", "Controlling a Council session needs the user's confirmation (Tier 2)."
+    return None
+
+
 def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, ctx: ShellContext,
                   command: str, *, translate_mount: bool, local_env: set[str],
                   heredoc_bodies: list[str], path_hit: tuple[str, str] | None):
@@ -1395,6 +1436,7 @@ def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, c
         return path_hit
     head = base_name(words[0])
     lowered = [w.lower() for w in words]
+    cmd_lexed = clean_lexed[len(raw_words) - len(words):]
 
     if head in SHELLS:
         return _strictest([path_hit, check_shell_invocation(
@@ -1408,18 +1450,12 @@ def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, c
             for body in heredoc_bodies
         ]])
 
-    if head in AGENT_CLIS or (head.startswith("python") and any("council.py" in w for w in lowered)):
+    council_commands = council_command(words, cmd_lexed, ctx.dialect)
+    if head in AGENT_CLIS or council_commands or (
+            head.startswith("python") and any("council.py" in w for w in lowered)):
         for w in lowered:
             if any(flag in w for flag in NEVER_FLAGS):
                 return "deny", "Sandbox-bypass flags remove the members' fence; the policy never allows them."
-    if head in ("py", "council.py") or head.startswith("python"):
-        for word, action in zip(lowered, lowered[1:]):
-            if base_name(word) == "council.py" and action in ("install", "update", "uninstall"):
-                return "ask", "Changing the user's Council installation needs approval (Tier 2)."
-        for i, word in enumerate(lowered):
-            if base_name(word) == "council.py" and lowered[i + 1:i + 2] == ["chair"] \
-                    and lowered[i + 2:i + 3] in (["handoff"], ["offer"], ["accept"], ["cancel"], ["takeover"]):
-                return "ask", "Transferring the council chair needs the user's confirmation (Tier 2)."
 
     path_words = words[1:] + [word.raw for word in lexed if re.match(r"^[A-Za-z]:\\", word.raw)]
     for w in path_words:
@@ -1428,7 +1464,10 @@ def check_segment(segment: Segment, lexed: list[ShellWord], state: ShellState, c
             if any(is_secret(norm_path(expanded, dcwd)) for dcwd in candidate_cwds):
                 return "deny", "Reading or copying CLI credentials is never delegated."
 
-    parts = git_parts(words, clean_lexed[len(raw_words) - len(words):], state.cwd, cwd_known,
+    if council_hit := check_council(council_commands):
+        return _strictest([path_hit, council_hit])
+
+    parts = git_parts(words, cmd_lexed, state.cwd, cwd_known,
                       state.bindings, ctx.dialect, ctx.git_bash, translate_mount,
                       sorted(ctx.repo_env | local_env), home_known=state.home_known)
     if parts:

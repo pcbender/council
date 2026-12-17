@@ -3,16 +3,23 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import time
+import uuid
 
-from council_session import Session, SessionError
+from council_agents import load_agents
+import council_process
+from council_session import FINAL, Session, SessionError
+import council_supervisor
 
 
-OWNER_COMMANDS = ("start", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke")
+OWNER_COMMANDS = ("start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke")
+STOPPING_MAX_TICKS = 2
 
 
 def add_command(sub) -> None:
@@ -39,6 +46,10 @@ def add_command(sub) -> None:
 
     parser = command("status", "show session state, candidates, tasks and pending approvals", directory=True)
     parser.add_argument("--json", action="store_true")
+
+    parser = command("supervise", "run the session supervisor loop", owner=True)
+    parser.add_argument("--agents", required=True, help="JSON file defining session agent commands and status files")
+    parser.add_argument("--detach", action="store_true", help="start the supervisor in the background")
 
     command("pause", "pause new work", owner=True)
     command("unpause", "resume paused work", owner=True)
@@ -163,11 +174,43 @@ def _grant_command(folder, row):
     return " ".join(parts)
 
 
+def _status_command(folder):
+    script = Path(__file__).resolve().with_name("council.py")
+    return " ".join([
+        "python",
+        shlex.quote(str(script)),
+        "session",
+        "status",
+        "--dir",
+        shlex.quote(str(Path(folder).resolve())),
+    ])
+
+
+def _supervisor_line(session) -> str:
+    locked = council_supervisor.lock_held(session.core, session.folder)
+    status_file = council_supervisor.status_path(session.folder)
+    if not status_file.is_file():
+        return "starting | last tick: none | errors in a row: 0" if locked else "not started"
+    status = council_supervisor.read_status(session.folder)
+    if status is None:
+        return "running (unreadable status)" if locked else "not running (unreadable status)"
+    sup_state = status.get("state") or "starting"
+    last_tick = status.get("last_tick_at")
+    tick_text = _local_time(last_tick) if last_tick is not None else "none"
+    errors = status.get("errors_in_a_row")
+    error_text = str(errors) if isinstance(errors, int) and not isinstance(errors, bool) else "unknown"
+    detail = f"last tick: {tick_text} | errors in a row: {error_text}"
+    if not locked:
+        return f"not running (state: {sup_state} | {detail})"
+    return f"{sup_state} | {detail}"
+
+
 def _display(session, state):
     lease = state.get("lease") or {}
     print(f"state: {state['state']}")
     print(f"objective: {state['objective']}")
     print(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
+    print(f"supervisor: {_supervisor_line(session)}")
     blocked = state.get("blocked")
     print(f"blocked: {blocked.get('kind', 'blocked') + ': ' + blocked.get('reason', '') if blocked else 'none'}")
     recovery = state.get("recovers_at")
@@ -256,6 +299,93 @@ def _start(args, config, core, clock):
     print(folder)
 
 
+def _retiring_processes(state: dict) -> list[dict]:
+    return [
+        p for p in (state.get("processes") or ())
+        if isinstance(p, dict) and p.get("status") == "retiring"
+    ]
+
+
+def _finish_ended(session, make_agents, clock) -> int:
+    code = council_supervisor.run(session, make_agents, clock=clock, max_ticks=STOPPING_MAX_TICKS)
+    if code == 3:
+        print(f"Another supervisor is already running for session {session.folder}.", file=sys.stderr)
+        return 3
+    if code == 0:
+        return 0
+    remaining = _retiring_processes(session.read())
+    if not remaining:
+        return 0
+    details = ", ".join(f"{p.get('agent', '?')} ({p.get('key', '?')})" for p in remaining)
+    print(
+        f"Could not confirm stopped process(es) for ended session {session.folder}: {details}.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _supervise_detach(session, state, agents_path: Path) -> int:
+    """Launch the foreground command outside the caller's process tree and report only that.
+
+    Whether a supervisor is running is answered by `session status`, from the lock it holds. A launch that loses
+    the lock to another supervisor exits by itself and says so in its log.
+    """
+    session_dir = session.folder.resolve()
+    script = Path(__file__).resolve().with_name("council.py")
+    argv = [str(Path(sys.executable).absolute()), str(script), "session", "supervise", "--dir", str(session_dir),
+            "--agents", str(agents_path), "--user-confirmed"]
+    key = f"supervisor:{state['id']}:{uuid.uuid4().hex}"
+    processes = session_dir / "processes"
+    log_path = session_dir / "logs" / f"supervisor-{council_process.token(key)[:12]}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        council_process.start(processes, key, argv, Path(state["checkout"]).resolve(), dict(os.environ), log=log_path)
+    except (OSError, subprocess.SubprocessError) as exc:
+        # A start that failed late may still have launched. Stopping the key also prevents a later launch.
+        if council_process.stop(processes, key):
+            print(f"Could not launch the supervisor: {exc}. See log: {log_path}", file=sys.stderr)
+        else:
+            print(f"The supervisor launch failed ({exc}), but it may still be running. Check it with: "
+                  f"{_status_command(session_dir)}\nSee log: {log_path}", file=sys.stderr)
+        return 1
+    print("Supervisor launched. This does not confirm that it is running; check the status.")
+    print(f"log: {log_path}")
+    print(f"status: {_status_command(session_dir)}")
+    return 0
+
+
+def _supervise(args, core, session, clock) -> int:
+    agents_path = Path(args.agents).resolve()
+    state = session.read()
+    if state["state"] in FINAL and not _retiring_processes(state):
+        print(f"Session already ended ({state['state']}); supervisor not started.")
+        return 0
+
+    def make_agents():
+        return load_agents(agents_path, session)
+
+    make_agents()
+    if args.detach and state["state"] not in FINAL:
+        return _supervise_detach(session, state, agents_path)
+    try:
+        with council_supervisor.acquire_lock(core, session.folder):
+            current = session.read()
+            if current["state"] in FINAL:
+                if _retiring_processes(current):
+                    return _finish_ended(session, make_agents, clock)
+                print(f"Session already ended ({current['state']}); supervisor not started.")
+                return 0
+            code = council_supervisor.run(session, make_agents, clock=clock)
+            if code == 3:
+                print(f"Another supervisor is already running for session {session.folder}.", file=sys.stderr)
+            return code
+    except TimeoutError:
+        print(f"Another supervisor is already running for session {session.folder}.", file=sys.stderr)
+        return 3
+    except OSError as exc:
+        raise SessionError(f"Cannot acquire supervisor lock for {session.folder}: {exc}") from exc
+
+
 def _run(args, config, core, clock):
     action = args.action
     if action in OWNER_COMMANDS and not getattr(args, "user_confirmed", False):
@@ -271,7 +401,9 @@ def _run(args, config, core, clock):
             print(json.dumps(state, indent=2, allow_nan=False))
         else:
             _display(session, state)
-        return None
+        return 0
+    if action == "supervise":
+        return _supervise(args, core, session, clock)
 
     if action == "pause":
         session.pause(True)
@@ -336,8 +468,8 @@ def _run(args, config, core, clock):
 
 def run(args, config, core, clock=time.time) -> int:
     try:
-        _run(args, config, core, clock)
+        code = _run(args, config, core, clock)
     except SessionError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    return 0
+    return 0 if code is None else int(code)

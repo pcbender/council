@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import council  # noqa: E402
 import council_supervisor as supervisor  # noqa: E402
 
 START = 1_700_000_000.0
@@ -577,6 +578,25 @@ class RunTests(unittest.TestCase):
         self.assertEqual(status["errors_in_a_row"], 1)
         self.assertEqual(status["last_tick_at"], START)
         self.assertEqual(status["next_tick_at"], START + 1.0)
+
+    def test_status_and_lock_helpers(self):
+        self.assertIsNone(supervisor.read_status(self.folder))
+        self.assertFalse(supervisor.lock_held(council, self.folder))
+        self.assertFalse(supervisor.lock_path(self.folder).exists())
+
+        supervisor.status_path(self.folder).write_text("{bad", encoding="utf-8")
+        self.assertIsNone(supervisor.read_status(self.folder))
+        supervisor.status_path(self.folder).write_text("[1, 2]", encoding="utf-8")
+        self.assertIsNone(supervisor.read_status(self.folder))
+        supervisor.status_path(self.folder).write_text(json.dumps({"state": "RUNNING"}), encoding="utf-8")
+        self.assertEqual(supervisor.read_status(self.folder), {"state": "RUNNING"})
+
+        with supervisor.acquire_lock(council, self.folder, timeout=0.1):
+            self.assertTrue(supervisor.lock_held(council, self.folder))
+            with self.assertRaises(TimeoutError):
+                with supervisor.acquire_lock(council, self.folder, timeout=0.05):
+                    pass
+        self.assertFalse(supervisor.lock_held(council, self.folder))
 
 
 if __name__ == "__main__":

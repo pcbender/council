@@ -1,9 +1,17 @@
 """Runtime supervisor for Council sessions (no model and no agent involved).
 
 The supervisor only calls ``session.tick`` and waits (see docs/plans/chairman-succession.md).
+
+Process containment limit: on Windows, ``council_process`` gives each key its own private
+WMI-launched job object, so killing a detached supervisor does not kill the chairs it started.
+On Linux, ``council_process`` sets ``PR_SET_CHILD_SUBREAPER`` on a detached supervisor's host,
+which adopts orphaned chair hosts started under it; stopping the supervisor's host via
+``council_process.stop`` can therefore signal those chair hosts (and mark the supervisor host
+as escaped), while killing only the supervisor Python process leaves them running.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -25,6 +33,47 @@ FINAL = ("COMPLETED", "CANCELLED")
 REFRESH_SECONDS = 30.0
 LOG_BYTES = 1024 * 1024
 MAX_BACKOFF = 300.0
+LOCK_NAME = "supervisor.lock"
+STATUS_NAME = "runtime.json"
+LOG_NAME = "runtime.log"
+
+
+def lock_path(folder: Path | str) -> Path:
+    return Path(folder) / LOCK_NAME
+
+
+def status_path(folder: Path | str) -> Path:
+    return Path(folder) / STATUS_NAME
+
+
+def read_status(folder: Path | str) -> dict | None:
+    """Return the parsed supervisor status file, or None if missing or unreadable."""
+    try:
+        data = json.loads(status_path(folder).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@contextlib.contextmanager
+def acquire_lock(core, folder: Path | str, timeout: float = 0.2):
+    """Hold the session's OS supervisor lock for the life of the supervisor loop."""
+    with core._file_lock(lock_path(folder), timeout=timeout, required=True):
+        yield
+
+
+def lock_held(core, folder: Path | str) -> bool:
+    """Return True if another process currently holds the session's supervisor OS lock."""
+    path = lock_path(folder)
+    if not path.exists():
+        return False
+    try:
+        with core._file_lock(path, timeout=0, required=True, create=False):
+            return False
+    except TimeoutError:
+        return True
+    except OSError:
+        return False
 
 
 def _limit(limits, key, default):
@@ -74,10 +123,10 @@ def _log(session, now, text):
     try:
         folder = Path(session.folder)
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / "runtime.log"
+        path = folder / LOG_NAME
         try:
             if path.stat().st_size >= LOG_BYTES:
-                os.replace(path, folder / "runtime.log.1")
+                os.replace(path, folder / f"{LOG_NAME}.1")
         except FileNotFoundError:
             pass
         with path.open("a", encoding="utf-8") as handle:
@@ -90,7 +139,7 @@ def _write_status(session, status):
     try:
         folder = Path(session.folder)
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / "runtime.json"
+        path = status_path(folder)
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         temp.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
         os.replace(temp, path)

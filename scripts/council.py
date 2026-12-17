@@ -68,6 +68,7 @@ import council_install
 import council_openrouter
 import council_budget
 import council_report
+import council_session_cli
 import council_swarm
 from council_quota import assess_quota, quota_lines
 from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
@@ -5608,6 +5609,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--block", help="claim the blocked step this dispatch resumes (printed by chair resume)")
 
     add_chair_commands(sub)
+    council_session_cli.add_command(sub)
     council_swarm.add_command(sub, TIERS, WRITE_MEMBERS)
     council_report.add_command(sub)
     resources = sub.add_parser("resources", help="inspect configured resources without dispatching work")
@@ -5619,6 +5621,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def dispatch(args, config) -> int:
+    if args.cmd == "session":
+        return council_session_cli.run(args, config, sys.modules[__name__])
     if args.cmd == "resources":
         import council_resources
         return council_resources.run(args, config, sys.modules[__name__])
