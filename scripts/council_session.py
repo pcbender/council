@@ -11,12 +11,14 @@ An agent adapter provides:
   request_checkpoint(key)    may be repeated for one key after a crash, so it must be harmless to repeat
   stop(key) -> bool          True only when nothing started under key is left, even if start() failed or
                              its caller died. The engine records the key before it calls start().
+`Session.work` starts, checks and stops requested work by the same rules; `outcome(id)` is its result, or None.
 
 `gate_passed` is the caller's claim. Whatever wires this to real merges must verify the gate record itself.
 """
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -31,6 +33,10 @@ FINAL = ("COMPLETED", "CANCELLED")
 ACTIONS = {"merge": "branch", "push": "branch", "release": "version", "spend": "amount"}
 MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "start_seconds": 180,
            "stop_seconds": 60, "lease_seconds": 1800, "cooldown_seconds": 600, "recheck_seconds": 900}
+# One step of work the chair may ask for, with the details each must state. `dispatch` opens the task's run and the
+# others continue it. The chair never supplies a path, a flag or an epoch.
+WORK = {"dispatch": ("member", "tier", "brief"), "answer": ("text",), "resume": (), "review": (), "gate": (),
+        "approve": ("fingerprint",), "return": ("fingerprint", "text")}
 STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
 FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
 CONFIDENCE = {"measured": 0, "estimated": 1, "unknown": 2}
@@ -159,8 +165,9 @@ def _patiently(action):
 
 
 class Session:
-    def __init__(self, core, folder: Path, clock=time.time):
+    def __init__(self, core, folder: Path, clock=time.time, work=None):
         self.core, self.folder, self.clock = core, Path(folder), clock
+        self.work = work  # runs the requested work; only the supervisor has one (see council_work.Work)
         self.path = self.folder / "session.json"
 
     # -- records ------------------------------------------------------------
@@ -274,34 +281,57 @@ class Session:
             self._authorize(s, chair, epoch)
             if task not in ready_tasks(s):
                 raise SessionError(f"Task {task} is unknown, done, or waits for other work or an approval.")
+            if self._unsettled(s, task):
+                raise SessionError(f"Task {task} still has work that is running or was not reconciled.")
             s["tasks"][task].update(status="done", result=result)
             for row in s["actions"]:
                 if row["task"] == task and row["status"] == "approved":
                     self._release(s, row, "withdrawn")  # the approval ends with its work item
             self._settle_queued(s)
 
-    def assign(self, chair: str, epoch: int, task: str, member: str, process: str) -> str:
+    @staticmethod
+    def _unsettled(s: dict, task: str) -> bool:
+        return any(a["task"] == task and a["status"] not in ("reported", "closed") for a in s["assignments"].values())
+
+    def request_work(self, chair: str, epoch: int, task: str, kind: str, /, **details) -> str:
+        """Record one step of work. The supervisor runs it outside the chair; nothing has started on return.
+
+        Asking for the next step accepts that the chair has read the last one's result."""
+        if kind not in WORK or set(details) != set(WORK[kind]) or not all(
+                isinstance(v, str) and v.strip() for v in details.values()):
+            raise SessionError(f"{kind} is not a step of work, or does not state exactly its details.")
+        if len(details.get("text", "")) > 20_000:
+            raise SessionError("Keep an answer or feedback under 20,000 characters.")  # Windows limits a command line
         with self._txn() as s:
             self._authorize(s, chair, epoch)
             if task not in ready_tasks(s):
                 raise SessionError(f"Task {task} is not ready.")
-            if any(a["task"] == task and a["status"] != "closed" for a in s["assignments"].values()):
-                raise SessionError(f"Task {task} already has an assignment; reconcile it first.")
-            ident = uuid.uuid4().hex
-            s["assignments"][ident] = {"task": task, "member": member, "process": process, "epoch": epoch,
-                                       "since": self.clock(), "status": "running", "result": None}
+            if self._unsettled(s, task):
+                raise SessionError(f"Task {task} has work that is running or must be reconciled first.")
+            ident, item = uuid.uuid4().hex, s["tasks"][task]
+            if kind == "dispatch":
+                brief = details.pop("brief").encode("utf-8", "surrogatepass")
+                details["brief_sha256"] = hashlib.sha256(brief).hexdigest()
+                path = self.brief_path(ident)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(brief)  # before the record, which is what makes it count
+                item["run"] = f"{s['id'][:8]}-{ident[:8]}"
+            elif not item.get("run"):
+                raise SessionError(f"Task {task} has no run yet; dispatch it first.")
+            for row in s["assignments"].values():
+                if row["task"] == task and row["status"] == "reported":
+                    row["status"] = "closed"
+            s["assignments"][ident] = {"task": task, "kind": kind, "details": details, "run": item["run"],
+                                       "chair": chair, "epoch": epoch, "since": self.clock(), "status": "requested",
+                                       "key": f"{s['id']}:work:{ident}", "launched": False, "doubts": 0,
+                                       "result": None}
             return ident
 
-    def report(self, assignment: str, result: str) -> None:
-        """A worker's result belongs to the session, whoever is chair by then. The chair still judges it."""
-        with self._txn() as s:
-            row = s["assignments"][assignment]
-            if row["status"] not in ("running", "interrupted"):
-                raise SessionError("This assignment already has an outcome.")
-            row.update(status="reported", result=result)
+    def brief_path(self, assignment: str) -> Path:
+        return self.folder / "work" / f"{assignment}.brief.md"
 
     def reconcile(self, chair: str, epoch: int, assignment: str, note: str) -> None:
-        """The chair inspected what an interrupted or reported worker left; the task can be assigned again."""
+        """The chair inspected what interrupted or reported work left; the task can go on."""
         with self._txn() as s:
             self._authorize(s, chair, epoch)
             row = s["assignments"].get(assignment)
@@ -448,6 +478,12 @@ class Session:
 
     def _end(self, s: dict, state: str) -> None:
         self._retire(s)
+        for row in s["assignments"].values():
+            if row["status"] == "running":
+                s["processes"].append({"agent": f"work on {row['task']}", "key": row["key"], "epoch": row["epoch"],
+                                       "status": "retiring", "work": True})
+            if row["status"] in ("requested", "running"):
+                row.update(status="interrupted", result={"error": "the session ended"})
         s.update(state=state, transition=None, wake_at=None, recovers_at=None, blocked=None)
         self._note(s, state.lower())
 
@@ -493,6 +529,9 @@ class Session:
         try:
             self._stop_retired(agents)
             s = self.read()
+            if self.work and s["state"] not in FINAL and not s["paused"]:
+                self._run_work(s)
+                s = self.read()  # the owner may have ended or paused the session meanwhile
             if s["state"] not in FINAL and not s["paused"]:
                 step = s["transition"]["stage"].lower() if s["transition"] else s["state"].lower()
                 getattr(self, f"_on_{step}")(s, agents)
@@ -505,7 +544,7 @@ class Session:
     def _stop_retired(self, agents: dict) -> None:
         for p in [p for p in self.read()["processes"] if p["status"] == "retiring"]:
             try:
-                gone = agents[p["agent"]].stop(p["key"])
+                gone = (self.work if p.get("work") else agents[p["agent"]]).stop(p["key"])
             except Exception:  # an adapter fault is never proof that a writer stopped
                 gone = False
             if gone:
@@ -513,6 +552,54 @@ class Session:
                     for row in s["processes"]:
                         if row["key"] == p["key"]:
                             row["status"] = "stopped"
+
+    def _run_work(self, seen: dict) -> None:
+        """Start requested work and collect what finished, whoever is chair. Work outlives the chair that asked."""
+        for ident, row in seen["assignments"].items():
+            if row["status"] == "requested":
+                with self._txn() as s:
+                    if s["state"] != "RUNNING" or s["paused"] or s["assignments"][ident]["status"] != "requested":
+                        continue
+                    # From here its key counts as used, before anything starts.
+                    s["assignments"][ident].update(status="running", since=self.clock())
+            elif row["status"] != "running":
+                continue
+            change = self._work_step(ident)
+            if change:
+                with self._txn() as s:
+                    if s["assignments"][ident]["status"] == "running":  # not ended by the owner meanwhile
+                        s["assignments"][ident].update(change)
+                        if change.get("status"):
+                            self._note(s, f"work {change['status']}", task=row["task"], kind=row["kind"])
+
+    def _work_step(self, ident: str) -> dict | None:
+        s = self.read()
+        row = s["assignments"][ident]
+        if row["status"] != "running" or s["paused"]:
+            return None  # the owner ended or paused the session meanwhile
+        key, lost = row["key"], {"status": "interrupted", "result": {
+            "error": "it ended without a result" if row["launched"] else "not started before the chair changed"}}
+        try:
+            living = self.work.alive(key)  # asked first: once it is gone, a missing result stays missing
+            if result := self.work.outcome(ident):
+                # The step is over, but a helper it left, such as a Git daemon, may not be.
+                if living and not self.work.stop(key, grace=0.5):
+                    result = dict(result, leftover="a process this step left behind could not be stopped")
+                return {"status": "reported", "launched": True, "result": result}
+            if living:
+                return None if row["launched"] and not row["doubts"] else {"launched": True, "doubts": 0}
+            if not row["launched"] and s["state"] == "RUNNING" and row["epoch"] == s["epoch"]:
+                self.work.start(ident, row)  # one key never starts two processes, so a repeat is harmless
+                return {"launched": True, "doubts": 0}
+        except Exception as exc:
+            if row["doubts"] + 1 < STRIKES:
+                return {"doubts": row["doubts"] + 1}
+            lost["result"]["error"] = f"it could not be started or checked ({type(exc).__name__})"
+        # Only proof that nothing runs under the key lets the chair try again; it can never start later either.
+        try:
+            return lost if self.work.stop(key) else None
+        except Exception:
+            return None
 
     def _observe(self, agents: dict, only: str | None = None) -> dict[str, dict]:
         targets = {only: agents[only]} if only is not None and only in agents else ({} if only is not None else agents)
@@ -552,16 +639,9 @@ class Session:
         chair, now = seen["lease"]["chair"], self.clock()
         alive = self._alive(agents, chair, seen["lease"]["key"])
         row = self._observe(agents).get(chair) or {"eligible": False, "reason": "left the mandate", "kind": "config"}
-        workers = {ident: self._alive(agents, a["member"], a["process"]) for ident, a in seen["assignments"].items()
-                   if a["status"] == "running" and now - a["since"] >= seen["mandate"]["start_seconds"]}
         with self._step(seen) as s:
             if not s:
                 return
-            for ident, living in workers.items():
-                row_ = s["assignments"][ident]
-                row_["doubts"] = row_.get("doubts", 0) + 1 if living is None else 0
-                if living is False or row_["doubts"] >= STRIKES:
-                    self._interrupt(s, [ident])  # held for the chair to inspect, never replayed
             # One failed probe proves nothing; the same doubt several times in a row does.
             doubt = "cannot be reached" if alive is None else row["reason"] if row["kind"] in ("config", "auth") else ""
             s["strikes"] = s["strikes"] + 1 if doubt else 0
@@ -569,7 +649,8 @@ class Session:
                 s["failures"].pop(chair, None)
             silent = self._expired(s)
             wanted = s["resources"].get(s["override"]) or {}
-            ready, running = ready_tasks(s), any(a["status"] == "running" for a in s["assignments"].values())
+            ready, running = ready_tasks(s), any(
+                a["status"] in ("requested", "running") for a in s["assignments"].values())
             if alive is False or silent or (alive is None and s["strikes"] >= STRIKES):
                 reason = "chair stopped responding" if silent else "chair lost"
                 self._failed(s, chair, reason)
@@ -736,20 +817,10 @@ class Session:
             elif s["lease"]["acknowledged"]:
                 self._stage(s, "RESUME")
 
-    @staticmethod
-    def _interrupt(s: dict, gone: list[str]) -> None:
-        for ident in gone:
-            if s["assignments"][ident]["status"] == "running":
-                s["assignments"][ident]["status"] = "interrupted"
-
     def _on_resume(self, seen, agents):
-        """Work whose worker vanished is held for the chair to inspect, never replayed."""
-        gone = [ident for ident, a in seen["assignments"].items()
-                if a["status"] == "running" and not self._alive(agents, a["member"], a["process"])]
         with self._step(seen) as s:
             if not s:
                 return
-            self._interrupt(s, gone)
             if self._expired(s):  # the runtime was down too long; only a new epoch may go on
                 self._failed(s, s["lease"]["chair"], "lease ended before it could resume")
                 self._retire(s)
