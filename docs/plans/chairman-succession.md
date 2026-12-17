@@ -97,7 +97,7 @@ a member ranks after measured ones.
 | --- | --- | --- |
 | 1. **Mock quota exhaustion** | `scripts/council_session.py`: records, lease, tick, selector, hibernation. Scripted mock agents and a fake clock. | Every acceptance criterion passes offline except real process containment. No subscription is used. |
 | 2. Runtime process | Detached supervisor, restart recovery, process-tree containment (B-04), cancel, pause and resume. | Mock agents run as real processes; killing the chair or the supervisor at each stage recovers. |
-| 3. Real chairs | Adapters for Codex, Claude and Gemini chair turns; live quota registry with consumption rate and confidence. | One supervised live succession per member, with the owner present. |
+| 3. Real chairs ([specification](phase-3-real-chairs.md)) | Adapters for Codex, Claude and Gemini chair turns; live quota registry with consumption rate and confidence. | One supervised live succession per member, with the owner present. |
 | 4. Wake-up and visibility | Reactivation after reboot, `session status`, event log entries, notification on BLOCKED. | A live hibernate and resume across a real quota reset. |
 | 5. Unattended use | Run from an installed release; dynamic thresholds from recorded consumption and handoff cost. | The owner starts a session, leaves, and the work completes. |
 
