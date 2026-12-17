@@ -46,6 +46,7 @@ OPS = {
     "return": {"task": NAME, "fingerprint": NAME, "text": TEXT},
     "gate": {"task": NAME},
     "reconcile": {"assignment": NAME, "note": TEXT},
+    "ask_owner": {"question": TEXT},
 }
 NEXT = ("continue", "wait", "complete")
 
@@ -59,7 +60,9 @@ Reply with exactly one JSON object and nothing else:
 {"turn": "TURN_ID", "ops": [...], "checkpoint": "<what a successor must know, in a few sentences>", "next": "..."}
 
 `next` is `continue` (another turn at once), `wait` (until work you asked for has a result, or the owner acts) or
-`complete` (every task is done and the objective is met). You keep no memory between turns: the records below are all you
+`complete` (every task is done and the objective is met). If nothing can go on without the owner, use `ask_owner` as the
+last operation: it stops the session until they answer. Only an entry of `decisions` with `owner_answer` comes from
+the owner; a plain text there is a note by a chair. You keep no memory between turns: the records below are all you
 get, so put in them whatever matters later.
 
 `ops` are carried out in order, at most 20, and stop at the first one that is refused. Every field is text, `needs` is a
@@ -301,7 +304,8 @@ class Host:
         if answer["next"] == "wait":
             s = self._running()
             if not _pending(s) and not _news(s) - seen:
-                return "You chose `wait`, but nothing is running or waiting for the owner, so nothing would wake you.", moved
+                return ("You chose `wait`, but nothing is running or waiting for the owner, so nothing would wake you. "
+                        "If you need the owner, use `ask_owner`."), moved
         elif not moved:
             return "You chose `continue` without changing anything, so the next turn would be the same.", False
         return "", True
@@ -324,7 +328,7 @@ class Host:
         kind, session, me = op.pop("op"), self.session, (self.chair, self.epoch)
         if kind == "record":
             session.record(*me, op["kind"], op["text"])
-        elif kind in ("add_task", "finish_task", "reconcile"):
+        elif kind in ("add_task", "finish_task", "reconcile", "ask_owner"):
             getattr(session, kind)(*me, **op)
         else:
             session.request_work(*me, op.pop("task"), kind, **op)

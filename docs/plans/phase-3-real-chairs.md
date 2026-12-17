@@ -55,8 +55,8 @@ alone, so a successor needs nothing from the previous chair's conversation. The 
 | `checkpoint` | A short note for a successor. Saved every turn, so an emergency handover has recent notes. |
 | `next` | `continue`, `wait` or `complete`. |
 
-Operations: `record`, `add_task`, `finish_task`, `dispatch`, `answer`, `resume`, `review`, `return`, `approve`, `gate` and
-`reconcile`. `commit` and `request_action` come with P3-5, because until then there is no commit to act on. The host checks types, lengths, unknown fields and allowed values, then calls
+Operations: `record`, `add_task`, `finish_task`, `dispatch`, `answer`, `resume`, `review`, `return`, `approve`, `gate`,
+`reconcile` and `ask_owner`. `commit` and `request_action` come with P3-5, because until then there is no commit to act on. The host checks types, lengths, unknown fields and allowed values, then calls
 the engine with its own chair name and epoch. The answer can never supply an epoch, a path to a program, a command-line flag, or a claim that
 a gate passed. An invalid answer changes nothing and is returned once with the reason.
 
@@ -70,9 +70,11 @@ shell, MCP servers or the project's settings.
 The host acknowledges after the first valid answer, then waits for RUNNING before it applies operations. That removes
 the refused first command.
 
-The host refuses a `wait` when nothing is running or queued for the owner, because nothing would end it. So a chair that
-needs the owner, for example because no reviewer is available, has no way to say so and wait. It records a question, and
-after three such turns it steps down. **Open:** let a chair block the session on a question that the owner can answer.
+The host refuses a `wait` when nothing is running or queued for the owner, because nothing would end it. A chair that
+needs the owner, for example because no reviewer is available, uses `ask_owner`. The session is then BLOCKED with that
+question and uses no quota. `session status` shows it. `session answer --text "..."` is an owner command, so the approval
+hook asks before it runs. It records question and answer under `decisions`, and a chair is selected in a new epoch. A
+chair cannot ask while work is running. (Owner, 2026-12-17)
 
 A later API chair replaces one function, `turn(prompt) -> answer, usage, outcome`, and can offer the same operations as
 typed tools.

@@ -264,6 +264,40 @@ class HostTest(unittest.TestCase):
                 time.sleep(0.01)
         self.assertEqual(self.session.read()["lease"]["renewed_at"], self.world.now)
 
+    def test_a_question_stops_the_session_until_the_owner_answers(self):
+        def second(turn):
+            self.tick()  # the worker starts
+            self.work.finish(self.session, self.ident(), state="review")
+            return answer(turn)
+
+        code = self.run_host(
+            lambda turn: answer(turn, add(), dispatch(), {"op": "ask_owner", "question": "Too early?"}), second,
+            lambda turn: answer(turn, {"op": "ask_owner", "question": "Which format?"}, add("never")))
+        self.assertEqual((code, list(self.session.read()["tasks"])), (0, ["t1"]))
+        self.assertIn("Work is still running", self.prompts[1])
+        for _ in range(50):
+            self.world.now += 600
+            self.assertEqual(self.session.tick(self.agents), "BLOCKED")  # t1 could go on, but the owner was asked
+        self.assertEqual(self.session.read()["blocked"], {"kind": "question", "reason": "Which format?"})
+        self.assertEqual((self.world.chairs(), self.session.read()["failures"]), ([], {}))
+        with self.assertRaises(engine.SessionError):
+            self.session.answer(" ")
+        self.session.answer("JSON")
+        with self.assertRaises(engine.SessionError):
+            self.session.answer("twice")
+        with self.session._txn() as s:  # blocked for another reason: an answer must not lift that
+            before = dict(s)
+            s.update(state="BLOCKED", transition=None, blocked={"kind": "approval", "reason": "x"})
+        with self.assertRaises(engine.SessionError):
+            self.session.answer("go on")
+        with self.session._txn() as s:
+            s.update(before)
+        while not (self.session.read()["lease"] or {}).get("started"):
+            self.tick()
+        self.run_host(lambda turn: self.session.cancel() or answer(turn))
+        self.assertIn('"owner_answer": "JSON"', self.prompts[-1])
+        self.assertEqual(self.session.read()["epoch"], 2)
+
     def test_a_host_without_the_chair_does_nothing(self):
         host = self.host()
         self.session.cancel()

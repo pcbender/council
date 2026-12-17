@@ -1380,6 +1380,7 @@ COUNCIL_INSTALL_ACTIONS = {"install", "update", "uninstall"}
 COUNCIL_CHAIR_ACTIONS = {"handoff", "offer", "accept", "cancel", "takeover"}
 COUNCIL_SESSION_OWNER_ACTIONS = {
     "start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke",
+    "answer",
 }
 
 

@@ -55,7 +55,7 @@ class PolicyGateTest(unittest.TestCase):
 
     def test_session_owner_commands_ask_and_chair_or_status_allow(self):
         owner_actions = ("start", "supervise", "pause", "unpause", "cancel",
-                         "prefer", "retry", "grant", "revoke")
+                         "prefer", "retry", "grant", "revoke", "answer")
         for action in owner_actions:
             for cmd in (
                 f"python scripts/council.py session {action} --dir .council/sessions/s1 --user-confirmed",
@@ -92,7 +92,7 @@ class PolicyGateTest(unittest.TestCase):
 
     def test_council_subcommand_spellings_module_options_quotes_and_stop_parsing(self):
         owner_actions = ("start", "supervise", "pause", "unpause", "cancel",
-                         "prefer", "retry", "grant", "revoke")
+                         "prefer", "retry", "grant", "revoke", "answer")
         chair_actions = ("handoff", "offer", "accept", "cancel", "takeover")
         install_actions = ("install", "update", "uninstall")
 

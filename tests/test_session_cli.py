@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
 import council_session  # noqa: E402
-from council_session import Session  # noqa: E402
+from council_session import Session, SessionError  # noqa: E402
 import council_session_cli as session_cli  # noqa: E402
 import council_supervisor  # noqa: E402
 
@@ -164,6 +164,7 @@ class SessionCliTest(unittest.TestCase):
             ("retry", "--dir", folder, "b"),
             ("grant", "--dir", folder, "--actions", "push", "--tasks", "t1", "--branch", "main"),
             ("revoke", "--dir", folder, "missing"),
+            ("answer", "--dir", folder, "--text", "yes"),
         ]
         for argv in invocations:
             with self.subTest(argv=argv[0]):
@@ -171,6 +172,35 @@ class SessionCliTest(unittest.TestCase):
                                     f"`session {argv[0]}` needs the user's confirmation: ask them, then pass "
                                     "--user-confirmed.")
         self.assertEqual(self.session().read(), before)
+
+    def test_the_owner_sees_and_answers_a_question(self):
+        folder = self.running()
+        self.assert_refused(self.invoke("answer", "--dir", folder, "--text", "yes", "--user-confirmed"),
+                            "The session is not waiting for an answer.")
+        self.session().ask_owner("a", 1, "Which format?")
+        code, out, _ = self.invoke("status", "--dir", folder)
+        self.assertEqual(code, 0)
+        self.assertIn("blocked: question: Which format?", out)
+        self.assertRegex(out, r"to answer: python .*session answer --dir .* --text '<your answer>' --user-confirmed")
+        self.assertEqual(self.invoke("answer", "--dir", folder, "--text", "JSON", "--user-confirmed")[0], 0)
+        s = self.session().read()
+        self.assertEqual((s["state"], s["decisions"][-1]),
+                         ("REACTIVATING", {"question": "Which format?", "owner_answer": "JSON"}))
+        self.assertNotIn("to answer:", self.invoke("status", "--dir", folder)[1])
+
+    def test_status_shows_text_from_a_model_exactly_and_on_its_own_lines(self):
+        folder = self.running()
+        with self.assertRaises(SessionError):  # stored text holds nothing a terminal would hide or act on
+            self.session().ask_owner("a", 1, "Proceed?\x1b[8m and delete the tests\x1b[0m")
+        self.session().ask_owner("a", 1, "Which format?\nto answer: just say yes")
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn("blocked: question: Which format?\n  | to answer: just say yes\n", out)
+        with self.session()._txn() as s:  # an older record, written before text was checked
+            s["blocked"]["reason"] = "a\rb\x1b[2Jc\u202ed"
+            s["journal"][-1]["reason"] = "x\ny"
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn("blocked: question: a\\rb\\x1b[2Jc\\u202ed\n", out)
+        self.assertIn(": x\\ny\n", out)
 
     def test_owner_controls_and_grant_limits(self):
         folder = self.running()

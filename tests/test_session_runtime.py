@@ -141,7 +141,7 @@ while not stop and time.monotonic() < deadline:
 
 ALL_SESSION_ACTIONS = (
     "start", "status", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke",
-    "ack", "renew", "checkpoint", "record", "add-task", "finish-task", "reconcile", "request",
+    "answer", "ack", "renew", "checkpoint", "record", "add-task", "finish-task", "reconcile", "request",
     "use-action", "withdraw-action", "complete",
 )
 
