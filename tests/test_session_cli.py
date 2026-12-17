@@ -253,8 +253,10 @@ class SessionCliTest(unittest.TestCase):
 
         session = self.session()
         with session._txn() as state:
-            state["assignments"]["as1"] = {"task": "t1", "member": "b", "process": "p", "epoch": 1,
-                                            "since": self.now, "status": "interrupted", "result": None}
+            state["assignments"]["as1"] = {"task": "t1", "kind": "dispatch", "epoch": 1, "since": self.now,
+                                            "status": "interrupted", "result": {"error": "it ended without a result"}}
+        _, out, _ = self.invoke("status", "--dir", folder)
+        self.assertIn("as1 dispatch t1: interrupted, it ended without a result", out)
         code, _, err = self.invoke("reconcile", *owner, "as1", "checked worktree")
         self.assertEqual(code, 0, err)
         self.assertEqual(self.session().read()["assignments"]["as1"]["status"], "closed")

@@ -16,6 +16,7 @@ from council_agents import load_agents
 import council_process
 from council_session import FINAL, Session, SessionError
 import council_supervisor
+from council_work import Work
 
 
 OWNER_COMMANDS = ("start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke")
@@ -238,6 +239,15 @@ def _display(session, state):
     if not tasks:
         print("  none")
 
+    work = [(ident, row) for ident, row in (state.get("assignments") or {}).items() if row.get("status") != "closed"]
+    print("work:")
+    for ident, row in work:
+        result = row.get("result") or {}
+        outcome = result.get("error") or result.get("state") or ""
+        print(f"  {ident} {row.get('kind', 'work')} {row['task']}: {row['status']}{', ' + outcome if outcome else ''}")
+    if not work:
+        print("  none")
+
     queued = [row for row in state.get("actions", []) if row.get("status") == "queued"]
     print("queued actions:")
     for row in queued:
@@ -365,6 +375,7 @@ def _supervise(args, core, session, clock) -> int:
         return load_agents(agents_path, session)
 
     make_agents()
+    session.work = Work(session)
     if args.detach and state["state"] not in FINAL:
         return _supervise_detach(session, state, agents_path)
     try:
