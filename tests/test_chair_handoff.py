@@ -1936,16 +1936,27 @@ class ChairHandoffTest(unittest.TestCase):
         shim = self.repo / "a&b c" / "agent.cmd"  # an npm-style shim on an awkward path
         shim.parent.mkdir()
         shim.write_text(f'@"{sys.executable}" %*\r\n')
-        code = ("import os, pathlib, sys, time; pathlib.Path('child.txt').write_text("
-                "f'{os.getppid()}|{sys.argv[1]}|{os.environ[\"MY_SETTING\"]}'); time.sleep(5)")
-        (self.repo / "child.py").write_text(code)
+        (self.repo / "child.py").write_text("""import os, pathlib, sys, time
+pathlib.Path("child.tmp").write_text(f"{os.getppid()}|{sys.argv[1]}|{os.environ['MY_SETTING']}")
+os.replace("child.tmp", "child.txt")  # never seen half-written
+deadline = time.monotonic() + 60
+while not os.path.exists("stop") and time.monotonic() < deadline:
+    time.sleep(0.05)
+""")
         with patch.object(council, "NEW_CONSOLE", 0x8):
-            council.open_visible([str(shim), "child.py", "first prompt"], self.repo,
-                                 {**os.environ, "MY_SETTING": "a=b c"})
-        parent, prompt, setting = (self.repo / "child.txt").read_text().split("|")
+            pid = council.open_visible([str(shim), "child.py", "first prompt"], self.repo,
+                                       {**os.environ, "MY_SETTING": "a=b c"})
+        try:
+            report, deadline = self.repo / "child.txt", time.monotonic() + 30
+            while not report.exists() and time.monotonic() < deadline:  # a busy machine may start it late
+                time.sleep(0.05)
+            parent, prompt, setting = report.read_text().split("|")
+        finally:  # it must be gone before its working directory is removed
+            (self.repo / "stop").touch()
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                            f"Wait-Process -Id {pid} -Timeout 30"], capture_output=True, timeout=60)
         self.assertNotEqual(int(parent), os.getpid())
         self.assertEqual((prompt, setting), ("first prompt", "a=b c"))
-        time.sleep(3)  # let it exit before its working directory is removed
 
 
 if __name__ == "__main__":
