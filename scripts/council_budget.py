@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import math
+import re
 import sys
 import time
 import uuid
@@ -12,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 SCALE = 1_000_000
-LIMITS = dict(task=500_000, run=2_000_000, day=3_000_000, week=10_000_000, month=25_000_000)
+LIMITS = dict(task=3_000_000, run=10_000_000, day=15_000_000, week=50_000_000, month=50_000_000)
 FLOOR = 5 * SCALE
 
 
@@ -97,6 +98,9 @@ class Budget:
                     "warning": sum(values.values()) * 4 >= LIMITS[k] * 3} for k, values in totals.items()}
 
     def reserve(self, key, body):
+        # An ID that changes when stored would never match its own earlier charges.
+        if not self.run or not isinstance(self.task, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", self.task):
+            raise BudgetError("A paid request needs a run and a task ID as Swarm creates it.")
         cost = estimate(body)
         with self._lock():
             entries = self._read()
@@ -107,7 +111,10 @@ class Budget:
                     raise BudgetError(f"OpenRouter {scope} budget would be exceeded.")
                 if projected * 4 >= LIMITS[scope] * 3:
                     print(f"OpenRouter {scope} budget at least 75% committed.", file=sys.stderr)
-            if balance(key) - totals["day"]["reserved"] - cost < FLOOR:
+            # The provider's balance can lag: charges just settled, or never confirmed, may be missing from it.
+            unseen = totals["week"]["reserved"] + totals["week"]["uncertain"] + sum(
+                e["amount"] for e in entries.values() if e["state"] == "spent" and time.time() - e["at"] < 600)
+            if balance(key) - unseen - cost < FLOOR:
                 raise BudgetError("OpenRouter must retain $5 in credits.")
             token = uuid.uuid4().hex
             entries[token] = dict(run=self.run, task=self.task, at=time.time(), amount=cost, state="reserved")

@@ -23,7 +23,7 @@ class Admission(unittest.TestCase):
         self.body = {"max_output_tokens": 4096}
 
     def test_cross_task_reservations_and_incomplete_charge(self):
-        with patch.object(money, "estimate", return_value=300000):
+        with patch.object(money, "estimate", return_value=300000), patch.dict(money.LIMITS, task=500_000):
             first = self.bank.reserve("key", self.body)
             with self.assertRaisesRegex(money.BudgetError, "task"):
                 money.Budget(council, self.folder, "one").reserve("key", self.body)
@@ -34,19 +34,19 @@ class Admission(unittest.TestCase):
             with self.assertRaisesRegex(money.BudgetError, "Unconfirmed"):
                 other.settle(second, None)
             self.assertEqual(other.report()["run"]["uncertain"], .30)
-            self.assertEqual(other.report()["run"]["remaining"], 1.69)
+            self.assertEqual(other.report()["run"]["remaining"], 9.69)
             self.balance.return_value = 5_200_000
             with self.assertRaisesRegex(money.BudgetError, "retain"):
                 self.bank.reserve("key", self.body)
 
     def test_limits_and_windows(self):
         self.assertEqual({k:v["limit"] for k,v in self.bank.report().items()},
-                         dict(task=.50, run=2, day=3, week=10, month=25))
+                         dict(task=3, run=10, day=15, week=50, month=50))
         for field in money.LIMITS:
             with self.subTest(field=field), patch.dict(money.LIMITS, {field: 10}):
                 with self.assertRaisesRegex(money.BudgetError, field):
                     self.bank.reserve("key", self.body)
-        with patch.object(money, "estimate", return_value=400_000):
+        with patch.object(money, "estimate", return_value=400_000), patch.dict(money.LIMITS, task=500_000):
             token = self.bank.reserve("key", self.body)
             self.assertTrue(self.bank.report()["task"]["warning"])
             self.bank.settle(token, .39)
@@ -55,6 +55,26 @@ class Admission(unittest.TestCase):
             self.assertEqual(report["task"]["spent"], .39)
             for field in ("day", "week", "month"):
                 self.assertEqual(report[field]["spent"], 0)
+
+    def test_floor_counts_charges_the_balance_may_not_show_yet(self):
+        with self.assertRaisesRegex(money.BudgetError, "run and a task"):
+            money.Budget(council, self.folder, None).reserve("key", self.body)
+        for task in (("one",), chr(0xD83D) + chr(0xDE00), " "):
+            with self.subTest(task=repr(task)), self.assertRaisesRegex(money.BudgetError, "run and a task"):
+                money.Budget(council, self.folder, task).reserve("key", self.body)
+        self.balance.return_value = 5_200_000
+        with patch.object(money, "estimate", return_value=120_000):
+            self.bank.settle(self.bank.reserve("key", self.body), .12)
+            with self.assertRaisesRegex(money.BudgetError, "retain"):
+                self.bank.reserve("key", self.body)
+            now = time.time()
+            with patch.object(time, "time", return_value=now + 601):  # by now the balance shows it
+                unconfirmed = self.bank.reserve("key", self.body)
+                with self.assertRaisesRegex(money.BudgetError, "Unconfirmed"):
+                    self.bank.settle(unconfirmed, None)
+            with patch.object(time, "time", return_value=now + 2 * 86400), \
+                    self.assertRaisesRegex(money.BudgetError, "retain"):
+                self.bank.reserve("key", self.body)
 
     def test_routing_and_reset(self):
         cfg = {"delegates": {"openrouter": {"auto_assign": True}}}
@@ -264,8 +284,7 @@ class Cycle(unittest.TestCase):
     def test_invalid_settings_start_nothing(self):
         self.configure([], None)
         for flags in (["--model", "opus"], ["--effort", "high"], ["--member", "claude", "--model", " "],
-                      ["--member", "claude", "--effort", ""], ["--member", "ollama", "--effort", "high"],
-                      ["--member", "openrouter", "--effort", "high"]):
+                      ["--member", "claude", "--effort", ""], ["--member", "ollama", "--effort", "high"]):
             with self.subTest(flags=flags):
                 self.assertEqual(self.call("dispatch", *flags, "--brief", self.run_dir/"task.md"), 2)
                 self.assertFalse((self.run_dir/"swarm-demo.json").exists())

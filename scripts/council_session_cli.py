@@ -1,0 +1,343 @@
+"""Command line for Council sessions; all session rules stay in council_session."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import re
+import shlex
+import sys
+import time
+
+from council_session import Session, SessionError
+
+
+OWNER_COMMANDS = ("start", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke")
+
+
+def add_command(sub) -> None:
+    session = sub.add_parser("session", help="start and operate a Council session")
+    actions = session.add_subparsers(dest="action", required=True)
+
+    def command(name, help_text, *, owner=False, chair=False, directory=True):
+        parser = actions.add_parser(name, help=help_text, description=help_text)
+        if directory:
+            parser.add_argument("--dir", required=True, help="session folder: <checkout>/.council/sessions/<id>")
+        if owner:
+            parser.add_argument("--user-confirmed", action="store_true", help="the user approved this step")
+        if chair:
+            parser.add_argument("--chairman", required=True, help="acting chair")
+            parser.add_argument("--epoch", "--generation", dest="epoch", type=int, required=True,
+                                help="expected current epoch (see status)")
+        return parser
+
+    parser = command("start", "start a session in the main checkout", owner=True, directory=False)
+    parser.add_argument("--objective", required=True)
+    parser.add_argument("--chairs", required=True, help="comma-separated mandated chairs")
+    parser.add_argument("--constraint", action="append", default=[], help="constraint; repeatable")
+    parser.add_argument("--soft-percent", type=float, help="quota threshold for the current chair")
+
+    parser = command("status", "show session state, candidates, tasks and pending approvals", directory=True)
+    parser.add_argument("--json", action="store_true")
+
+    command("pause", "pause new work", owner=True)
+    command("unpause", "resume paused work", owner=True)
+    command("cancel", "cancel the session", owner=True)
+    parser = command("prefer", "prefer a chair for the next selection, or 'none'", owner=True)
+    parser.add_argument("name")
+    parser = command("retry", "clear a member's failures and cooldown", owner=True)
+    parser.add_argument("name")
+
+    parser = command("grant", "grant a delegated action to existing work", owner=True)
+    parser.add_argument("--actions", required=True, help="comma-separated merge, push, release, spend")
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--tasks", help="comma-separated existing task ids")
+    scope.add_argument("--phase", help="cover the tasks in this phase now")
+    parser.add_argument("--branch")
+    parser.add_argument("--version")
+    parser.add_argument("--amount", type=float)
+    parser.add_argument("--expires-hours", type=float, help="positive hours until the grant expires")
+    parser = command("revoke", "revoke a grant", owner=True)
+    parser.add_argument("grant")
+
+    command("ack", "acknowledge restored context as chair", chair=True)
+    command("renew", "renew the chair lease", chair=True)
+    parser = command("checkpoint", "save a checkpoint", chair=True)
+    parser.add_argument("--notes", help="UTF-8 notes file")
+    parser = command("record", "record a decision, question or test", chair=True)
+    parser.add_argument("kind")
+    parser.add_argument("text")
+    parser = command("add-task", "add an open task", chair=True)
+    parser.add_argument("id")
+    parser.add_argument("title")
+    parser.add_argument("--phase", default="")
+    parser.add_argument("--needs", help="comma-separated prerequisite task ids")
+    parser = command("finish-task", "finish a ready task", chair=True)
+    parser.add_argument("id")
+    parser.add_argument("result")
+    parser = command("reconcile", "close an interrupted or reported assignment", chair=True)
+    parser.add_argument("assignment")
+    parser.add_argument("note")
+    parser = command("request", "request a delegated action", chair=True)
+    parser.add_argument("id")
+    parser.add_argument("requested_action")
+    parser.add_argument("--commit", help="full commit id")
+    parser.add_argument("--branch")
+    parser.add_argument("--version")
+    parser.add_argument("--amount", type=float)
+    parser.add_argument("--gate-passed", action="store_true", help="the exact change passed its gate")
+    parser = command("use-action", "use an approved action once", chair=True)
+    parser.add_argument("requested_action")
+    parser.add_argument("--commit", help="full commit id")
+    parser = command("withdraw-action", "withdraw a queued action", chair=True)
+    parser.add_argument("requested_action")
+    command("complete", "mark the session completed when no tasks remain", chair=True)
+
+
+def _split(value):
+    return [part.strip() for part in value.split(",")]
+
+
+def _positive_number(value, label):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise SessionError(f"{label} must be a finite positive number.") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise SessionError(f"{label} must be a finite positive number.")
+    return number
+
+
+def _soft_percent(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise SessionError("Soft percent must be above 0 and at most 100.") from exc
+    if not math.isfinite(number) or not 0 < number <= 100:
+        raise SessionError("Soft percent must be above 0 and at most 100.")
+    return number
+
+
+def _slug(objective):
+    slug = re.sub(r"[^a-z0-9._-]+", "-", objective.lower()).strip("-.")
+    return slug[:40].rstrip("-.") or "session"
+
+
+def _enabled_members(config):
+    members = (config or {}).get("members") or {}
+    return [name for name, row in members.items() if isinstance(row, dict) and row.get("enabled")]
+
+
+def _local_time(value):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(value))
+    except (OSError, OverflowError, TypeError, ValueError):
+        return "unknown"
+
+
+def _quota(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return f"{value:g}%"
+    return "unknown"
+
+
+def _money(micros):
+    if not isinstance(micros, int) or isinstance(micros, bool):
+        return "unknown"
+    sign = "-" if micros < 0 else ""
+    whole, frac = divmod(abs(micros), 1_000_000)
+    digits = f"{frac:06d}".rstrip("0").ljust(2, "0")
+    return f"{sign}${whole}.{digits}"
+
+
+def _grant_command(folder, row):
+    script = Path(__file__).resolve().with_name("council.py")
+    parts = ["python", shlex.quote(str(script)), "session", "grant", "--dir",
+             shlex.quote(str(Path(folder).resolve())), "--actions", shlex.quote(str(row["action"])),
+             "--tasks", shlex.quote(str(row["task"]))]
+    details = row.get("details") or {}
+    for key, flag in (("branch", "--branch"), ("version", "--version"), ("amount", "--amount")):
+        if key in details:
+            parts.extend((flag, shlex.quote(str(details[key]))))
+    parts.append("--user-confirmed")
+    return " ".join(parts)
+
+
+def _display(session, state):
+    lease = state.get("lease") or {}
+    print(f"state: {state['state']}")
+    print(f"objective: {state['objective']}")
+    print(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
+    blocked = state.get("blocked")
+    print(f"blocked: {blocked.get('kind', 'blocked') + ': ' + blocked.get('reason', '') if blocked else 'none'}")
+    recovery = state.get("recovers_at")
+    print(f"expected recovery: {_local_time(recovery) if recovery is not None else 'none'}")
+
+    resources = state.get("resources") or {}
+    print("chair candidates:")
+    for name in state["mandate"]["chairs"]:
+        row = resources.get(name) or {"used": None, "confidence": "unknown", "reason": "not observed",
+                                      "eligible": False}
+        reason = row.get("reason") or ("eligible" if row.get("eligible") else "unknown")
+        print(f"  {name}: quota {_quota(row.get('used'))}, confidence {row.get('confidence') or 'unknown'}, "
+              f"reason {reason}")
+
+    tasks = state.get("tasks") or {}
+    print("tasks:")
+    by_status = {}
+    for ident, item in tasks.items():
+        by_status.setdefault(item.get("status", "unknown"), []).append((ident, item))
+    for status in sorted(by_status):
+        labels = []
+        for ident, item in by_status[status]:
+            labels.append(f"{ident}: {item.get('title', '')}")
+        print(f"  {status}: {'; '.join(labels)}")
+    if not tasks:
+        print("  none")
+
+    queued = [row for row in state.get("actions", []) if row.get("status") == "queued"]
+    print("queued actions:")
+    for row in queued:
+        print(f"  {row.get('id')} {row.get('action')} {row.get('task')}: {_grant_command(session.folder, row)}")
+    if not queued:
+        print("  none")
+
+    grants = state.get("grants") or {}
+    print("grants:")
+    now = session.clock()
+    for ident, grant in grants.items():
+        expires = grant.get("expires")
+        status = ("revoked" if grant.get("revoked") else
+                  "expired" if expires is not None and expires <= now else "active")
+        limits = grant.get("limits") or {}
+        limit_text = ", ".join(f"{key}={'$' if key == 'amount' else ''}{limits[key]}"
+                               for key in ("branch", "version", "amount") if key in limits) or "none"
+        print(f"  {ident}: {status}; actions {', '.join(grant.get('actions') or ()) or 'none'}; "
+              f"tasks {', '.join(grant.get('tasks') or ()) or 'none'}; limits {limit_text}; "
+              f"spent {_money(grant.get('spent'))}; "
+              f"expires {_local_time(expires) if expires is not None else 'none'}")
+    if not grants:
+        print("  none")
+
+    recent = [row for row in state.get("journal", []) if isinstance(row, dict) and row.get("reason")][-5:]
+    print("last five succession events:")
+    for row in recent:
+        reason = row.get("reason", "")
+        if row.get("event") == "chair":
+            reason = f"{row.get('previous')} -> {row.get('chair')}: {reason}"
+        print(f"  {_local_time(row.get('at'))} {row.get('event', 'event')} "
+              f"epoch {row.get('epoch', '?')}: {reason}")
+    if not recent:
+        print("  none")
+
+
+def _start(args, config, core, clock):
+    workspace = Path.cwd()
+    ok, top = core.git_ok(workspace, "rev-parse", "--show-toplevel")
+    if not ok or not top.strip():
+        raise SessionError("`session start` must run inside a Git checkout.")
+    if main := core.main_checkout(workspace):
+        raise SessionError(f"`session start` must run in the main checkout {main}, not a linked worktree.")
+    checkout = Path(top.strip()).resolve()
+    chairs = _split(args.chairs)
+    enabled = _enabled_members(config)
+    unavailable = list(dict.fromkeys(name for name in chairs if name and name not in enabled))
+    if unavailable:
+        raise SessionError(f"Unknown or disabled session chairs: {', '.join(unavailable)}. "
+                           f"Enabled members: {', '.join(enabled) or 'none'}.")
+    limits = {}
+    if args.soft_percent is not None:
+        limits["soft_percent"] = _soft_percent(args.soft_percent)
+    now = clock()
+    folder = checkout / ".council" / "sessions" / (
+        f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}-{_slug(args.objective)}")
+    Session.create(core, folder, checkout, args.objective, chairs, constraints=args.constraint,
+                   clock=clock, **limits)
+    print(folder)
+
+
+def _run(args, config, core, clock):
+    action = args.action
+    if action in OWNER_COMMANDS and not getattr(args, "user_confirmed", False):
+        raise SessionError(f"`session {action}` needs the user's confirmation: ask them, then pass "
+                           "--user-confirmed.")
+    if action == "start":
+        return _start(args, config, core, clock)
+
+    session = Session(core, Path(args.dir), clock)
+    if action == "status":
+        state = session.read()
+        if args.json:
+            print(json.dumps(state, indent=2, allow_nan=False))
+        else:
+            _display(session, state)
+        return None
+
+    if action == "pause":
+        session.pause(True)
+    elif action == "unpause":
+        session.pause(False)
+    elif action == "cancel":
+        session.cancel()
+    elif action == "prefer":
+        session.prefer(None if args.name == "none" else args.name)
+    elif action == "retry":
+        session.retry(args.name)
+    elif action == "grant":
+        limits = {key: getattr(args, key) for key in ("branch", "version", "amount")
+                  if getattr(args, key) is not None}
+        expires = None
+        if args.expires_hours is not None:
+            hours = _positive_number(args.expires_hours, "Expiry duration in hours")
+            expires = clock() + hours * 3600
+            if not math.isfinite(expires):
+                raise SessionError("Expiry duration in hours must be a finite positive number.")
+        tasks = _split(args.tasks) if args.tasks is not None else ()
+        print(session.grant(_split(args.actions), tasks=tasks, phase=args.phase, limits=limits,
+                            expires=expires))
+    elif action == "revoke":
+        session.revoke(args.grant)
+    elif action == "ack":
+        session.acknowledge(args.chairman, args.epoch)
+    elif action == "renew":
+        session.renew(args.chairman, args.epoch)
+    elif action == "checkpoint":
+        notes = ""
+        if args.notes is not None:
+            try:
+                notes = Path(args.notes).read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise SessionError(f"Cannot read notes file {args.notes}: {exc}") from exc
+        session.checkpoint(args.chairman, args.epoch, notes)
+    elif action == "record":
+        session.record(args.chairman, args.epoch, args.kind, args.text)
+    elif action == "add-task":
+        needs = _split(args.needs) if args.needs is not None else ()
+        session.add_task(args.chairman, args.epoch, args.id, args.title, phase=args.phase, needs=needs)
+    elif action == "finish-task":
+        session.finish_task(args.chairman, args.epoch, args.id, args.result)
+    elif action == "reconcile":
+        session.reconcile(args.chairman, args.epoch, args.assignment, args.note)
+    elif action == "request":
+        details = {key: getattr(args, key) for key in ("branch", "version", "amount")
+                   if getattr(args, key) is not None}
+        row = session.request_action(args.chairman, args.epoch, args.id, args.requested_action,
+                                     gate_passed=args.gate_passed, commit=args.commit or "", **details)
+        print(f"{row['id']} {row['status']}")
+    elif action == "use-action":
+        session.use_action(args.chairman, args.epoch, args.requested_action, args.commit or "")
+    elif action == "withdraw-action":
+        session.withdraw_action(args.chairman, args.epoch, args.requested_action)
+    elif action == "complete":
+        session.complete(args.chairman, args.epoch)
+    else:
+        raise SessionError(f"Unknown session command: {action}")
+
+
+def run(args, config, core, clock=time.time) -> int:
+    try:
+        _run(args, config, core, clock)
+    except SessionError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return 0

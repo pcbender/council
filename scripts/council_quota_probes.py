@@ -236,6 +236,20 @@ def _model_ids(rows, field: str) -> list[str]:
                    and isinstance(ident := row.get(field), str) and SAFE_ID.fullmatch(ident)})
 
 
+def _catalog_efforts(rows, field: str) -> dict:
+    """Extract native options only when the CLI actually supplies them."""
+    result = {}
+    for row in rows if isinstance(rows, list) else ():
+        ident = _dict(row).get(field)
+        if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident):
+            continue
+        choices = row.get("supportedReasoningEfforts" if field == "model" else "supportedEffortLevels")
+        if isinstance(choices, list):
+            values = [c.get("reasoningEffort") if isinstance(c, dict) else c for c in choices]
+            result[ident] = list(dict.fromkeys(v for v in values if isinstance(v, str) and SAFE_ID.fullmatch(v)))
+    return result
+
+
 def _local_auth(member: str, exe: str, env: dict, deadline: float) -> AuthEvidence | None:
     source = {"codex": "codex login status", "claude": "claude auth status"}.get(member)
     if not source:
@@ -312,6 +326,8 @@ def _codex(exe: str, env: dict, deadline: float, models: list, metadata: dict) -
             with contextlib.suppress(_ProbeError):
                 catalog = request(3, "model/list", params={"includeHidden": False, "limit": 100})
                 metadata["available_models"] = _model_ids(catalog.get("data"), "model")
+                if metadata.get("include_efforts"):
+                    metadata["effort_options"] = _catalog_efforts(catalog.get("data"), "model")
 
     by_id = _dict(result.get("rateLimitsByLimitId"))
     buckets = {}
@@ -412,6 +428,8 @@ def _claude(exe: str, env: dict, deadline: float, models: list, metadata: dict) 
             metadata["available_models"] = available
             models.extend(available)
         usage = control("usage", {"subtype": "get_usage", "skip_behaviors": True})
+        if metadata.get("include_efforts"):
+            metadata["effort_options"] = _catalog_efforts(initialized.get("models"), "value")
 
     if usage.get("rate_limits_available") is False:
         raise _ProbeError("provider reports rate limits unavailable")
@@ -452,7 +470,7 @@ def probe_quota(member: str, executable: str, env: dict, **kwargs) -> dict:
 
 def _probe_quota(member: str, executable: str, env: dict, *, timeout: float = PROBE_TIMEOUT,
                  deadline: float | None = None, models=(), catalog: bool = False,
-                 observe_default: bool = False) -> dict:
+                 observe_default: bool = False, include_efforts: bool = False) -> dict:
     source, probe = {"codex": ("codex app-server account/rateLimits/read", _codex),
                      "gemini": ("agy /usage", _gemini),
                      "claude": ("claude get_usage", _claude)}.get(member, ("none", None))
@@ -462,6 +480,8 @@ def _probe_quota(member: str, executable: str, env: dict, *, timeout: float = PR
                     auth=auth_evidence(member, source, "not_checked"))
     deadline = time.monotonic() + timeout if deadline is None else deadline
     metadata = {"catalog": catalog, "observe_default": observe_default}
+    if include_efforts:
+        metadata["include_efforts"] = True
     evidence = auth_evidence(member, source)
     try:
         evidence = _local_auth(member, executable, env, deadline) or evidence
@@ -484,5 +504,6 @@ def _probe_quota(member: str, executable: str, env: dict, *, timeout: float = PR
         return dict(snapshot, status="unavailable", reason="probe failed", auth=evidence)
     metadata.pop("catalog")
     metadata.pop("observe_default")
+    metadata.pop("include_efforts", None)
     evidence = metadata.pop("auth", evidence)
     return dict(snapshot, status="live", observed_at=time.time(), buckets=buckets, auth=evidence, **metadata)

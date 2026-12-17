@@ -53,6 +53,9 @@ def add_command(sub, tiers, workers):
             p.add_argument("--fingerprint", required=True, help="Reviewed staged fingerprint")
             if action == "return":
                 p.add_argument("--feedback", required=True, help="Revision instructions")
+        if action in ("dispatch", "answer", "resume", "review", "return"):
+            p.add_argument("--ignore-quota", action="store_true",
+                           help="skip Council quota preflight and let the provider enforce its limits")
 
 
 def number(value):
@@ -132,12 +135,12 @@ def settings_error(args):
             return f"--{flag} cannot be empty."
         if not args.member:
             return f"--{flag} requires --member because its values are provider specific."
-    if args.effort is not None and args.member in ("ollama", "openrouter"):
-        return f"{args.member} has no effort setting. Use --model or --tier."
+    if args.effort is not None and args.member == "ollama":
+        return "ollama has no effort setting. Use --model or --tier."
     return None
 
 
-def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=None):
+def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=None, ignore_quota=False):
     members, delegates, _ = core._roster(chair, config, True)
     workers = []
     for row in members + delegates:
@@ -169,9 +172,9 @@ def capacity(core, config, chair, tier, reserved=(), *, self_task=False, task=No
             reason = row["status"]
         elif row["usage"]["cooldown_remaining_s"]:
             reason = "cooldown"
-        elif status == "exhausted":
+        elif not ignore_quota and status == "exhausted":
             reason = status
-        elif peak is not None and (peak >= 95 or (peak >= 90 and tier != "deep")):
+        elif not ignore_quota and peak is not None and (peak >= 95 or (peak >= 90 and tier != "deep")):
             reason = "reserve subscription capacity"
         else:
             try:
@@ -278,7 +281,7 @@ def show(args, workers, tasks, billing, budget):
         if t.get("worktree"):
             print(f"  {t['worktree']} | {t['report']}")
         if t.get("billing"):
-            print(f"  OpenRouter this round: {t['billing']}")
+            print("  OpenRouter this round:", {k: v for k, v in t["billing"].items() if k != "generations"})
         if t.get("question"):
             print(f"  {t['question']}")
 
@@ -346,7 +349,8 @@ An acceptance binds you to the stated allowed paths. Ask about scope changes.
             result = core.council_openrouter.execute(
                 scratch, prompt, dict(cfg, _read_only=True, max_requests=1,
                                      _budget=Budget(core, folder, task["id"])),
-                core.RunResult(member=member, ok=False, model_used=model), timeout, core._run_plain, lambda: None)
+                core.RunResult(member=member, ok=False, model_used=model, effort_used=effort), timeout,
+                core._run_plain, lambda: None)
         else:
             result = core.run_member(member, file, scratch, scratch, cfg, timeout,
                                      write=False, model=model, effort=effort)
@@ -465,7 +469,8 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
     excluded = set(task["authors"]) | {args.chairman}
     if ledger:
         excluded.update(core.barred_reviewers(ledger))
-    workers = capacity(core, config, args.chairman, "standard")
+    ignore_quota = getattr(args, "ignore_quota", False)
+    workers = capacity(core, config, args.chairman, "standard", ignore_quota=ignore_quota)
     candidates = [w for w in workers if w["name"] in core.CLOUD_MEMBERS and w["name"] not in excluded]
     if ledger and ledger["policy"]["reviewers"] and not requested:
         candidates = [w for w in candidates if w["name"] in ledger["policy"]["reviewers"]]
@@ -475,7 +480,9 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
         core._write_utf8_atomic(brief, "Check acceptance criteria and blocking defects.\n" + task["brief"])
         options = core.build_parser().parse_args([
             "review", "--member", name, "--workspace", str(wt), "--brief", str(brief),
-            "--chairman", args.chairman, *(["--epoch", str(args.epoch)] if ledger else [])])
+            "--chairman", args.chairman,
+            *(["--ignore-quota"] if ignore_quota else []),
+            *(["--epoch", str(args.epoch)] if ledger else [])])
         if core.cmd_run(options, config, kind="review"):
             raise ValueError("Review failed. Retry swarm review.")
         current(core, folder, args, ledger)
@@ -704,13 +711,15 @@ def execute(core, args, config, folder, ledger, scope):
         roster_config = dict(config, members={}, chair_hosts={},
                              delegates={"openrouter": config.get("delegates", {}).get("openrouter")})
         pinned = "openrouter"
+    ignore_quota = getattr(args, "ignore_quota", False)
     workers = capacity(core, roster_config, args.chairman, task["tier"], reserved,
-                       self_task=pinned == args.chairman, task=task)
+                       self_task=pinned == args.chairman, task=task, ignore_quota=ignore_quota)
     if pinned == args.chairman:
         excluded = core.barred_reviewers(ledger) if ledger else set()
         if not any(w["name"] in core.CLOUD_MEMBERS and w["name"] != pinned
                    and w["name"] not in excluded and w["name"] not in task["authors"]
-                   and not w["excluded"] for w in capacity(core, config, args.chairman, "standard")):
+                   and not w["excluded"]
+                   for w in capacity(core, config, args.chairman, "standard", ignore_quota=ignore_quota)):
             raise ValueError("No independent reviewer available for chair work.")
     if args.action == "resume" and not task["router_only"] and task["state"] != "queued":
         workers = [w for w in workers if w["name"] != task["worker"]]

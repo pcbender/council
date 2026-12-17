@@ -187,6 +187,8 @@ Minimize sensitive data. Record references and structured metrics rather than co
 
 ## 6. Learning and allocation
 
+The [resource management design](plans/resource-management.md) starts with a fixed roster and proposes how to discover model and effort options, reserve concurrent sessions against shared quotas, preserve reviewer independence and control metered spending.
+
 Start with descriptive statistics and advisory recommendations. Track comparable cohorts and sample sizes by task type, language, scope, resource version and workflow. Separate execution failures from implementation failures. Avoid comparing unadjusted success rates where one worker receives systematically easier tasks.
 
 Track first-pass acceptance, verified quality, rework, duration, expenditure, human intervention, escaped defects and customer outcomes. Evaluate reviewer effectiveness with confirmed findings, not raw finding counts. Model changes and toolchain changes can invalidate previous comparisons; use recency and version-aware profiles.

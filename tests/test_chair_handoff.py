@@ -1776,10 +1776,176 @@ class ChairHandoffTest(unittest.TestCase):
 
         for name in ("chair.json", "chair.lock", "op-abc.oplock"):
             self.assertEqual(policy_gate.check_file_tool(str(self.run_dir / name), self.repo)[0], "deny")
-        for action in ("offer", "accept", "cancel"):
+        for action in ("handoff", "offer", "accept", "cancel"):
             command = f'python "C:\\x\\scripts\\council.py" chair {action} --dir r'
             self.assertEqual(policy_gate.check_shell(command, self.repo)[0], "ask")
         self.assertIsNone(policy_gate.check_shell("python scripts/council.py chair status --dir r", self.repo))
+
+    # -- handoff: written notes plus a visible successor -----------------------
+    def handoff(self, *extra, chair="claude", to="codex", opened=None, error=None):
+        """Run `chair handoff` with the window mocked; `opened` collects each launch."""
+        notes = self.repo.parent / "notes.md"
+        if not notes.exists():
+            notes.write_text("Finish the parser. One test still fails.\n", encoding="utf-8")
+
+        def open_visible(argv, cwd, env):
+            if opened is not None:
+                opened.append((argv, cwd, env))
+            if error:
+                raise error
+            return 4242
+
+        with patch.object(council, "can_open_window", return_value=True), \
+                patch.object(council, "open_visible", side_effect=open_visible):
+            return self.cli("chair", "handoff", "--chairman", chair, "--to", to, "--notes", notes, *extra)
+
+    def session_runs(self):
+        return sorted((self.repo / ".council" / "runs").glob("*-handoff"))
+
+    def test_session_handoff_opens_successor_which_then_takes_the_chair(self):
+        (self.repo / "a.txt").write_text("uncommitted work\n")
+        opened = []
+        code, out = self.handoff("--user-confirmed", opened=opened)
+        self.assertEqual(code, 0, out)
+        (self.run_dir,) = self.session_runs()
+        self.assertEqual((self.ledger()["chair"], self.ledger()["offer"]["to"]), ("claude", "codex"))
+        ((argv, cwd, _),) = opened
+        self.assertEqual((argv[0], len(argv), cwd), ("stub", 2, self.repo))
+        self.assertIn(f".council/runs/{self.run_dir.name}/handoff-e1.md", argv[1])
+        self.assertRegex(argv[1], r"^[A-Za-z0-9 ./_-]+$")  # survives a .cmd shim unquoted
+        text = (self.run_dir / "handoff-e1.md").read_text(encoding="utf-8")
+        self.assertIn("Finish the parser.", text)
+        self.assertIn(f"--offer {self.ledger()['offer']['id']}", text)
+        out = self.ok(*self.accept())  # no --accept-drift: the dirty tree is the baseline
+        self.assertIn("continue the session from the handoff notes", out)
+        self.assertEqual((self.ledger()["chair"], self.ledger()["epoch"]), ("codex", 2))
+
+    def test_handoff_can_be_passed_on_from_the_successor(self):
+        self.handoff("--user-confirmed")
+        (self.run_dir,) = self.session_runs()
+        self.ok(*self.accept())
+        code, out = self.handoff("--dir", self.run_dir, "--epoch", 2, "--user-confirmed", chair="codex", to="claude")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.run_dir / "handoff-e2.md").is_file())
+        self.ok(*self.accept("claude", 2))
+        self.assertEqual(self.ledger()["chairs"], ["claude", "codex", "claude"])
+
+    def test_second_session_handoff_opens_no_second_window(self):
+        opened = []
+        self.handoff("--user-confirmed", opened=opened)
+        code, out = self.handoff("--user-confirmed", opened=opened)
+        self.assertEqual(code, 2)
+        self.assertIn("already pending", out)
+        self.assertEqual((len(opened), len(self.session_runs())), (1, 1))
+        (self.run_dir,) = self.session_runs()
+        code, out = self.handoff("--dir", self.run_dir, "--epoch", 1, "--user-confirmed", opened=opened)
+        self.assertEqual((code, len(opened)), (2, 1), out)
+
+    def test_offer_pending_on_another_run_refuses_either_kind_of_handoff(self):
+        self.init()
+        self.offer("gemini")
+        other, opened = self.run_dir.with_name("h2"), []
+        other.mkdir()
+        self.ok("chair", "init", "--dir", other, "--chairman", "claude")
+        for extra in ((), ("--dir", other, "--epoch", 1)):
+            code, out = self.handoff("--user-confirmed", *extra, opened=opened)
+            self.assertEqual(code, 2, out)
+            self.assertIn("already pending", out)
+        self.assertEqual((opened, self.session_runs()), ([], []))
+
+    def test_failed_launch_keeps_the_chair_and_can_be_retried(self):
+        code, out = self.handoff("--user-confirmed", error=OSError("it exited at once with code 1"))
+        self.assertEqual(code, 2)
+        self.assertIn("claude is still chair", out)
+        (self.run_dir,) = self.session_runs()
+        self.assertEqual((self.ledger()["chair"], self.ledger()["epoch"], self.ledger()["offer"]), ("claude", 1, None))
+        code, out = self.handoff("--dir", self.run_dir, "--epoch", 1, "--user-confirmed")
+        self.assertEqual(code, 0, out)
+
+    def test_handoff_of_a_run_keeps_its_policy_and_next_action(self):
+        self.init("--votes", "1", "--next", "review step2")
+        code, out = self.handoff("--dir", self.run_dir, "--epoch", 1, "--user-confirmed")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.ledger()["policy"]["votes"], self.ledger()["progress"]["next_action"]),
+                         (1, "review step2"))
+        self.assertEqual(self.session_runs(), [])
+        self.refused("pending", *self.run_cmd("consult", "gemini"))
+
+    def test_refused_handoff_creates_and_opens_nothing(self):
+        opened = []
+        (self.repo.parent / "empty.md").write_text(" \n")
+        cases = [((), {}, "user's confirmation"),
+                 (("--user-confirmed", "--notes", self.repo.parent / "empty.md"), {}, "is empty"),
+                 (("--user-confirmed",), {"to": "claude"}, "already the chair"),
+                 (("--user-confirmed", "--dir", self.run_dir), {}, "--epoch together")]
+        for extra, names, text in cases:
+            with self.subTest(text):
+                code, out = self.handoff(*extra, opened=opened, **names)
+                self.assertEqual(code, 2, out)
+                self.assertIn(text, out)
+        self.ok("chair", "report", "--member", "codex", "--reason", "quota")
+        code, out = self.handoff("--user-confirmed", opened=opened)
+        self.assertEqual(code, 2)
+        self.assertIn("cooldown", out)
+        self.assertEqual((opened, self.session_runs()), ([], []))
+
+    def test_session_handoff_refuses_beside_running_work(self):
+        self.init()
+        opened = []
+        real = council.load_ledger
+
+        def running(run_dir):
+            return {**real(run_dir), "ops": [{"id": "x", "status": "running"}]}
+
+        with patch.object(council, "load_ledger", side_effect=running), \
+                patch.object(council, "op_live", return_value=True):
+            code, out = self.handoff("--user-confirmed", opened=opened)
+        self.assertEqual(code, 2)
+        self.assertIn("still running", out)
+        self.assertEqual((opened, self.session_runs()), ([], []))
+
+    def test_handoff_without_a_window_prints_the_first_prompt(self):
+        opened = []
+        code, out = self.handoff("--user-confirmed", "--no-launch", opened=opened)
+        self.assertEqual((code, opened), (0, []), out)
+        self.assertIn("with this first prompt", out)
+        (self.run_dir,) = self.session_runs()
+        self.assertEqual(self.ledger()["offer"]["to"], "codex")
+
+    def test_successor_session_is_interactive_and_has_no_parent_identity(self):
+        self.assertEqual(council.successor_argv("claude", "c", "p"), ["c", "p"])
+        self.assertEqual(council.successor_argv("codex", "c", "p"), ["c", "p"])
+        self.assertEqual(council.successor_argv("gemini", "c", "p"), ["c", "--prompt-interactive", "p"])
+        parent = {"CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "cli", "CODEX_THREAD_ID": "t", "ANTIGRAVITY_X": "1",
+                  "COUNCIL_CHAIRMAN": "claude", "OPENAI_API_KEY": "k", "GIT_CONFIG_COUNT": "0", "GIT_DIR": "d",
+                  "ANTHROPIC_AUTH_TOKEN": "k", "OPENROUTER_API_KEY": "own", "CODEX_HOME": "h", "MY_SETTING": "kept"}
+        with patch.dict(os.environ, parent):
+            env = council.successor_env()
+        self.assertEqual({k: env[k] for k in parent if k in env}, {"CODEX_HOME": "h", "MY_SETTING": "kept", "OPENROUTER_API_KEY": "own"})
+        self.assertIsNone(council.detect_chairman(env))
+
+    @unittest.skipUnless(os.name == "nt", "opens a Windows console")
+    def test_launch_that_exits_at_once_is_a_failure(self):
+        with patch.object(council, "NEW_CONSOLE", 0x8):  # DETACHED_PROCESS: no window in tests
+            with self.assertRaisesRegex(OSError, "exited at once"):
+                council.open_visible([sys.executable, "-c", "raise SystemExit(3)"], self.repo, dict(os.environ))
+
+    @unittest.skipUnless(os.name == "nt", "opens a Windows console")
+    def test_launched_session_is_outside_our_process_tree(self):
+        # An agent's tool runner may kill its whole tree or job when `chair handoff` returns.
+        shim = self.repo / "a&b c" / "agent.cmd"  # an npm-style shim on an awkward path
+        shim.parent.mkdir()
+        shim.write_text(f'@"{sys.executable}" %*\r\n')
+        code = ("import os, pathlib, sys, time; pathlib.Path('child.txt').write_text("
+                "f'{os.getppid()}|{sys.argv[1]}|{os.environ[\"MY_SETTING\"]}'); time.sleep(5)")
+        (self.repo / "child.py").write_text(code)
+        with patch.object(council, "NEW_CONSOLE", 0x8):
+            council.open_visible([str(shim), "child.py", "first prompt"], self.repo,
+                                 {**os.environ, "MY_SETTING": "a=b c"})
+        parent, prompt, setting = (self.repo / "child.txt").read_text().split("|")
+        self.assertNotEqual(int(parent), os.getpid())
+        self.assertEqual((prompt, setting), ("first prompt", "a=b c"))
+        time.sleep(3)  # let it exit before its working directory is removed
 
 
 if __name__ == "__main__":

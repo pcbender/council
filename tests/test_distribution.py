@@ -59,6 +59,17 @@ class DistributionTest(unittest.TestCase):
                                 cwd=self.project, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_packaged_cli_lists_resources_offline(self):
+        release = self.bundle("1.2.3", "inventory")
+        payload = self.root / "inventory-install"
+        installer._unpack_release(release.read_bytes(), payload, "1.2.3")
+        result = subprocess.run([sys.executable, str(payload / "scripts" / "council.py"),
+                                 "resources", "--json"], cwd=self.project, capture_output=True, text=True,
+                                env=dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["mode"], "static")
+        self.assertFalse((payload / "scripts" / "__pycache__").exists())
+
     def test_packaged_cli_imports_the_report(self):
         self.assertIn(installer.REPORT_MODULE, installer.RELEASE_FILES)
         release = self.bundle("1.2.3", "report")

@@ -8,9 +8,9 @@
       "model": null,
       "extra_args": [],
       "tiers": {
-        "fast": { "model": null, "effort": "low" },
-        "standard": { "model": null, "effort": "medium" },
-        "deep": { "model": null, "effort": "high" }
+        "fast": { "model": "gpt-6-luna", "effort": "low" },
+        "standard": { "model": "gpt-6.2-astra", "effort": "medium" },
+        "deep": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "role": "Adversarial code reviewer: correctness, edge cases, concurrency, bugs, security."
     },
@@ -20,9 +20,9 @@
       "model": null,
       "extra_args": [],
       "tiers": {
-        "fast": { "model": null, "effort": "low" },
-        "standard": { "model": null, "effort": "low" },
-        "deep": { "model": null, "effort": "high" }
+        "fast": { "model": "gemini-4-hydrogen-low", "effort": "low" },
+        "standard": { "model": "gemini-4-hydrogen-medium", "effort": "medium" },
+        "deep": { "model": "gemini-4-neon-high", "effort": "high" }
       },
       "role": "Whole-repo critic: architecture, consistency with the rest of the codebase, what was missed."
     },
@@ -40,6 +40,13 @@
     }
   },
   "delegates": {
+    "openrouter": {
+      "tiers": {
+        "fast": { "model": "deepseek/deepseek-v4-flash" },
+        "standard": { "model": "qwen/qwen3-coder-next" },
+        "deep": { "model": "deepseek/deepseek-v4-pro" }
+      }
+    },
     "ollama": {
       "enabled": true,
       "base_url": "http://127.0.0.1:11434",

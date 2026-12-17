@@ -95,6 +95,10 @@ Do not relax gate requirements to collect more telemetry or make the baseline lo
 
 Begin with a curated resource catalog, role-specific evidence and a decision log including dissent. Record advice before outcomes. Compare the capacity rule with a simple statistical alternative on matched tasks under approved time, quota and cash limits. Predeclare worthwhile rework reduction and quality, cost and latency bounds. Use independent scoring and stop on policy violations. Shadow predictions alone cannot establish what an unchosen worker would have done. Apply the same safeguards to adaptive membership.
 
+**Dynamic resource fitting (0.5).** Use the [resource management design](plans/resource-management.md) to compare recommendations with the static tier presets. Record requested and observed models, effort, runtime, funding source and quota pool separately. Qualify each combination by task and role, including Claude through Antigravity as a separate access path. Keep related model families visible to independence checks.
+
+First explain eligible choices and exclusions without dispatching. Then run a shadow scheduler against real assignments, accounting for shared quotas, concurrent sessions, reviewer capacity, local hardware and spending limits. Compare accepted outcomes, rework, cost and latency with the static baseline in controlled trials. Require independent evaluation, explicit approval, atomic reservations and a tested return to static presets before enabling automatic selection. Preserve the trusted-release boundary throughout.
+
 **0.6:** build on F-009 manual owner feedback records; define requirement identities; extend Rank with feedback evidence, cost, deadlines and dependencies; connect released features to post-release signals; keep prioritization and acceptance separate. Automated import (for example GitHub issues) only after its quarantine, privacy, deletion and attribution requirements are specified and a real external source exists.
 
 Trial a guided one-subscription handoff with a novice. Compare the brief and acceptance examples with a native CLI session. Show missing reviewers before dispatch. Defer solo draft writes until the owner defines permitted scope and the trial demonstrates value. Preserve all existing gates.
@@ -102,6 +106,8 @@ Trial a guided one-subscription handoff with a novice. Compare the brief and acc
 **0.7:** define release plans, quota and metered-cost units and forecast snapshots; build a simple dependency-aware estimation baseline; expose scenarios for scope, budget and deadline; log actuals and calibrate uncertainty; report when evidence is insufficient. Do not report per-task subscription cost as measured.
 
 **0.8 (evidence-gated):** build a capability registry and inventory; propose product-specific provisioning; approve changes; verify installed versions and test readiness; ensure safe reruns and recovery. Prefer integrations with existing build and CI tools. Includes F-002 and F-003.
+
+**Automatic chairman succession (owner priority, 2026-12-16).** Brought forward from 0.9 as an opt-in track. See the [succession plan](plans/chairman-succession.md). Unattended use on real work still waits for F-010 and B-04.
 
 **0.9 (evidence-gated):** establish durable queue and task dependencies, resource leases and scheduling; define supervised/managed/autonomous authorization; recover interrupted operations using the existing ownership ledger; enforce budget and time constraints; test failure paths.
 
