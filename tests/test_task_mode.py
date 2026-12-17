@@ -680,6 +680,29 @@ class TaskModeTest(unittest.TestCase):
         self.assertEqual(rec["status"], "VIOLATION")
         self.assertTrue(any("main checkout worktree" in v for v in rec["violations"]))
 
+    def run_moving_refs(self, *refs):
+        moves = "; ".join(f"subprocess.run(['git', '-C', str(Path.cwd().parents[2]), 'update-ref', "
+                          f"{ref!r}, 'HEAD'], check=True)" for ref in refs)
+        (self.bin / "stub.py").write_text(STUB.replace(
+            'elif mode == "protected":', f'elif mode == "moverefs":\n    import subprocess; {moves}\n'
+                                         'elif mode == "protected":'))
+        _, rec = self.run_task("moverefs")
+        for ref in refs:  # the stub really moved it
+            self.assertEqual(council.git(self.repo, "rev-parse", ref), council.git(self.repo, "rev-parse", "HEAD"))
+        return rec
+
+    def test_background_prefetch_is_not_a_violation(self):
+        old = council.git(self.repo, "commit-tree", "HEAD^{tree}", "-m", "old").strip()
+        council.git(self.repo, "update-ref", "refs/prefetch/remotes/origin/main", old)
+        rec = self.run_moving_refs("refs/prefetch/remotes/origin/main", "refs/prefetch/remotes/origin/new")
+        self.assertEqual((rec["status"], rec["violations"]), ("DONE", []))
+
+    def test_other_refs_stay_strict_next_to_a_prefetch(self):
+        strict = ("refs/remotes/origin/main", "refs/prefetched/main", "refs/heads/refs/prefetch/main")
+        rec = self.run_moving_refs("refs/prefetch/remotes/origin/main", *strict)
+        self.assertEqual(rec["status"], "VIOLATION")
+        self.assertEqual(sorted(rec["violations"]), sorted(f"ref {ref} changed during the run" for ref in strict))
+
     def test_rename_into_protected_path(self):
         (self.repo / "src").mkdir()
         (self.repo / "src" / "old.yml").write_text("x\n")
