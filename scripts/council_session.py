@@ -23,6 +23,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 import uuid
 from fractions import Fraction
 from pathlib import Path
@@ -164,6 +165,15 @@ def _patiently(action):
             time.sleep(0.05)
 
 
+def _text(value, what: str, *, plain: bool = False) -> None:
+    """Refuse a value that is not text. A plain text has no control or format character other than a line break or
+    tab, so that it shows the owner exactly what is stored."""
+    if not isinstance(value, str) or not value.strip():
+        raise SessionError(f"{what} must be text.")
+    if plain and any(unicodedata.category(c).startswith("C") for c in value if c not in "\n\t"):
+        raise SessionError(f"{what} must be plain text: no control, format or escape characters.")
+
+
 class Session:
     def __init__(self, core, folder: Path, clock=time.time, work=None):
         self.core, self.folder, self.clock = core, Path(folder), clock
@@ -269,6 +279,7 @@ class Session:
     def record(self, chair: str, epoch: int, kind: str, value) -> None:
         if kind not in ("decisions", "questions", "tests"):
             raise SessionError(f"Unknown record: {kind}")
+        _text(value, "A record")  # objects in `decisions` are the owner's answers, which only `answer` writes
         with self._txn() as s:
             self._authorize(s, chair, epoch, during_succession=True)
             s[kind].append(value)
@@ -348,6 +359,16 @@ class Session:
             if row is None or row["status"] not in ("interrupted", "reported") or not note.strip():
                 raise SessionError("Only an interrupted or reported assignment is reconciled, with a note.")
             row.update(status="closed", note=note)
+
+    def ask_owner(self, chair: str, epoch: int, question: str) -> None:
+        """Stop the session until the owner answers. The chair's part ends here; whoever is chosen then continues."""
+        _text(question, "A question", plain=True)
+        with self._txn() as s:
+            self._authorize(s, chair, epoch)
+            if any(a["status"] in ("requested", "running") for a in s["assignments"].values()):
+                raise SessionError("Work is still running. Wait for its result before you stop the session.")
+            self._retire(s)
+            self._block(s, "question", question)
 
     def complete(self, chair: str, epoch: int) -> None:
         with self._txn() as s:
@@ -478,6 +499,15 @@ class Session:
             if chair is not None and chair not in s["mandate"]["chairs"]:
                 raise SessionError(f"{chair} is not in this session's mandate.")
             s["override"] = chair
+
+    def answer(self, text: str) -> None:
+        """The owner answers the question that stopped the session. It stays on record as a decision."""
+        _text(text, "An answer")
+        with self._txn() as s:
+            if s["state"] != "BLOCKED" or (s["blocked"] or {}).get("kind") != "question":
+                raise SessionError("The session is not waiting for an answer.")
+            s["decisions"].append({"question": s["blocked"]["reason"], "owner_answer": text})
+            self._begin(s, "the owner answered", "SELECT", "REACTIVATING")
 
     def retry(self, chair: str) -> None:
         """The owner fixed a member that kept failing."""
@@ -746,6 +776,8 @@ class Session:
                 self._sleep(s, rows)
 
     def _on_blocked(self, seen, agents):
+        if seen["blocked"]["kind"] == "question":
+            return  # only `answer` ends it
         if seen["blocked"]["kind"] == "no_chair":
             return self._on_hibernating(seen, agents)
         with self._step(seen) as s:

@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 
 from council_agents import load_agents
@@ -19,7 +20,8 @@ import council_supervisor
 from council_work import Work
 
 
-OWNER_COMMANDS = ("start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke")
+OWNER_COMMANDS = ("start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke",
+                  "answer")
 STOPPING_MAX_TICKS = 2
 
 
@@ -55,6 +57,8 @@ def add_command(sub) -> None:
     command("pause", "pause new work", owner=True)
     command("unpause", "resume paused work", owner=True)
     command("cancel", "cancel the session", owner=True)
+    parser = command("answer", "answer the question that stopped the session", owner=True)
+    parser.add_argument("--text", required=True)
     parser = command("prefer", "prefer a chair for the next selection, or 'none'", owner=True)
     parser.add_argument("name")
     parser = command("retry", "clear a member's failures and cooldown", owner=True)
@@ -175,16 +179,20 @@ def _grant_command(folder, row):
     return " ".join(parts)
 
 
-def _status_command(folder):
+def _session_command(action, folder):
     script = Path(__file__).resolve().with_name("council.py")
     return " ".join([
         "python",
         shlex.quote(str(script)),
         "session",
-        "status",
+        action,
         "--dir",
         shlex.quote(str(Path(folder).resolve())),
     ])
+
+
+def _status_command(folder):
+    return _session_command("status", folder)
 
 
 def _supervisor_line(session) -> str:
@@ -206,6 +214,14 @@ def _supervisor_line(session) -> str:
     return f"{sup_state} | {detail}"
 
 
+def _shown(text, indent: str = "") -> str:
+    """Text a model may have written, made safe for a terminal: every control or format character is shown as an
+    escape, and further lines are indented so that they cannot pass for lines of the status itself."""
+    lines = str(text).split("\n") if indent else [str(text)]
+    return f"\n{indent}".join("".join(c if not unicodedata.category(c).startswith("C") else repr(c)[1:-1] for c in line)
+                               for line in lines)
+
+
 def _display(session, state):
     lease = state.get("lease") or {}
     print(f"state: {state['state']}")
@@ -213,7 +229,12 @@ def _display(session, state):
     print(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
     print(f"supervisor: {_supervisor_line(session)}")
     blocked = state.get("blocked")
-    print(f"blocked: {blocked.get('kind', 'blocked') + ': ' + blocked.get('reason', '') if blocked else 'none'}")
+    if blocked:
+        print(f"blocked: {_shown(blocked.get('kind', 'blocked'))}: {_shown(blocked.get('reason', ''), '  | ')}")
+    else:
+        print("blocked: none")
+    if blocked and blocked.get("kind") == "question":
+        print(f"to answer: {_session_command('answer', session.folder)} --text '<your answer>' --user-confirmed")
     recovery = state.get("recovers_at")
     print(f"expected recovery: {_local_time(recovery) if recovery is not None else 'none'}")
 
@@ -279,7 +300,7 @@ def _display(session, state):
         if row.get("event") == "chair":
             reason = f"{row.get('previous')} -> {row.get('chair')}: {reason}"
         print(f"  {_local_time(row.get('at'))} {row.get('event', 'event')} "
-              f"epoch {row.get('epoch', '?')}: {reason}")
+              f"epoch {row.get('epoch', '?')}: {_shown(reason)}")
     if not recent:
         print("  none")
 
@@ -426,6 +447,8 @@ def _run(args, config, core, clock):
         session.prefer(None if args.name == "none" else args.name)
     elif action == "retry":
         session.retry(args.name)
+    elif action == "answer":
+        session.answer(args.text)
     elif action == "grant":
         limits = {key: getattr(args, key) for key in ("branch", "version", "amount")
                   if getattr(args, key) is not None}

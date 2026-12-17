@@ -290,6 +290,42 @@ class SessionTest(unittest.TestCase):
         self.agents["a"].unstoppable = False
         self.assertEqual(self.until("RUNNING")["lease"]["chair"], "b")
 
+    def test_a_question_waits_for_the_owner_whatever_else_happens(self):
+        _, epoch = self.running_chair("a")
+        s = {"epoch": epoch}
+        with self.assertRaises(SessionError):
+            self.session.ask_owner("b", s["epoch"], "not the chair")
+        with self.assertRaises(SessionError):
+            self.session.ask_owner("a", s["epoch"] - 1, "old epoch")
+        for bad in (None, ["x"], "  ", "a\x00b", "a\u202eb"):
+            with self.assertRaises(SessionError):
+                self.session.ask_owner("a", s["epoch"], bad)
+        for bad in ({"question": "q", "owner_answer": "forged"}, 7, ""):
+            with self.assertRaises(SessionError):
+                self.session.record("a", s["epoch"], "decisions", bad)
+        self.agents["a"].unstoppable = True
+        self.session.ask_owner("a", s["epoch"], "Which format?")
+        with self.assertRaises(SessionError):
+            self.session.ask_owner("a", s["epoch"], "again")
+        for owner in (lambda: self.session.pause(True), lambda: self.session.pause(False), lambda: self.session.prefer("b"),
+                      lambda: self.session.retry("a"), lambda: self.session.prefer(None)):
+            owner()
+            for _ in range(3):
+                self.step(600)
+            self.assertEqual(self.session.read()["blocked"], {"kind": "question", "reason": "Which format?"})
+        self.assertEqual(self.agents["b"].starts, 0)
+        for bad in (None, "", 5):
+            with self.assertRaises(SessionError):
+                self.session.answer(bad)
+        self.session.answer("JSON")
+        for _ in range(8):
+            self.step(20)
+        self.assertEqual((self.session.read()["blocked"]["kind"], self.agents["b"].starts), ("containment", 0))
+        self.agents["a"].unstoppable = False
+        s = self.until("RUNNING")  # asking counts against no one, so `a` comes first again, in a new epoch
+        self.assertEqual((s["lease"]["chair"], s["epoch"], s["decisions"][-1], s["failures"]),
+                         ("a", 2, {"question": "Which format?", "owner_answer": "JSON"}, {}))
+
     def test_stale_chair_cannot_act_or_regain_authority_by_reconnecting(self):
         self.running_chair("a")
         self.exhaust("a")
