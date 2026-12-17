@@ -123,29 +123,16 @@ def _trim_points(pts: list[dict], now_ts: float) -> list[dict]:
 
 def _insert_point(pts: list[dict], new_pt: dict) -> tuple[list[dict], float | None]:
     """Place a measured point by its observation time, returning (points, reset_cutoff)."""
-    earlier = [p for p in pts if p["at"] <= new_pt["at"]]
-    later = pts[len(earlier):]
-    if later and later[0]["used"] < new_pt["used"]:
-        return later, later[0]["at"]  # usage dropped after this observation: it and everything before it is superseded
-    if earlier and _is_reset(earlier[-1], new_pt, _latest_reset(earlier)):
-        return [new_pt, *later], new_pt["at"]
-    if not earlier:
-        return [new_pt, *later], None
-    last = earlier[-1]
+    if not pts:
+        return [new_pt], None
+    if _is_reset(pts[-1], new_pt, _latest_reset(pts)):
+        return [new_pt], new_pt["at"]
+    last = pts[-1]
     # A replacement that omits the reset time keeps the known future reset of the point it replaces.
     replacement = new_pt if new_pt["resets_at"] is not None else dict(new_pt, resets_at=last["resets_at"])
-    if new_pt["at"] == last["at"]:
-        if new_pt["used"] > last["used"]:
-            last = replacement
-        elif new_pt["resets_at"] is not None and (
-            last["resets_at"] is None
-            or (new_pt["used"] == last["used"] and new_pt["resets_at"] > last["resets_at"])
-        ):
-            last = dict(last, resets_at=new_pt["resets_at"])
-        return [*earlier[:-1], last, *later], None
-    if len(earlier) >= 2 and last["at"] - earlier[-2]["at"] < MIN_SPACING_SECONDS:
-        return [*earlier[:-1], replacement, *later], None
-    return [*earlier, new_pt, *later], None
+    if len(pts) >= 2 and last["at"] - pts[-2]["at"] < MIN_SPACING_SECONDS:
+        return [*pts[:-1], replacement], None
+    return [*pts, new_pt], None
 
 
 def _apply_reset_cutoffs(
@@ -456,6 +443,35 @@ def reading(member: str, account: str, model: str | None, snapshot: dict | None,
             or (watermark is not None and observed_at <= watermark)
         )
         obs_future = observed_at is not None and observed_at > now_ts
+        used_num = _finite(window.get("used_percent"))
+        used_valid = used_num is not None and used_num >= 0
+        exhausted = window.get("exhausted")
+        exhausted_valid = exhausted is None or isinstance(exhausted, bool)
+        is_exhausted = exhausted is True or (used_valid and used_num >= 100.0)
+        level = 100.0 if is_exhausted else (used_num if used_valid else None)
+        exact_latest_point = False
+        if (
+            is_live
+            and is_fresh
+            and not resets_past
+            and observed_at is not None
+            and (cutoff is None or observed_at > cutoff)
+            and watermark == observed_at
+            and pts
+            and pts[-1]["at"] == observed_at
+        ):
+            if is_exhausted:
+                expected_used, expected_resets = 100.0, resets_future
+            elif used_valid and resets_valid and exhausted_valid:
+                expected_used, expected_resets = used_num, resets_future
+            else:
+                expected_used, expected_resets = None, None
+            latest = pts[-1]
+            exact_latest_point = (
+                expected_used is not None
+                and latest["used"] == expected_used
+                and latest["resets_at"] == expected_resets
+            )
         is_fresh_exhausted = False
         has_usable_usage = False
         snap_used_obs: float | None = None
@@ -465,15 +481,9 @@ def reading(member: str, account: str, model: str | None, snapshot: dict | None,
         if not is_live:
             # A failed probe never looks healthy or projects, but keeps post-cutoff history's lower bound.
             cand = _history_bound_pool(pool_id, pts, bpts)
-        elif resets_past or obs_stale_or_older or obs_future:
+        elif resets_past or (obs_stale_or_older and not exact_latest_point) or obs_future:
             cand = _project_pool(pool_id, pts, now_ts, None, bound_pts=bpts)
         else:
-            used_num = _finite(window.get("used_percent"))
-            used_valid = used_num is not None and used_num >= 0
-            exhausted = window.get("exhausted")
-            exhausted_valid = exhausted is None or isinstance(exhausted, bool)
-            is_exhausted = exhausted is True or (used_valid and used_num >= 100.0)
-            level = 100.0 if is_exhausted else (used_num if used_valid else None)
             # A lower point taken strictly after this observation proves usage dropped since, so the
             # window says nothing about current use, however fresh or exhausted it looks.
             superseded = (
@@ -730,6 +740,19 @@ def remember(history, pool_readings, now: float) -> list[dict]:
 
     for pool_id in list(set(by_pool) | set(bounds)):
         _expire_pool_at(pool_id, now_ts)
+    for pool_id in list(set(by_pool) | set(bounds)):
+        if pool_id in by_pool:
+            by_pool[pool_id] = [
+                pt for pt in by_pool[pool_id] if now_ts - pt["at"] <= MAX_HISTORY_AGE_SECONDS
+            ]
+            if not by_pool[pool_id]:
+                del by_pool[pool_id]
+        if pool_id in bounds:
+            bounds[pool_id] = [
+                b for b in bounds[pool_id] if now_ts - b["at"] <= MAX_HISTORY_AGE_SECONDS
+            ]
+            if not bounds[pool_id]:
+                del bounds[pool_id]
 
     result: list[dict] = []
     for pts in by_pool.values():
