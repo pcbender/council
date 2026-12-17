@@ -3,8 +3,9 @@
 Status: draft, authority model decided by the owner, 2026-12-16. Implements the owner's specification "Automatic Chairman
 Succession and Resource Management". Extends backlog B-05. Phase 1 is implemented in
 `scripts/council_session.py`. The phase 2 runtime is implemented: `council.py session`, `session supervise` with
-`--detach`, process containment and a process-backed agent adapter. Its kill-and-recover tests with real processes are
-outstanding. No adapter for a real provider CLI exists yet (phase 3).
+`--detach`, process containment and a process-backed agent adapter. `tests/test_session_recovery.py` kills real chair and
+supervisor processes at each stage and checks that the session recovers. No adapter for a real provider CLI exists yet
+(phase 3).
 
 **Goal.** A user starts a session and walks away. Council works across successive chairs, hibernates when
 no chair has quota, and resumes by itself until the work is done or a person is really needed.
