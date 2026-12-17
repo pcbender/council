@@ -2,7 +2,7 @@
 
 `Session.tick` is the whole runtime step. It observes, takes at most one step and saves, so a runtime that
 dies anywhere simply ticks again. Effects on agents are idempotent and happen outside the state lock.
-No model is called here. Phase 1: exercised by mock agents only, with no command line yet.
+No model is called here; the command line lives in council_session_cli.py and the loop in council_supervisor.py.
 
 An agent adapter provides:
   status() -> {"auth": "ok"|"expired", "pools": [{"id", "used", "resets_at", "confidence"}]}
@@ -147,6 +147,17 @@ def ready_tasks(session: dict) -> list[str]:
             and all(tasks[n]["status"] == "done" for n in item["needs"])]
 
 
+def _patiently(action):
+    """Windows refuses to open or replace a file for the moment another process uses it."""
+    for attempt in range(40):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.05)
+
+
 class Session:
     def __init__(self, core, folder: Path, clock=time.time):
         self.core, self.folder, self.clock = core, Path(folder), clock
@@ -175,7 +186,7 @@ class Session:
 
     def read(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(_patiently(lambda: self.path.read_text(encoding="utf-8")))
             if data["version"] != 1 or data["state"] not in STATES:
                 raise ValueError("unsupported version or state")
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -191,11 +202,16 @@ class Session:
         except (TypeError, ValueError) as exc:
             raise SessionError(f"This cannot be stored exactly: {exc}") from exc
         tmp = self.path.with_name(f".session.{os.getpid()}.tmp")
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())  # a session must survive a reboot, not only a crash
-        self.core._replace_file(tmp, self.path)
+        try:
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())  # a session must survive a reboot, not only a crash
+            _patiently(lambda: self.core._replace_file(tmp, self.path))
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     @contextlib.contextmanager
     def _txn(self):

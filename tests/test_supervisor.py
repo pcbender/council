@@ -8,8 +8,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import council  # noqa: E402
 import council_supervisor as supervisor  # noqa: E402
 
 START = 1_700_000_000.0
@@ -184,6 +186,40 @@ class RunTests(unittest.TestCase):
         self.assertEqual(status["errors_in_a_row"], 0)
         self.assertIsNone(status["next_tick_at"])
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["runtime.json", "runtime.log"])
+
+    def test_final_status_is_written_when_a_reader_closes_the_file(self):
+        session = FakeSession(self.folder, ["RUNNING", "CANCELLED"])
+        replace, busy = os.replace, []
+
+        def refuse_at_first(src, dst):
+            if json.loads(Path(src).read_text(encoding="utf-8"))["state"] == "CANCELLED" and len(busy) < 3:
+                busy.append(dst)
+                raise PermissionError(13, "in use")
+            replace(src, dst)
+
+        with mock.patch.object(supervisor.os, "replace", refuse_at_first), \
+                mock.patch.object(supervisor.time, "sleep"):
+            self.run_with(session)
+        self.assertEqual(len(busy), 3)
+        self.assertEqual(read_status(session)["state"], "CANCELLED")
+
+    def test_a_refused_status_is_written_again_at_the_next_tick(self):
+        session = FakeSession(self.folder, ["SUCCESSION", "SUCCESSION"])
+        replace, refused = os.replace, []
+
+        def refuse_first_tick(src, dst):
+            if len(refused) < 20:
+                refused.append(dst)
+                raise PermissionError(13, "in use")
+            replace(src, dst)
+
+        with mock.patch.object(supervisor.os, "replace", refuse_first_tick), \
+                mock.patch.object(supervisor.time, "sleep"):
+            self.run_with(session, max_ticks=2)
+        self.assertEqual(len(refused), 20)
+        self.assertEqual(list(self.folder.glob("*.tmp")), [])
+        # The second tick comes one second later, long before a routine refresh is due.
+        self.assertEqual(read_status(session)["last_tick_at"], START + 1.0)
 
     def test_cancelled_returns_zero(self):
         session = FakeSession(self.folder, ["CANCELLED"])
@@ -577,6 +613,25 @@ class RunTests(unittest.TestCase):
         self.assertEqual(status["errors_in_a_row"], 1)
         self.assertEqual(status["last_tick_at"], START)
         self.assertEqual(status["next_tick_at"], START + 1.0)
+
+    def test_status_and_lock_helpers(self):
+        self.assertIsNone(supervisor.read_status(self.folder))
+        self.assertFalse(supervisor.lock_held(council, self.folder))
+        self.assertFalse(supervisor.lock_path(self.folder).exists())
+
+        supervisor.status_path(self.folder).write_text("{bad", encoding="utf-8")
+        self.assertIsNone(supervisor.read_status(self.folder))
+        supervisor.status_path(self.folder).write_text("[1, 2]", encoding="utf-8")
+        self.assertIsNone(supervisor.read_status(self.folder))
+        supervisor.status_path(self.folder).write_text(json.dumps({"state": "RUNNING"}), encoding="utf-8")
+        self.assertEqual(supervisor.read_status(self.folder), {"state": "RUNNING"})
+
+        with supervisor.acquire_lock(council, self.folder, timeout=0.1):
+            self.assertTrue(supervisor.lock_held(council, self.folder))
+            with self.assertRaises(TimeoutError):
+                with supervisor.acquire_lock(council, self.folder, timeout=0.05):
+                    pass
+        self.assertFalse(supervisor.lock_held(council, self.folder))
 
 
 if __name__ == "__main__":

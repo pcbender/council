@@ -11,12 +11,14 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
 import council_session  # noqa: E402
 from council_session import Session  # noqa: E402
 import council_session_cli as session_cli  # noqa: E402
+import council_supervisor  # noqa: E402
 
 
 class SessionCliTest(unittest.TestCase):
@@ -468,6 +470,153 @@ class SessionCliTest(unittest.TestCase):
         finally:
             subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(worktree)],
                            check=False, capture_output=True)
+
+    def test_status_displays_supervisor_states_and_keeps_json_unchanged(self):
+        folder = self.running("supervisor status line")
+        code, out, err = self.invoke("status", "--dir", folder)
+        self.assertEqual(code, 0, err)
+        self.assertIn("supervisor: not started", out)
+
+        tick_at = self.now + 42.0
+        status_payload = {
+            "pid": 12345,
+            "started_at": self.now,
+            "last_tick_at": tick_at,
+            "state": "RUNNING",
+            "errors_in_a_row": 2,
+            "next_tick_at": tick_at + 15.0,
+        }
+        council_supervisor.status_path(folder).write_text(json.dumps(status_payload), encoding="utf-8")
+        expected_tick = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(tick_at))
+
+        # Status file exists while lock is free -> explicitly says not running
+        code, out, err = self.invoke("status", "--dir", folder)
+        self.assertEqual(code, 0, err)
+        sup_line = next(line for line in out.splitlines() if line.startswith("supervisor:"))
+        self.assertIn("not running", sup_line)
+        self.assertIn("RUNNING", sup_line)
+        self.assertIn(expected_tick, sup_line)
+        self.assertIn("errors in a row: 2", sup_line)
+
+        # Status file exists while OS lock is held -> running state without 'not running'
+        with council_supervisor.acquire_lock(council, folder):
+            code, out, err = self.invoke("status", "--dir", folder)
+        self.assertEqual(code, 0, err)
+        sup_line = next(line for line in out.splitlines() if line.startswith("supervisor:"))
+        self.assertNotIn("not running", sup_line)
+        self.assertIn("RUNNING", sup_line)
+        self.assertIn(expected_tick, sup_line)
+        self.assertIn("errors in a row: 2", sup_line)
+
+        # --json output stays strictly the session record
+        code, out, err = self.invoke("status", "--dir", folder, "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), self.session().read())
+
+    def test_supervise_confirmation_validation_reloading_locking_and_ended_session(self):
+        folder = self.running("supervise cli")
+        agents_file = folder / "agents.json"
+        agents_file.write_text(json.dumps({"agents": {
+            chair: {"argv": [sys.executable, "-c", "pass"], "status_file": f"{chair}.json"}
+            for chair in ("a", "b", "c")
+        }}), encoding="utf-8")
+
+        # Owner confirmation required
+        self.assert_refused(
+            self.invoke("supervise", "--dir", folder, "--agents", agents_file),
+            "`session supervise` needs the user's confirmation: ask them, then pass --user-confirmed.",
+        )
+
+        # Bad agents file exits 2 at once without calling supervisor.run
+        bad_file = folder / "bad-agents.json"
+        bad_file.write_text(json.dumps({"agents": {"a": {"argv": [], "status_file": "a.json"}}}), encoding="utf-8")
+        with mock.patch.object(council_supervisor, "run", side_effect=AssertionError("should not run")):
+            self.assert_refused(
+                self.invoke("supervise", "--dir", folder, "--agents", bad_file, "--user-confirmed"),
+                "argv",
+            )
+
+        # Foreground returns supervisor.run exit code and make_agents reloads file on every call
+        seen_argv = []
+
+        def fake_run(session, make_agents, **_kwargs):
+            first = make_agents()
+            seen_argv.append(list(first["a"].argv))
+            agents_file.write_text(json.dumps({"agents": {
+                chair: {"argv": [sys.executable, "-c", "print(2)"], "status_file": f"{chair}.json"}
+                for chair in ("a", "b", "c")
+            }}), encoding="utf-8")
+            second = make_agents()
+            seen_argv.append(list(second["a"].argv))
+            return 4
+
+        with mock.patch.object(council_supervisor, "run", side_effect=fake_run):
+            code, _, err = self.invoke("supervise", "--dir", folder, "--agents", agents_file, "--user-confirmed")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(seen_argv, [[sys.executable, "-c", "pass"], [sys.executable, "-c", "print(2)"]])
+
+        # A held lock refuses the foreground loop; --detach only launches and leaves the decision to the child
+        with council_supervisor.acquire_lock(council, folder):
+            code_fg, _, err_fg = self.invoke("supervise", "--dir", folder, "--agents", agents_file, "--user-confirmed")
+            with mock.patch.object(session_cli.council_process, "start", return_value="token") as start:
+                code_bg, out_bg, err_bg = self.invoke("supervise", "--dir", folder, "--agents", agents_file,
+                                                      "--detach", "--user-confirmed")
+        self.assertEqual(code_fg, 3, err_fg)
+        self.assertIn("already running", err_fg)
+        self.assertEqual(code_bg, 0, err_bg)
+        self.assertIn("launched", out_bg)
+        self.assertNotIn("--detach", start.call_args.args[2])
+
+        # Ended session does not start supervisor
+        code, _, err = self.invoke("cancel", "--dir", folder, "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        with mock.patch.object(council_supervisor, "run", side_effect=AssertionError("should not run")):
+            code, out, err = self.invoke("supervise", "--dir", folder, "--agents", agents_file, "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        self.assertIn("already ended", out)
+
+        # Ended session with nothing left to stop returns 0 before validating --agents
+        missing_agents = folder / "does-not-exist.json"
+        with mock.patch.object(council_supervisor, "run", side_effect=AssertionError("should not run")):
+            code_fg, out_fg, err_fg = self.invoke(
+                "supervise", "--dir", folder, "--agents", missing_agents, "--user-confirmed"
+            )
+            code_bg, out_bg, err_bg = self.invoke(
+                "supervise", "--dir", folder, "--agents", missing_agents, "--detach", "--user-confirmed"
+            )
+        self.assertEqual(code_fg, 0, err_fg)
+        self.assertIn("already ended", out_fg)
+        self.assertEqual(code_bg, 0, err_bg)
+        self.assertIn("already ended", out_bg)
+
+    def test_supervise_ended_session_drains_retiring_and_reports_unconfirmed(self):
+        folder = self.running("ended drain")
+        agents_file = folder / "agents.json"
+        agents_file.write_text(json.dumps({"agents": {
+            chair: {"argv": [sys.executable, "-c", "pass"], "status_file": f"{chair}.json"}
+            for chair in ("a", "b", "c")
+        }}), encoding="utf-8")
+        session = self.session()
+        with session._txn() as state:
+            state["processes"].append({"agent": "a", "key": f"{state['id']}:1", "epoch": 1, "status": "open"})
+
+        code, _, err = self.invoke("cancel", "--dir", folder, "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(session.read()["processes"][0]["status"], "retiring")
+
+        # When stop cannot be confirmed, supervise ticks STOPPING and exits nonzero naming the process
+        seen_max_ticks = []
+
+        def unconfirmed_run(sess, make_agents, **kwargs):
+            seen_max_ticks.append(kwargs.get("max_ticks"))
+            return 4
+
+        with mock.patch.object(council_supervisor, "run", side_effect=unconfirmed_run):
+            code, _, err = self.invoke("supervise", "--dir", folder, "--agents", agents_file, "--user-confirmed")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(seen_max_ticks, [session_cli.STOPPING_MAX_TICKS])
+        self.assertIn("Could not confirm stopped", err)
+        self.assertIn("a (", err)
 
 
 if __name__ == "__main__":

@@ -518,6 +518,22 @@ class RegistryHistoryAndRateTest(unittest.TestCase):
         # An elapsed reset drops pre-reset points and leaves only the cutoff.
         self.assertEqual(reg.remember(h2, [], NOW + 3600), [_cutoff(p, NOW + 3600)])
 
+    def test_remember_enforces_max_history_age_after_final_expiry_pass(self):
+        pool_id = "acct-a/account/300"
+        reset = NOW + 5 * HOUR
+        old_at = NOW - 8 * DAY - 3600.0
+        incoming_at = NOW - 3600.0
+        incoming = _pool(pool_id, 50.0, reset, observed_at=incoming_at)
+        expected = [{"id": pool_id, "at": incoming_at, "used": 50.0, "resets_at": reset}]
+
+        # Rebuilding history at the incoming observation time can restore an old point; the final pass drops it.
+        old_point = {"id": pool_id, "at": old_at, "used": 10.0, "resets_at": None}
+        self.assertEqual(reg.remember([old_point], [incoming], NOW), expected)
+
+        # The same applies to an old stale bound restored by that rebuild.
+        old_bound = {"id": pool_id, "at": old_at, "bound": 20.0, "resets_at": None}
+        self.assertEqual(reg.remember([old_bound], [incoming], NOW), expected)
+
     def test_elapsed_reset_drops_earlier_none_reset_points_in_remember_and_reading(self):
         pool_id = "acct-a/account/300"
         other_id = "acct-a/other/10080"
@@ -1436,6 +1452,95 @@ class RegistryHistoryAndRateTest(unittest.TestCase):
         self.assertIsNone(reg.rate([_cutoff(pool_id, 1000.0)], pool_id, 1600.0))
         self.assertIsNone(reg.exhausts_at([_cutoff(pool_id, 1000.0)], pool_id, 0, 1600.0))
 
+    def test_reread_of_latest_measured_point_preserves_confidence(self):
+        pool_id = "acct-a/shared/300"
+        reset = NOW + 5 * HOUR
+        snap = _snap(
+            [_bucket("shared", "group", [_win(300, 20, resets_at=reset)], models=["model-a", "model-b"])],
+            observed_at=NOW - 10.0,
+        )
+        first = reg.reading("member-a", "acct-a", "model-a", snap, now=NOW)
+        self.assertEqual(first["pools"], [_pool(pool_id, 20.0, reset, "measured", observed_at=NOW - 10.0)])
+        history = json.loads(json.dumps(reg.remember([], first, NOW), allow_nan=False))
+
+        same_member = reg.reading("member-a", "acct-a", "model-a", snap, history=history, now=NOW)
+        self.assertEqual(same_member["pools"], [_pool(pool_id, 20.0, reset, "measured", observed_at=NOW - 10.0)])
+        second_member = reg.reading("member-b", "acct-a", "model-b", snap, history=history, now=NOW)
+        self.assertEqual(second_member["pools"], [_pool(pool_id, 20.0, reset, "measured", observed_at=NOW - 10.0)])
+        self.assertEqual(reg.remember(history, same_member, NOW), history)
+
+        # Exhausted windows also preserve measured confidence and their normalized 100% usage.
+        exhausted_snap = _snap(
+            [_bucket("shared", "group", [_win(300, 50, resets_at=reset, exhausted=True)],
+                     models=["model-a", "model-b"])],
+            observed_at=NOW - 5.0,
+        )
+        exhausted_first = reg.reading("member-a", "acct-a", "model-a", exhausted_snap, now=NOW)
+        self.assertEqual(exhausted_first["pools"],
+                         [_pool(pool_id, 100.0, reset, "measured", observed_at=NOW - 5.0)])
+        exhausted_history = reg.remember([], exhausted_first, NOW)
+        exhausted_again = reg.reading("member-a", "acct-a", "model-a", exhausted_snap,
+                                      history=exhausted_history, now=NOW)
+        self.assertEqual(exhausted_again["pools"],
+                         [_pool(pool_id, 100.0, reset, "measured", observed_at=NOW - 5.0)])
+
+    def test_reread_rejects_nonmatching_cutoff_and_stale_snapshots(self):
+        pool_id = "acct-a/account/300"
+        reset = NOW + 5 * HOUR
+        obs = NOW - 10.0
+
+        def snap(used, resets_at=reset, observed_at=obs):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])],
+                         observed_at=observed_at)
+
+        initial = reg.reading("claude", "acct-a", "m", snap(20), now=NOW)
+        self.assertEqual(initial["pools"], [_pool(pool_id, 20.0, reset, "measured", observed_at=obs)])
+        history = reg.remember([], initial, NOW)
+        self.assertEqual(history, [{"id": pool_id, "at": obs, "used": 20.0, "resets_at": reset}])
+
+        # Equal time with different usage does not become measured.
+        diff_usage = reg.reading("claude", "acct-a", "m", snap(25), history=history, now=NOW)
+        self.assertEqual(diff_usage["pools"], [_pool(pool_id, 20.0, reset, "unknown")])
+
+        # Equal time with a different reset does not become measured.
+        diff_reset = reg.reading("claude", "acct-a", "m", snap(20, resets_at=NOW + 6 * HOUR),
+                                 history=history, now=NOW)
+        self.assertEqual(diff_reset["pools"], [_pool(pool_id, 20.0, reset, "unknown")])
+
+        # An older observation is rejected even when it matches an earlier stored point.
+        later_point = {"id": pool_id, "at": obs + 60.0, "used": 30.0, "resets_at": reset}
+        older = reg.reading("claude", "acct-a", "m", snap(20), history=[*history, later_point], now=NOW + 120.0)
+        self.assertNotEqual(older["pools"][0]["confidence"], "measured")
+
+        # An observation at the reset cutoff does not become measured even when it matches the latest point.
+        h_drop = reg.remember(
+            [], reg.reading("claude", "acct-a", "m", snap(95, observed_at=NOW - 100.0), now=NOW - 100.0),
+            NOW - 100.0,
+        )
+        h_drop = reg.remember(
+            h_drop, reg.reading("claude", "acct-a", "m", snap(20), history=h_drop, now=NOW), NOW
+        )
+        self.assertEqual(h_drop, [
+            {"id": pool_id, "at": obs, "used": 20.0, "resets_at": reset},
+            _cutoff(pool_id, obs),
+        ])
+        at_cutoff = reg.reading("claude", "acct-a", "m", snap(20), history=h_drop, now=NOW)
+        self.assertEqual(at_cutoff["pools"], [_pool(pool_id, 20.0, reset, "unknown", last_reset=obs)])
+
+        # Once the snapshot has become stale, exact match no longer preserves measured confidence.
+        stale_now = obs + reg.FRESH_SECONDS + 1.0
+        stale = reg.reading("claude", "acct-a", "m", snap(20), history=history, now=stale_now)
+        self.assertEqual(stale["pools"], [_pool(pool_id, 20.0, reset, "unknown")])
+
+        # A snapshot too old to measure before remember() is not measured after it either.
+        old_obs = NOW - reg.FRESH_SECONDS - 1.0
+        old_snap = snap(20, observed_at=old_obs)
+        before = reg.reading("claude", "acct-a", "m", old_snap, now=NOW)
+        self.assertNotEqual(before["pools"][0]["confidence"], "measured")
+        old_history = reg.remember([], before, NOW)
+        after = reg.reading("claude", "acct-a", "m", old_snap, history=old_history, now=NOW)
+        self.assertNotEqual(after["pools"][0]["confidence"], "measured")
+
     def test_randomized_histories_reset_invariants(self):
         rng = random.Random(20261216)
         pool_id = "acct-a/account/300"
@@ -2083,7 +2188,6 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             "failures": {},
             "mandate": {"chairs": ["claude", "codex"], **council_session.MANDATE},
             "cooldowns": {},
-            "failures": {},
             "override": None,
             "reviewers": [],
         }
@@ -2091,7 +2195,7 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         rows = council_session.assess(session, {"claude": r_stale, "codex": healthy}, 4200.0)
         self.assertTrue(rows["claude"]["eligible"])
 
-    def test_monotonic_rejection_covers_equal_cutoff_delayed_resets_and_future_inputs(self):
+    def test_rejects_delayed_older_equal_and_future_observations(self):
         reset = 9000.0
 
         def snap(used, obs, resets_at=reset):
@@ -2135,6 +2239,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             _cutoff("acct/account/300", 1000.0),
         ])
 
+    def test_duplicate_elapsed_reset_windows_are_order_independent(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
         # 6. Duplicate elapsed resets in one snapshot are order-independent and block observations between them.
         for wins in (
             [_win(300, 10, resets_at=1000.0), _win(300, 10, resets_at=1050.0)],
@@ -2145,6 +2255,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             h_dups = reg.remember([], r_dups, 1100.0)
             r_mid = reg.reading("claude", "acct", "m", snap(100, 1020.0), history=h_dups, now=1100.0)
             self.assertEqual(r_mid["pools"][0]["used"], None)
+
+    def test_reset_evidence_preserves_observed_at_against_newer_history(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
 
         # 7. Independently prepared reset reading preserves its source observed_at against newer history in remember().
         h_newer = reg.remember([], reg.reading("claude", "acct", "m", snap(95, 1000.0), now=1000.0), 1000.0)
@@ -2165,6 +2281,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         r_between = reg.reading("claude", "acct", "m", snap(100, 1050.0, resets_at=9000.0), history=h_rep, now=1150.0)
         self.assertIsNone(r_between["pools"][0]["used"])
         self.assertEqual(reg.remember(h_rep, r_between, 1150.0), h_rep)
+
+    def test_stale_bounds_persist_and_prune_on_fresh_measurements_and_resets(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
 
         # 10. Stale unmeasured bounds advance the watermark and survive repeated reads for assess().
         h_80 = reg.remember([], reg.reading("claude", "acct", "m", snap(80, 1000.0), now=1000.0), 1000.0)
@@ -2214,6 +2336,22 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         ]
         self.assertEqual(reg.remember(h_mixed, [], 2400.0), [_cutoff("acct/account/300", 2300.0)])
 
+    def test_estimated_readings_persist_only_observed_bounds(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
+        session = {
+            "lease": None,
+            "failures": {},
+            "mandate": {"chairs": ["claude", "codex"], **council_session.MANDATE},
+            "cooldowns": {},
+            "override": None,
+            "reviewers": [],
+        }
+        healthy = reg.reading("codex", "c", "m", _snap([_bucket("account", "account", [_win(300, 0, resets_at=reset)])], observed_at=2101.0), now=2101.0)
+
         # 14. Projected exhaustion (estimated) is never persisted as an observed lower bound.
         h_proj = reg.remember(
             reg.remember([], reg.reading("claude", "acct", "m", snap(10, 1000.0), now=1000.0), 1000.0),
@@ -2243,6 +2381,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             self.assertEqual(r_fail_95["pools"][0]["used"], 95.0)
             self.assertFalse(council_session.assess(session, {"claude": r_fail_95, "codex": healthy}, 2402.0)["claude"]["eligible"])
 
+    def test_unavailable_bucket_does_not_advance_watermark_from_metadata(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
         # 16. Unavailable matching bucket cannot advance watermark from inherited metadata.
         h_10 = reg.remember([], reg.reading("claude", "acct", "m", snap(10, 1000.0), now=1000.0), 1000.0)
         r_unavail = reg.reading(
@@ -2254,6 +2398,22 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         h_after_unavail = reg.remember(h_10, r_unavail, 1300.0)
         r_1200 = reg.reading("claude", "acct", "m", snap(100, 1200.0), history=h_after_unavail, now=1301.0)
         self.assertEqual((r_1200["pools"][0]["used"], r_1200["pools"][0]["confidence"]), (100.0, "measured"))
+
+    def test_stale_observations_prove_resets_and_preserve_threshold_bounds(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
+        session = {
+            "lease": None,
+            "failures": {},
+            "mandate": {"chairs": ["claude", "codex"], **council_session.MANDATE},
+            "cooldowns": {},
+            "override": None,
+            "reviewers": [],
+        }
+        healthy = reg.reading("codex", "c", "m", _snap([_bucket("account", "account", [_win(300, 0, resets_at=reset)])], observed_at=2101.0), now=2101.0)
 
         # 17. Newer stale observation dropping below retained stale bound proves a reset.
         h_sb_only = reg.remember([], reg.reading("claude", "acct", "m", snap(95, 1000.0), now=2000.0), 2000.0)
@@ -2271,6 +2431,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         r_fail_after_95 = reg.reading("claude", "acct", "m", _snap([], status="unavailable"), history=h_drop_95, now=2401.0)
         self.assertEqual(r_fail_after_95["pools"][0]["used"], 95.0)
         self.assertFalse(council_session.assess(session, {"claude": r_fail_after_95, "codex": healthy}, 2401.0)["claude"]["eligible"])
+
+    def test_estimated_observed_bound_preserves_its_reset_time(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
 
         # 19. Estimated reading preserves observed_bound's own reset timestamp (both earlier and later than projection).
         h_est_base = reg.remember(
@@ -2292,6 +2458,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         r_later_fail = reg.reading("claude", "acct", "m", _snap([], status="unavailable"), history=h_later, now=9001.0)
         self.assertEqual(r_later_fail["pools"][0]["used"], 95.0)
         self.assertEqual(r_later_fail["pools"][0]["resets_at"], 12000.0)
+
+    def test_batched_stale_readings_match_history_aware_ordering(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
 
         # 20. Independently prepared stale readings batched in remember() match history-aware ordering.
         r_s1 = reg.reading("claude", "acct", "m", snap(95, 1000.0), now=2000.0)
@@ -2324,6 +2496,22 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         self.assertIsNone(reg.rate(h_proj_batched, "acct/account/300", 2501.0))
         self.assertEqual(reg.reading("claude", "acct", "m", _snap([], status="unavailable"), history=h_proj_batched, now=2501.0)["pools"][0]["used"], 20.0)
 
+    def test_delayed_history_only_reading_cannot_promote_reset_cutoff(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
+        session = {
+            "lease": None,
+            "failures": {},
+            "mandate": {"chairs": ["claude", "codex"], **council_session.MANDATE},
+            "cooldowns": {},
+            "override": None,
+            "reviewers": [],
+        }
+        healthy = reg.reading("codex", "c", "m", _snap([_bucket("account", "account", [_win(300, 0, resets_at=reset)])], observed_at=2101.0), now=2101.0)
+
         # 21. Delayed history-only failed reading cannot promote copied resets_at into a cutoff at now.
         h_900 = reg.remember([], reg.reading("claude", "acct", "m", snap(100, 900.0, resets_at=1050.0), now=900.0), 900.0)
         r_fail_950 = reg.reading("claude", "acct", "m", _snap([], status="unavailable"), history=h_900, now=950.0)
@@ -2332,6 +2520,12 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             h_after_delayed = reg.remember(h_drop_1000, delayed_in, 1100.0)
             self.assertEqual(h_after_delayed, h_drop_1000)
             self.assertFalse(council_session.assess(session, {"claude": reg.reading("claude", "acct", "m", _snap([], status="unavailable"), history=h_after_delayed, now=1101.0), "codex": healthy}, 1101.0)["claude"]["eligible"])
+
+    def test_unknown_stale_observation_expires_at_its_own_reset(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
 
         # 22. Unknown-confidence stale observation with unchanged usage and earlier reset expires at its own reset.
         h_95_long = reg.remember([], reg.reading("claude", "acct", "m", snap(95, 1000.0, resets_at=9000.0), now=1000.0), 1000.0)
@@ -2345,6 +2539,22 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         r_cross = reg.reading("claude", "acct", "m", snap(95, 1400.0, resets_at=2500.0), history=h_95_long, now=2499.0)
         self.assertEqual(reg.remember(h_95_long, r_cross, 2501.0), [_cutoff("acct/account/300", 2500.0)])
 
+    def test_malformed_exhausted_flag_does_not_infer_false_drop(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
+        session = {
+            "lease": None,
+            "failures": {},
+            "mandate": {"chairs": ["claude", "codex"], **council_session.MANDATE},
+            "cooldowns": {},
+            "override": None,
+            "reviewers": [],
+        }
+        healthy = reg.reading("codex", "c", "m", _snap([_bucket("account", "account", [_win(300, 0, resets_at=reset)])], observed_at=2101.0), now=2101.0)
+
         # 23. Estimated reading with malformed exhausted="yes" does not infer a false usage drop in remember().
         h_high_2 = reg.remember(
             reg.remember([], reg.reading("claude", "acct", "m", snap(90, 1000.0), now=1000.0), 1000.0),
@@ -2357,6 +2567,22 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         r_fail_bad = reg.reading("claude", "acct", "m", _snap([], status="unavailable"), history=h_after_bad, now=2401.0)
         self.assertGreaterEqual(r_fail_bad["pools"][0]["used"], 95.0)
         self.assertFalse(council_session.assess(session, {"claude": r_fail_bad, "codex": healthy}, 2401.0)["claude"]["eligible"])
+
+    def test_deferred_remember_matches_immediate_across_elapsed_reset(self):
+        reset = 9000.0
+
+        def snap(used, obs, resets_at=reset):
+            return _snap([_bucket("account", "account", [_win(300, used, resets_at=resets_at)])], observed_at=obs)
+
+        session = {
+            "lease": None,
+            "failures": {},
+            "mandate": {"chairs": ["claude", "codex"], **council_session.MANDATE},
+            "cooldowns": {},
+            "override": None,
+            "reviewers": [],
+        }
+        healthy = reg.reading("codex", "c", "m", _snap([_bucket("account", "account", [_win(300, 0, resets_at=reset)])], observed_at=2101.0), now=2101.0)
 
         # 24. Deferred remember() across superseded window's old reset matches immediate remember().
         h_old_100 = reg.remember([], reg.reading("claude", "acct", "m", snap(100, 900.0, resets_at=1050.0), now=900.0), 900.0)
@@ -2389,6 +2615,9 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         r_stale_indep = reg.reading("claude", "acct", "m", snap(95, 1000.0, resets_at=reset), now=2000.0)
         self.assertEqual(reg.remember(h_2050, r_stale_indep, 2100.0), h_stale_imm)
 
+    def test_pre_cutoff_batch_items_cannot_override_persisted_last_reset(self):
+        reset = 9000.0
+
         # 27. Pre-cutoff batch items cannot override a persisted last_reset=1050 (flat list or dict-of-lists).
         h_cut_1050 = [_cutoff("acct/account/300", 1050.0)]
         batch_pre = [_pool("acct/account/300", 100.0, reset, observed_at=900.0), _pool("acct/account/300", 20.0, reset, observed_at=1000.0)]
@@ -2398,9 +2627,15 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             h_cut_1050,
         )
 
+    def test_negative_measured_usage_preserves_existing_exhaustion(self):
+        reset = 9000.0
+
         # 28. Negative measured usage without independent reset evidence preserves existing exhausted point.
         h_ex_900 = reg.remember([], [_pool("acct/account/300", 100.0, reset, observed_at=900.0)], 900.0)
         self.assertEqual(reg.remember(h_ex_900, [_pool("acct/account/300", -1.0, reset, observed_at=1000.0)], 1000.0), h_ex_900)
+
+    def test_batched_multi_step_histories_match_sequential_remember(self):
+        reset = 9000.0
 
         # 29. Multi-step chronological batch with intervening drop and elapsed reset matches sequential calls.
         b_seq1 = [
@@ -2430,6 +2665,9 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
         h_s2_seq = reg.remember(h_s2_seq, [], 1100.0)
         self.assertEqual(reg.remember([], b_seq2, 1100.0), h_s2_seq)
 
+    def test_expired_measurement_still_blocks_delayed_pre_reset_observation(self):
+        reset = 9000.0
+
         # 31. Expired newer measurement still blocks delayed pre-reset observation in remember().
         h_exp_1000 = [_pool("acct/account/300", 95.0, 1050.0, observed_at=1000.0)]
         h_exp_1000 = reg.remember([], h_exp_1000, 1000.0)
@@ -2437,7 +2675,6 @@ class RegistrySessionIntegrationAndRedactionTest(unittest.TestCase):
             reg.remember(h_exp_1000, [_pool("acct/account/300", 100.0, reset, observed_at=950.0)], 1100.0),
             [_cutoff("acct/account/300", 1050.0)],
         )
-
 
 if __name__ == "__main__":
     unittest.main()

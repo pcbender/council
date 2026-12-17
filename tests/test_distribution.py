@@ -81,6 +81,37 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("--run", result.stdout)
 
+    def test_packaged_release_includes_session_modules_and_runs_session_help(self):
+        expected = {
+            "scripts/council_session.py",
+            "scripts/council_session_cli.py",
+            "scripts/council_supervisor.py",
+            "scripts/council_process.py",
+            "scripts/council_agents.py",
+        }
+        self.assertTrue(expected <= set(installer.RELEASE_FILES))
+        self.assertTrue(expected <= set(installer.QUOTA_FILES))
+        self.assertNotIn("scripts/council_registry.py", installer.RELEASE_FILES)
+        self.assertNotIn("scripts/council_registry.py", installer.QUOTA_FILES)
+
+        release = self.bundle("1.2.3", "session")
+        with zipfile.ZipFile(release) as archive:
+            names = set(archive.namelist())
+        self.assertTrue(expected <= names)
+        self.assertNotIn("scripts/council_registry.py", names)
+
+        extracted = self.root / "session-extracted"
+        installer._unpack_release(release.read_bytes(), extracted, "1.2.3")
+        install_res = self.cli(extracted / "scripts/council.py", "install", "--target", "codex")
+        self.assertEqual(install_res.returncode, 0, install_res.stderr)
+
+        installed_script = self.home / installer.HOST_PATHS["codex"] / "scripts/council.py"
+        result = subprocess.run([sys.executable, "-I", str(installed_script), "session", "--help"],
+                                cwd=self.project, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for token in ("start", "status", "supervise"):
+            self.assertIn(token, result.stdout)
+
     def test_eval_staged_cli_imports_production_events(self):
         from evals.runner import stage_skill
 

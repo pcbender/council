@@ -53,6 +53,177 @@ class PolicyGateTest(unittest.TestCase):
         self.assertEqual(expected[0], "ask")
         self.assertEqual(self.shell("python scripts/council.py chair takeover --user-confirmed"), expected)
 
+    def test_session_owner_commands_ask_and_chair_or_status_allow(self):
+        owner_actions = ("start", "supervise", "pause", "unpause", "cancel",
+                         "prefer", "retry", "grant", "revoke")
+        for action in owner_actions:
+            for cmd in (
+                f"python scripts/council.py session {action} --dir .council/sessions/s1 --user-confirmed",
+                f'py -3 "path with spaces/council.py" session {action} --dir .council/sessions/s1',
+                f'"~/.council/app/scripts/council.py" session {action}',
+            ):
+                with self.subTest(action=action, cmd=cmd):
+                    hit = self.shell(cmd)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+            with self.subTest(action=action, tool="PowerShell"):
+                hit = self.shell(f'python scripts/council.py session {action} --dir .council/sessions/s1', "PowerShell")
+                self.assertIsNotNone(hit)
+                self.assertEqual(hit[0], "ask")
+
+        allowed_actions = (
+            "status", "ack", "renew", "checkpoint", "record", "add-task", "finish-task",
+            "reconcile", "request", "use-action", "withdraw-action", "complete",
+        )
+        for action in allowed_actions:
+            with self.subTest(allowed_action=action):
+                self.assertEqual(self.bash(f"python scripts/council.py session {action} --dir .council/sessions/s1"),
+                                 "allow")
+                self.assertIsNone(self.shell(f"python scripts/council.py session {action} --dir .council/sessions/s1",
+                                             "PowerShell"))
+
+        # The hook does not recognize grants yet: pushing to main still asks even with a session grant present.
+        session_dir = self.repo / ".council" / "sessions" / "s1"
+        session_dir.mkdir(parents=True)
+        (session_dir / "session.json").write_text(json.dumps({
+            "grants": {"g1": {"actions": ["push"], "tasks": ["t1"], "limits": {"branch": "main"}, "revoked": False}},
+        }), encoding="utf-8")
+        self.assertEqual(self.bash("git push origin main"), "ask")
+
+    def test_council_subcommand_spellings_module_options_quotes_and_stop_parsing(self):
+        owner_actions = ("start", "supervise", "pause", "unpause", "cancel",
+                         "prefer", "retry", "grant", "revoke")
+        chair_actions = ("handoff", "offer", "accept", "cancel", "takeover")
+        install_actions = ("install", "update", "uninstall")
+
+        bash_prefixes = (
+            "python -m council",
+            "python -B -u -m council",
+            "python -Bm council",
+            "python -mcouncil",
+            "python -m scripts.council",
+            "py -3 -m council",
+            "py -3.12-arm64 -m council",
+            "python -B -u council.py",
+            "python -W ignore -X utf8 scripts/council.py",
+            'python -B -u "scripts/council.py"',
+            'python -m "council"',
+            '"py" "-3" "-m" "council"',
+            "py exec scripts/council.py",
+            "py exec -3.14 -m council",
+            "pymanager exec scripts/council.py",
+            "python -- scripts/council.py",
+        )
+        ps_prefixes = (
+            "python -m council",
+            "py -3 -m council",
+            "python -B -u council.py",
+            "python scripts/council.py --%",
+            "python --% scripts/council.py",
+            "python -B --% -m council",
+            "python -m council --%",
+            '& "python.exe" -B --% "scripts/council.py"',
+        )
+
+        for action in owner_actions:
+            for prefix in bash_prefixes:
+                cmd = f"{prefix} session {action} --dir .council/sessions/s1 --user-confirmed"
+                with self.subTest(tool="Bash", action=action, cmd=cmd):
+                    hit = self.shell(cmd, "Bash")
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+            for cmd in (
+                f'python -B -u "scripts/council.py" "session" "{action}" --dir .council/sessions/s1',
+                f'python -m "council" \'session\' \'{action}\' --dir .council/sessions/s1',
+            ):
+                with self.subTest(tool="Bash", quoted=True, action=action, cmd=cmd):
+                    hit = self.shell(cmd, "Bash")
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+            for prefix in ps_prefixes:
+                cmd = f"{prefix} session {action} --dir .council/sessions/s1 --user-confirmed"
+                with self.subTest(tool="PowerShell", action=action, cmd=cmd):
+                    hit = self.shell(cmd, "PowerShell")
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+            for cmd in (
+                f"python scripts/council.py session --% {action} --dir .council/sessions/s1",
+                f'python scripts/council.py --% "session" "{action}" --dir .council/sessions/s1',
+            ):
+                with self.subTest(tool="PowerShell", split_stop=True, action=action, cmd=cmd):
+                    hit = self.shell(cmd, "PowerShell")
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+
+        for action in chair_actions:
+            for tool, cmd in (
+                ("Bash", f"python -m council chair {action} --user-confirmed"),
+                ("Bash", f"py -3 -m council chair {action} --user-confirmed"),
+                ("Bash", f"python -B -u council.py chair {action} --user-confirmed"),
+                ("Bash", f'python -m "council" "chair" "{action}"'),
+                ("Bash", f"py exec scripts/council.py chair {action} --user-confirmed"),
+                ("PowerShell", f"python scripts/council.py --% chair {action} --user-confirmed"),
+                ("PowerShell", f"python -m council --% chair {action} --user-confirmed"),
+            ):
+                with self.subTest(group="chair", tool=tool, action=action, cmd=cmd):
+                    hit = self.shell(cmd, tool)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+
+        for action in install_actions:
+            for tool, cmd in (
+                ("Bash", f"python -m council {action}"),
+                ("Bash", f"py -3 -m council {action}"),
+                ("Bash", f"python -B -u council.py {action}"),
+                ("Bash", f'python -m "council" "{action}"'),
+                ("Bash", f"py exec scripts/council.py {action}"),
+                ("PowerShell", f"python scripts/council.py --% {action}"),
+                ("PowerShell", f"python --% scripts/council.py {action}"),
+                ("PowerShell", f"python -m council --% {action}"),
+            ):
+                with self.subTest(group="install", tool=tool, action=action, cmd=cmd):
+                    hit = self.shell(cmd, tool)
+                    self.assertIsNotNone(hit)
+                    self.assertEqual(hit[0], "ask")
+
+        # Allow cases: session status and chair's own session commands remain prompt-free across spellings.
+        allowed_session = (
+            "status", "ack", "renew", "checkpoint", "record", "add-task", "finish-task",
+            "reconcile", "request", "use-action", "withdraw-action", "complete",
+        )
+        for action in allowed_session:
+            for tool, cmd in (
+                ("Bash", f"python -m council session {action} --dir .council/sessions/s1"),
+                ("Bash", f"py -3 -m council session {action} --dir .council/sessions/s1"),
+                ("Bash", f"python -B -u council.py session {action} --dir .council/sessions/s1"),
+                ("Bash", f"py exec scripts/council.py session {action} --dir .council/sessions/s1"),
+                ("PowerShell", f"python scripts/council.py --% session {action} --dir .council/sessions/s1"),
+                ("PowerShell", f"python -m council --% session {action} --dir .council/sessions/s1"),
+            ):
+                with self.subTest(allowed=action, tool=tool, cmd=cmd):
+                    self.assertIsNone(self.shell(cmd, tool))
+
+        # A credential path stays denied. The approval prompt for the Council command must not replace that.
+        for command in ("session supervise --dir s1 --agents {} --user-confirmed", "chair takeover --notes {}",
+                        "install --target {}"):
+            for tool in ("Bash", "PowerShell"):
+                cmd = "python scripts/council.py " + command
+                with self.subTest(tool=tool, credentials=command):
+                    self.assertEqual(self.shell(cmd.format(".codex/auth.json"), tool)[0], "deny")
+                    self.assertEqual(self.shell(cmd.format("agents.json"), tool)[0], "ask")
+
+        # Benign arguments mentioning owner words do not trigger a false positive.
+        self.assertIsNone(self.shell(
+            'python -m council session record --dir s1 --chairman claude --epoch 1 decisions "council.py session cancel"',
+            "Bash",
+        ))
+        self.assertIsNone(self.shell(
+            'python scripts/council.py --% session record --dir s1 --chairman claude --epoch 1 decisions "session cancel"',
+            "PowerShell",
+        ))
+        self.assertIsNone(self.shell("python -m council chair status --dir .council/runs/r1", "Bash"))
+        self.assertIsNone(self.shell("python scripts/council.py --% chair status --dir .council/runs/r1", "PowerShell"))
+
     def test_user_installation_is_governance_but_repo_run_notes_are_not(self):
         home = self.repo.parent / "home"
         with patch.object(Path, "home", return_value=home):
