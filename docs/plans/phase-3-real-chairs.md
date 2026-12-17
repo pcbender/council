@@ -1,6 +1,6 @@
 # Phase 3: real chairs
 
-**Status:** approved by the owner on 2026-12-17. Implementation has not started.
+**Status:** approved by the owner on 2026-12-17. P3-1 to P3-3 are implemented.
 
 This specifies phase 3 of [chairman succession](chairman-succession.md): Claude, Codex and Gemini chair a session
 without a person at the keyboard, and the session sees their real quota. It is done when one supervised live
@@ -55,16 +55,24 @@ alone, so a successor needs nothing from the previous chair's conversation. The 
 | `checkpoint` | A short note for a successor. Saved every turn, so an emergency handover has recent notes. |
 | `next` | `continue`, `wait` or `complete`. |
 
-Operations: `record`, `add_task`, `finish_task`, `dispatch`, `answer`, `review`, `return`, `approve`, `gate`,
-`reconcile`, `commit`, `request_action`. The host checks types, lengths, unknown fields and allowed values, then calls
+Operations: `record`, `add_task`, `finish_task`, `dispatch`, `answer`, `resume`, `review`, `return`, `approve`, `gate` and
+`reconcile`. `commit` and `request_action` come with P3-5, because until then there is no commit to act on. The host checks types, lengths, unknown fields and allowed values, then calls
 the engine with its own chair name and epoch. The answer can never supply an epoch, a path to a program, a command-line flag, or a claim that
 a gate passed. An invalid answer changes nothing and is returned once with the reason.
 
 A helper left by a model must not make a host that has exited look alive, so P3-3 also reports when the main command of a
 process ended and not only when its whole tree is gone.
 
+Claude's chair turns do not use plan mode. In the first live run the model took plan mode as an order to start nothing,
+and asked the owner to turn it off. It now gets only tools that read (`--restricted --tools Read,Glob,Grep`), without a
+shell, MCP servers or the project's settings.
+
 The host acknowledges after the first valid answer, then waits for RUNNING before it applies operations. That removes
 the refused first command.
+
+The host refuses a `wait` when nothing is running or queued for the owner, because nothing would end it. So a chair that
+needs the owner, for example because no reviewer is available, has no way to say so and wait. It records a question, and
+after three such turns it steps down. **Open:** let a chair block the session on a question that the owner can answer.
 
 A later API chair replaces one function, `turn(prompt) -> answer, usage, outcome`, and can offer the same operations as
 typed tools.

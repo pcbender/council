@@ -7,7 +7,7 @@ No model is called here; the command line lives in council_session_cli.py and th
 An agent adapter provides:
   status() -> {"auth": "ok"|"expired", "pools": [{"id", "used", "resets_at", "confidence"}]}
   start(brief, key)          the same key never starts a second process
-  alive(key) -> bool
+  alive(key) -> bool         False once the chair's program ended, even if it left a helper; stop() covers that
   request_checkpoint(key)    may be repeated for one key after a crash, so it must be harmless to repeat
   stop(key) -> bool          True only when nothing started under key is left, even if start() failed or
                              its caller died. The engine records the key before it calls start().
@@ -31,7 +31,7 @@ STATES = ("INITIALIZING", "RUNNING", "SUCCESSION", "HIBERNATING", "REACTIVATING"
 FINAL = ("COMPLETED", "CANCELLED")
 # What the owner may delegate, with the limit each grant must set. Anything else is never delegated.
 ACTIONS = {"merge": "branch", "push": "branch", "release": "version", "spend": "amount"}
-MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "start_seconds": 180,
+MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "start_seconds": 660,
            "stop_seconds": 60, "lease_seconds": 1800, "cooldown_seconds": 600, "recheck_seconds": 900}
 # One step of work the chair may ask for, with the details each must state. `dispatch` opens the task's run and the
 # others continue it. The chair never supplies a path, a flag or an epoch.
@@ -255,6 +255,16 @@ class Session:
         """Any command proves the chair is working; this one does only that."""
         with self._txn() as s:
             self._authorize(s, chair, epoch, during_succession=True)
+
+    def step_down(self, chair: str, epoch: int, reason: str) -> None:
+        """The chair cannot go on, for example because its login expired. Another is chosen without waiting for proof."""
+        with self._txn() as s:
+            self._authorize(s, chair, epoch, during_succession=True)
+            self._note(s, "chair stepped down", chair=chair, reason=_plain(reason))
+            if s["state"] == "RUNNING":  # during a succession the runtime sees it exit, and acts by stage
+                self._failed(s, chair, _plain(reason))
+                self._begin(s, _plain(reason), "SELECT")
+                s["transition"]["lost"] = True
 
     def record(self, chair: str, epoch: int, kind: str, value) -> None:
         if kind not in ("decisions", "questions", "tests"):
@@ -583,7 +593,7 @@ class Session:
             living = self.work.alive(key)  # asked first: once it is gone, a missing result stays missing
             if result := self.work.outcome(ident):
                 # The step is over, but a helper it left, such as a Git daemon, may not be.
-                if living and not self.work.stop(key, grace=0.5):
+                if not self.work.stop(key, grace=0.5):
                     result = dict(result, leftover="a process this step left behind could not be stopped")
                 return {"status": "reported", "launched": True, "result": result}
             if living:

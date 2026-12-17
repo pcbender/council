@@ -50,6 +50,7 @@ SESSION_MODULES = (
     "scripts/council_quota_monitor.py",
     "scripts/council_agents.py",
     "scripts/council_work.py",
+    "scripts/council_chair.py",
 )
 RELEASE_FILES = ("README.md", "SKILL.md", "VERSION", "council.config.json",
                  "scripts/council.py", EVENTS_MODULE, REPORT_MODULE, "scripts/council_install.py",
