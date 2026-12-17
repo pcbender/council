@@ -864,8 +864,12 @@ class ClaudeAdapter(Adapter):
                     "--permission-prompts", "none", "--no-session-persistence",
                     "--add-dir", str(workspace)]
         else:
+            # A model in plan mode rightly starts no work, and a session's chair must ask for work.
+            # It gets tools that can only read instead: no shell, no edits, no MCP servers.
+            mode = (["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--permission-mode", "manual"]
+                    if self.cfg.get("chair_turn") else ["--permission-mode", "plan"])
             argv = [exe, "--print", "--input-format", "text", "--output-format", "text",
-                    "--permission-mode", "plan", "--permission-prompts", "none",
+                    *mode, "--permission-prompts", "none",
                     "--no-session-persistence", "--add-dir", str(workspace),
                     "--add-dir", str(prompt_file.parent)]
             main = main_checkout(workspace)

@@ -23,8 +23,10 @@ class ProcessAgent:
         status_file: Path,
         session_dir: Path,
         checkout: Path,
+        env=lambda: os.environ,
     ) -> None:
         self.name = name
+        self.env = env  # called at each start: what the chair inherits
         self.argv = list(argv)
         self.status_file = Path(status_file).resolve()
         self.session_dir = Path(session_dir).resolve()
@@ -48,7 +50,7 @@ class ProcessAgent:
     def start(self, brief: str, key: str) -> str:
         log = self.log_path(key)
         log.parent.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
+        env = dict(self.env())
         env["COUNCIL_SESSION_DIR"] = str(self.session_dir)
         env["COUNCIL_SESSION_KEY"] = key
         env["COUNCIL_CHECKPOINT_FILE"] = str(self.checkpoint_path(key))
@@ -63,7 +65,7 @@ class ProcessAgent:
         )
 
     def alive(self, key: str) -> bool:
-        return bool(council_process.alive(self.processes_dir, council_process.token(key)))
+        return bool(council_process.running(self.processes_dir, council_process.token(key)))
 
     def request_checkpoint(self, key: str) -> None:
         marker = self.checkpoint_path(key)
@@ -107,7 +109,8 @@ def load_agents(path: Path | str, session) -> dict[str, ProcessAgent]:
         status_path = Path(status_setting)
         if not status_path.is_absolute():
             status_path = base_dir / status_path
-        agents[name] = ProcessAgent(name, argv, status_path.resolve(), session_dir, checkout)
+        agents[name] = ProcessAgent(name, argv, status_path.resolve(), session_dir, checkout,
+                                    session.core.successor_env)  # no API key that would bill a member's CLI
 
     missing = [chair for chair in state["mandate"]["chairs"] if chair not in agents]
     if missing:

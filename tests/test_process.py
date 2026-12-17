@@ -271,6 +271,7 @@ processes._host(Path(sys.argv[2]), sys.stdin.buffer.read())
         parent = int((self.base / "parent").read_text())
         wait_for(lambda: processes._created(parent) is None)
         self.assertTrue(processes.alive(self.folder, token))
+        wait_for(lambda: not processes.running(self.folder, token))  # only its helper is left
         self.assertTrue(processes.stop(self.folder, token, grace=.2))
         self.assertIsNone(processes._created(pid))
 
@@ -363,6 +364,24 @@ print("stderr", file=sys.stderr)
         with mock.patch.object(processes, "_open_job", denied):
             self.assertFalse(processes.stop(self.folder, "key"))
         self.assertFalse((directory / "done").exists())
+
+    @unittest.skipIf(os.name == "nt", "POSIX sessions")
+    def test_a_helper_in_a_session_of_its_own_is_no_escape_while_its_parent_stops_it(self):
+        token = self.launch("""
+import os, signal, subprocess, sys, time
+helper = subprocess.Popen([sys.executable, '-B', '-c', sys.argv[1]], start_new_session=True)
+def stop(*_):
+    helper.kill()
+    helper.wait()
+    sys.exit()
+signal.signal(signal.SIGTERM, stop)
+while True:
+    time.sleep(1)
+""", SLEEPER)
+        pid = self.first_pid()
+        time.sleep(.5)  # several looks at both
+        self.assertTrue(processes.stop(self.folder, token))
+        self.assertIsNone(processes._created(pid))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux subreaper")
     def test_escaped_orphan_cannot_be_certified(self):

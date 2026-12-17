@@ -91,6 +91,7 @@ class DistributionTest(unittest.TestCase):
             "scripts/council_registry.py",
             "scripts/council_quota_monitor.py",
             "scripts/council_work.py",
+            "scripts/council_chair.py",
         }
         self.assertTrue(expected <= set(installer.RELEASE_FILES))
         self.assertTrue(expected <= set(installer.QUOTA_FILES))

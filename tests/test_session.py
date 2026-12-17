@@ -272,7 +272,7 @@ class SessionTest(unittest.TestCase):
             self.step()
         for _ in range(3):
             self.step()
-        self.world.now += 180
+        self.world.now += 660
         s = self.until("RUNNING")
         self.assertEqual((s["lease"]["chair"], self.world.chairs()), ("c", ["chair-c-1"]))
         self.assertEqual(self.world.most_chairs, 1)

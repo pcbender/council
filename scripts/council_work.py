@@ -35,7 +35,7 @@ class Work:
                                                            str(self.folder), ident], self.checkout, env, log=log)
 
     def alive(self, key: str) -> bool:
-        return council_process.alive(self.processes, council_process.token(key))
+        return council_process.running(self.processes, council_process.token(key))
 
     def stop(self, key: str, grace: float = 5.0) -> bool:
         return council_process.stop(self.processes, council_process.token(key), grace)

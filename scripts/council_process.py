@@ -26,6 +26,7 @@ Neither backend protects against deliberate tampering or external launchers.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -147,6 +148,18 @@ def alive(folder, token) -> bool:
     return _job_alive(host) if _WINDOWS else _session_alive(host["pid"])
 
 
+def running(folder, token) -> bool:
+    """Whether the command itself still runs. It may have ended and left a helper, which `stop` covers."""
+    return not (_directory(folder, token) / "exited").exists() and alive(folder, token)
+
+
+def _note_exit(directory, child):
+    if child.poll() is None:
+        return False
+    (directory / "exited").touch()
+    return True
+
+
 def stop(folder, token, grace=5.0) -> bool:
     """Fence an unused key, or request exit, then force and verify the whole tree."""
     try:
@@ -233,7 +246,6 @@ def _host(directory, payload):
 
 
 if _WINDOWS:
-    import contextlib
     import ctypes as ct
     from ctypes.wintypes import BOOL, DWORD, HANDLE, LPCWSTR, LPVOID
     import mmap
@@ -366,8 +378,9 @@ if _WINDOWS:
             (directory / "done").touch()
 
     def _watch_job(directory, job, child):
-        sent = False
+        sent = exited = False
         while _active(job) > 1:  # includes this host
+            exited = exited or _note_exit(directory, child)
             if not sent and (directory / "terminate").exists():
                 _break(signal.CTRL_BREAK_EVENT, child.pid)
                 sent = True
@@ -489,7 +502,9 @@ else:
             os.killpg(group, sig)
         return True
 
-    def _other_members(directory, child, sig):
+    def _other_members(directory, child, sig, strays):
+        # `strays` remembers descendants in other groups, such as a CLI in a session of its own. That is no
+        # escape while their parents live. Once orphaned they are followed by PID and birth, but not certified.
         child.poll()
         rows = _ps()
         # A new group leader with the same PID cannot be our orphan.
@@ -499,21 +514,29 @@ else:
         tree = {child.pid} if child.returncode is None else set()
         members = {pid for pid, (_, group, _) in rows.items() if group == child.pid}
         tree.update(members)
-        while True:
-            more = {pid for pid, (parent, _, _) in rows.items() if parent in tree} - tree
-            if not more:
-                break
-            tree.update(more)
-        if tree - members:
+
+        def add_descendants():
+            while more := {pid for pid, (parent, _, _) in rows.items() if parent in tree} - tree:
+                tree.update(more)
+        add_descendants()
+        if orphans := {pid for pid, birth in strays.items() if pid in rows and rows[pid][2] == birth} - tree:
             (directory / "escaped").touch()
-            if sig and child.pid in tree - members:
-                child.send_signal(sig)
+            tree.update(orphans)
+            add_descendants()
+        outside = tree - members
+        strays.update((pid, rows[pid][2]) for pid in outside if pid in rows)
+        if sig and child.pid in outside:
+            child.send_signal(sig)
         if members and sig:
             os.killpg(child.pid, sig)
+        for pid in outside - {child.pid} if sig == signal.SIGKILL else orphans if sig else ():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, sig)  # a polite request goes to their parents, which stop them in good order
         return bool(tree)
 
     def _watch_group(directory, child):
-        polite = False
+        polite = exited = False
+        strays = {}
         while True:
             sig = None
             if (directory / "kill").exists():
@@ -525,12 +548,13 @@ else:
                 if _LINUX:
                     running = _linux_members(directory, child.pid, sig)
                 else:
-                    running = _other_members(directory, child, sig)
+                    running = _other_members(directory, child, sig, strays)
             except ProcessLookupError:  # exited between observation and signal
                 continue
             if not running:
                 child.wait()
                 return
+            exited = exited or _note_exit(directory, child)
             time.sleep(_POLL)
 
 
