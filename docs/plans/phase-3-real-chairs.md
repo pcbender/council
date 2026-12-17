@@ -60,6 +60,9 @@ Operations: `record`, `add_task`, `finish_task`, `dispatch`, `answer`, `review`,
 the engine with its own chair name and epoch. The answer can never supply an epoch, a path to a program, a command-line flag, or a claim that
 a gate passed. An invalid answer changes nothing and is returned once with the reason.
 
+A helper left by a model must not make a host that has exited look alive, so P3-3 also reports when the main command of a
+process ended and not only when its whole tree is gone.
+
 The host acknowledges after the first valid answer, then waits for RUNNING before it applies operations. That removes
 the refused first command.
 
@@ -68,11 +71,12 @@ typed tools.
 
 ### Sending out work
 1. `dispatch`, `review`, `answer`, `return` and `gate` write a **request** to `session.json` with its own ID, epoch, task,
-   member, tier and the hash of its brief. The engine checks that the task is open, the member is enabled and no other
-   work holds the task.
+   member, tier and the hash of its brief. The engine checks that the task is open and no other work holds it. Swarm
+   checks the member, tier and brief when the step runs, and its refusal reaches the chair as the result.
 2. The supervisor saves a process key on the request, then starts the matching Council command through
    `council_process.start`. One key never starts two processes.
-3. The outcome is read from the run's own records, never from the exit code alone.
+3. The outcome is read from the run's own records, never from the exit code alone. The step writes it as its last act,
+   and the supervisor then stops whatever helper the step left behind. Git's file monitor, for example, never exits.
 
 After a crash, a request without a process starts on the next tick, and one with a process is picked up again by its key.
 If the key is spent and there is no clear result, the work is marked interrupted for the chair to inspect. A write is

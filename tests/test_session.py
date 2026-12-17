@@ -72,6 +72,46 @@ class MockAgent:
         return key not in self.world.running
 
 
+class MockWork:
+    """Runs requested work as processes of the same world, under the same one-key-one-process rule."""
+
+    def __init__(self, world):
+        self.world, self.results, self.starts = world, {}, []
+        self.broken, self.unstoppable, self.hook = "", False, None
+
+    def start(self, ident, row):
+        if self.hook:
+            self.hook("before")
+        if self.broken == "start":
+            raise OSError("no such program")
+        if row["key"] not in self.world.used_keys:
+            self.world.used_keys.add(row["key"])
+            self.world.running[row["key"]] = "worker"
+            self.starts.append(ident)
+        if self.hook:
+            self.hook("after")
+
+    def alive(self, key):
+        if self.broken == "alive":
+            raise OSError("cannot tell")
+        return key in self.world.running
+
+    def stop(self, key, grace=5.0):
+        if self.unstoppable:
+            return False
+        self.world.used_keys.add(key)
+        self.world.running.pop(key, None)
+        return True
+
+    def outcome(self, ident):
+        return self.results.get(ident)
+
+    def finish(self, session, ident, **result):
+        self.world.running.pop(session.read()["assignments"][ident]["key"])
+        if result:
+            self.results[ident] = result
+
+
 class SessionTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -86,6 +126,7 @@ class SessionTest(unittest.TestCase):
         self.world = World()
         self.agents = {n: MockAgent(self.world, n) for n in ("a", "b", "c")}
         self.session = self.create("s1")
+        self.work = self.session.work = MockWork(self.world)
 
     def create(self, name, **limits):
         return Session.create(council, self.repo / ".council" / "sessions" / name, self.repo, "ship the parser",
@@ -351,29 +392,191 @@ class SessionTest(unittest.TestCase):
         self.assertGreater(points, 20)
 
     # -- work --------------------------------------------------------------------------
+    def ask_work(self, chair, epoch, task="t1", member="openrouter"):
+        if task not in self.session.read()["tasks"]:
+            self.session.add_task(chair, epoch, task, task)
+        return self.session.request_work(chair, epoch, task, "dispatch", member=member, tier="fast", brief="do it")
+
+    def row(self, ident):
+        return self.session.read()["assignments"][ident]
+
     def test_uncommitted_work_and_assignments_survive_succession(self):
         chair, epoch = self.running_chair("a")
-        for task in ("t1", "t2", "t3"):
-            self.session.add_task(chair, epoch, task, task)
-        self.world.running.update({"w1": "worker", "w2": "worker"})
-        one = self.session.assign(chair, epoch, "t1", "c", "w1")
-        two = self.session.assign(chair, epoch, "t2", "c", "w2")
+        one, two, done = (self.ask_work(chair, epoch, t) for t in ("t1", "t2", "t3"))
+        self.step()
         (self.repo / "a.txt").write_text("uncommitted\n")
         self.exhaust("a")
         self.step()
         with self.assertRaises(SessionError):
-            self.session.assign(chair, epoch, "t3", "c", "w3")  # quiesced
-        del self.world.running["w2"]
+            self.ask_work(chair, epoch, "t4")  # quiesced
+        self.work.finish(self.session, two)
+        self.work.finish(self.session, done, state="review")  # while nobody holds the chair
         s = self.next_chair()
         self.assertEqual((self.repo / "a.txt").read_text(), "uncommitted\n")
         self.assertEqual(s["workspace"], council.git_state(self.repo))
-        self.assertEqual((s["assignments"][one]["status"], s["assignments"][two]["status"]), ("running", "interrupted"))
-        self.session.report(one, "done in worktree w1")  # reports to the session, not to the departed chair
-        self.assertEqual(self.session.read()["assignments"][one]["status"], "reported")
+        self.assertEqual([s["assignments"][i]["status"] for i in (one, two, done)],
+                         ["running", "interrupted", "reported"])
+        self.work.finish(self.session, one, state="review")
+        self.step()
+        self.assertEqual(self.row(one)["result"], {"state": "review"})
         with self.assertRaisesRegex(SessionError, "reconcile"):
-            self.session.assign("b", s["epoch"], "t2", "c", "w9")  # never replayed over unknown writes
+            self.ask_work("b", s["epoch"], "t2")  # never replayed over unknown writes
         self.session.reconcile("b", s["epoch"], two, "worktree was empty")
-        self.session.assign("b", s["epoch"], "t2", "c", "w9")
+        again = self.ask_work("b", s["epoch"], "t2")
+        self.assertNotEqual(self.row(again)["run"], self.row(two)["run"])
+        self.assertEqual(self.work.starts, [one, two, done])
+
+    def test_work_starts_after_its_key_is_recorded_and_the_next_step_continues_its_run(self):
+        chair, epoch = self.running_chair("a")
+        first = self.ask_work(chair, epoch)
+        self.assertEqual((self.row(first)["status"], self.work.starts), ("requested", []))
+        self.work.hook = lambda when: self.assertEqual(self.row(first)["status"], "running")
+        self.step()
+        self.assertEqual(self.session.brief_path(first).read_text(encoding="utf-8"), "do it")
+        with self.assertRaisesRegex(SessionError, "reconciled"):
+            self.session.request_work(chair, epoch, "t1", "review")
+        self.work.finish(self.session, first, state="review", fingerprint="f1")
+        self.step()
+        second = self.session.request_work(chair, epoch, "t1", "approve", fingerprint="f1")
+        self.assertEqual((self.row(first)["status"], self.row(second)["run"]), ("closed", self.row(first)["run"]))
+
+    def test_a_helper_that_outlives_its_step_does_not_hold_the_result_back(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch)
+        self.step()
+        self.work.results[ident] = {"state": "review"}  # its process tree is still there
+        self.step()
+        self.assertEqual((self.row(ident)["status"], self.row(ident)["key"] in self.world.running), ("reported", False))
+        self.assertNotIn("leftover", self.row(ident)["result"])
+        ident = self.session.request_work(chair, epoch, "t1", "review")
+        self.step()
+        self.work.results[ident], self.work.unstoppable = {"state": "review"}, True
+        self.step()
+        self.assertIn("could not be stopped", self.row(ident)["result"]["leftover"])
+
+    def test_the_owner_may_pause_or_cancel_while_work_is_handled(self):
+        chair, epoch = self.running_chair("a")
+        first, second = self.ask_work(chair, epoch, "t1"), self.ask_work(chair, epoch, "t2")
+        self.exhaust("a")
+        self.work.hook = lambda when: self.session.pause() if when == "after" else None
+        self.assertEqual(self.session.tick(self.agents), "RUNNING")  # the quota is gone, but nothing moves
+        self.assertEqual((self.work.starts, self.row(second)["status"]), ([first], "requested"))
+        self.assertIsNone(self.session.read()["transition"])
+        self.session.pause(False)
+        self.work.hook = lambda when: self.session.cancel() if when == "before" else None
+        self.assertEqual(self.session.tick(self.agents), "STOPPING")
+        self.assertEqual(self.session.tick(self.agents), "CANCELLED")
+        self.assertEqual(self.world.running, {})
+
+    def test_a_pause_after_the_claim_keeps_the_work_from_starting(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch)
+        step = self.session._work_step
+        self.session._work_step = lambda ident: (self.session.pause(), step(ident))[1]
+        self.step()
+        self.assertEqual((self.row(ident)["status"], self.work.starts), ("running", []))
+        self.session._work_step = step
+        self.session.pause(False)
+        self.step()
+        self.assertEqual(self.work.starts, [ident])
+
+    def test_work_that_is_gone_without_proof_is_not_called_lost(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch)
+        self.step()
+        self.work.finish(self.session, ident)  # no result, and something may have escaped
+        self.work.unstoppable = True
+        self.step()
+        self.assertEqual(self.row(ident)["status"], "running")
+        self.work.unstoppable = False
+        self.step()
+        self.assertEqual(self.row(ident)["status"], "interrupted")
+
+    def test_a_request_states_exactly_its_details(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        good = {"member": "gemini", "tier": "fast", "brief": "x"}
+        for kind, details in (("merge", {}), ("dispatch", {**good, "epoch": "2"}), ("dispatch", {"member": "gemini"}),
+                              ("dispatch", {**good, "brief": " "}), ("dispatch", {**good, "tier": 1}),
+                              ("review", {}), ("answer", {"text": "x" * 20_001})):
+            with self.subTest(kind=kind, details=str(details)[:60]), self.assertRaises(SessionError):
+                self.session.request_work(chair, epoch, "t1", kind, **details)
+        with self.assertRaises(SessionError):
+            self.session.request_work(chair, epoch - 1, "t1", "dispatch", **good)
+        self.assertEqual(self.session.read()["assignments"], {})
+
+    def test_runtime_that_dies_around_a_launch_starts_the_work_once(self):
+        class Died(BaseException):
+            pass
+
+        for moment in ("before", "after"):
+            with self.subTest(moment=moment):
+                chair, epoch = ("a", 1) if self.session.read()["lease"] else self.running_chair("a")
+                ident = self.ask_work(chair, epoch, f"t-{moment}")
+
+                def die(when):
+                    if when == moment:
+                        raise Died
+
+                self.work.hook = die
+                with self.assertRaises(Died):
+                    self.step()
+                self.work.hook = None
+                self.session = Session(council, self.session.folder, lambda: self.world.now, self.work)
+                self.step()
+                self.step()
+                self.assertEqual((self.row(ident)["status"], self.row(ident)["launched"]), ("running", True))
+                self.assertEqual(self.work.starts.count(ident), 1)
+
+    def test_work_that_had_not_started_is_not_started_for_the_next_chair(self):
+        chair, epoch = self.running_chair("a")
+        asked, claimed = self.ask_work(chair, epoch, "t1"), self.ask_work(chair, epoch, "t2")
+        with self.session._txn() as s:  # as a runtime that died between the claim and the launch leaves it
+            s["assignments"][claimed]["status"] = "running"
+            self.session._begin(s, "owner's choice", "QUIESCE")
+        self.exhaust("a")
+        s = self.next_chair()
+        self.step()
+        self.assertEqual((self.row(asked)["status"], self.row(claimed)["status"]), ("interrupted", "interrupted"))
+        self.assertEqual(self.work.starts, [])
+        self.assertIn("not started", self.row(asked)["result"]["error"])
+        self.assertIn(self.row(claimed)["key"], self.world.used_keys)  # fenced: it can never start later
+        self.session.reconcile(s["lease"]["chair"], s["epoch"], asked, "never started")
+
+    def test_a_task_is_not_finished_while_its_work_is_open(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch)
+        for _ in range(2):  # requested, then running
+            with self.assertRaisesRegex(SessionError, "still has work"):
+                self.session.finish_task(chair, epoch, "t1", "done")
+            self.step()
+        self.work.finish(self.session, ident)
+        self.step()
+        with self.assertRaisesRegex(SessionError, "still has work"):
+            self.session.finish_task(chair, epoch, "t1", "done")
+        self.session.reconcile(chair, epoch, ident, "nothing was written")
+        self.session.finish_task(chair, epoch, "t1", "done")
+        self.session.complete(chair, epoch)
+
+    def test_a_long_running_worker_is_left_alone(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch, member="ollama")  # not a chair, so no chair adapter knows it
+        for _ in range(30):
+            self.step(60)
+        self.assertEqual((self.row(ident)["status"], self.session.read()["epoch"]), ("running", epoch))
+
+    def test_cancel_stops_the_work_and_waits_for_proof(self):
+        chair, epoch = self.running_chair("a")
+        running = self.ask_work(chair, epoch, "t1")
+        self.step()
+        asked = self.ask_work(chair, epoch, "t2")
+        self.work.unstoppable = True
+        self.session.cancel()
+        self.assertEqual(self.session.tick(self.agents), "STOPPING")
+        self.work.unstoppable = False
+        self.assertEqual(self.session.tick(self.agents), "CANCELLED")
+        self.assertEqual((self.world.running, self.row(running)["status"], self.row(asked)["status"]),
+                         ({}, "interrupted", "interrupted"))
 
     def test_cancel_during_hibernation_and_while_running(self):
         for pool in "abc":
@@ -651,10 +854,11 @@ class SessionTest(unittest.TestCase):
 
     def test_dead_worker_does_not_hold_off_a_needed_approval(self):
         chair, epoch = self.running_chair("a")
-        self.session.add_task(chair, epoch, "t1", "t1")
-        self.session.assign(chair, epoch, "t1", "c", "never-seen")
+        ident = self.ask_work(chair, epoch)
+        self.step()
         self.ask(chair, epoch, "t1", branch="x")
-        self.assertEqual(self.step(), "RUNNING")  # it may still be starting
+        self.assertEqual(self.step(), "RUNNING")
+        self.work.finish(self.session, ident)
         self.assertEqual(self.until("BLOCKED", seconds=60)["blocked"]["kind"], "approval")
 
     # -- found by the second review -------------------------------------------------------------
@@ -723,10 +927,16 @@ class SessionTest(unittest.TestCase):
 
     def test_worker_nobody_can_reach_is_held_for_the_chair(self):
         chair, epoch = self.running_chair("a")
-        self.session.add_task(chair, epoch, "t1", "t1")
-        self.session.assign(chair, epoch, "t1", "no such adapter", "w1")
+        ident = self.ask_work(chair, epoch)
+        self.step()
         self.ask(chair, epoch, "t1", branch="x")
+        self.work.broken, self.work.unstoppable = "alive", True
+        for _ in range(6):
+            self.step()
+        self.assertEqual(self.row(ident)["status"], "running")  # it may still be writing
+        self.work.unstoppable = False
         self.assertEqual(self.until("BLOCKED", seconds=60)["blocked"]["kind"], "approval")
+        self.assertEqual(self.row(ident)["status"], "interrupted")
 
     def test_text_that_changes_when_stored_is_refused_everywhere(self):
         chair, epoch = self.running_chair("a")
