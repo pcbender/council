@@ -2,8 +2,12 @@
 import http.client
 import json
 import os
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -176,6 +180,59 @@ class IsolatedWorker(unittest.TestCase):
                 self.assertEqual(bank.settle.call_args.args[1], settled)
                 self.assertEqual(self.result.ok, note is None)
                 self.assertIn(note or "", "".join(self.result.notes))
+
+
+class HangUp(unittest.TestCase):
+    """The worker CLI may close its connection as soon as it has the whole answer."""
+
+    def ask(self, *after, answer=True):
+        gone, bank = threading.Event(), unittest.mock.Mock()
+        done = lambda cost: ("data: " + json.dumps({"type": "response.completed", "response": {  # noqa: E731
+            "model": "m", "usage": {"cost": cost, "input_tokens": 7, "output_tokens": 2}}}) + "\n\n").encode()
+
+        def frames():
+            yield done(.08) if answer else b'data: {"type":"response.created"}\n\n'
+            gone.wait(10)
+            for cost in after:
+                yield done(cost)
+            for _ in range(20):  # the first write after a reset can still succeed
+                yield b"data: [DONE]\n"
+                time.sleep(.01)
+
+        relay = router.Relay("m", "key", 5, bank)
+        self.addCleanup(relay.server_close)
+        with patch.object(http.client, "HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status, response.getheader.return_value = 200, "gen-1"
+            response.__iter__ = lambda _: frames()
+            served = threading.Thread(target=relay.handle_request)
+            served.start()
+            body = b'{"model":"m","stream":true}'
+            with socket.create_connection(("127.0.0.1", relay.server_port), timeout=10) as client:
+                client.sendall(b"POST /api/v1/responses HTTP/1.1\r\nAuthorization: Bearer " + relay.nonce.encode()
+                               + b"\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                got = b""
+                while not (b"data: " in got and got.endswith(b"\n\n")):
+                    got += client.recv(4096)
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                  struct.pack("hh" if os.name == "nt" else "ii", 1, 0))  # close with a reset
+            gone.set()
+            served.join(10)
+        self.assertFalse(served.is_alive())
+        return relay, bank.settle.call_args.args[1]
+
+    def test_after_the_whole_answer_is_not_a_failure(self):
+        relay, settled = self.ask()
+        self.assertEqual((relay.error, len(relay.completed), settled), (None, 1, .08))
+
+    def test_does_not_hide_a_second_price(self):
+        relay, settled = self.ask(.5)
+        self.assertEqual((relay.error, settled), ("OpenRouter sent conflicting results", None))
+
+    def test_before_the_answer_fails_and_names_its_cause(self):
+        relay, settled = self.ask(answer=False)
+        self.assertRegex(relay.error, r"^OpenRouter stream failed \((Connection\w+|BrokenPipe)Error\)$")
+        self.assertIsNone(settled)
 
 
 class Credentials(unittest.TestCase):

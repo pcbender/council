@@ -99,7 +99,7 @@ class Relay(HTTPServer):
         return client, address
 
     def handle_error(self, request, client_address):
-        self.error = "OpenRouter stream failed"
+        self.error = f"OpenRouter stream failed ({sys.exc_info()[0].__name__})"  # never its text: it may quote data
 
     def usage(self):
         stats = {"requests": self.requests, "completed": len(self.completed)}
@@ -159,7 +159,7 @@ class Responses(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            final = None
+            final, listening = None, True
             for line in response:
                 if line.startswith(b"data:") and line[5:].lstrip().startswith(b"{"):
                     event = json.loads(line[5:])
@@ -179,7 +179,13 @@ class Responses(BaseHTTPRequestHandler):
                                 "output limit" if reason == "max_output_tokens" else "incomplete")
                     elif event.get("type") in ("error", "response.failed"):
                         relay.error = "OpenRouter response failed"
-                self.wfile.write(line)
+                try:
+                    if listening:
+                        self.wfile.write(line)
+                except ConnectionError:
+                    if final is None:
+                        raise
+                    listening = False  # it has the whole answer; read on, in case a second result disagrees
         finally:
             conn.close()
             try:
