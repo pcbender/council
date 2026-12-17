@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
@@ -90,6 +91,40 @@ class SessionTest(unittest.TestCase):
         return Session.create(council, self.repo / ".council" / "sessions" / name, self.repo, "ship the parser",
                               ["a", "b", "c"], constraints=["no new dependencies"],
                               clock=lambda: self.world.now, **limits)
+
+    def test_a_save_waits_for_a_reader_to_close_the_file(self):
+        replace, busy = council._replace_file, [PermissionError(13, "in use")] * 3
+
+        def refuse_at_first(src, dst):
+            if busy:
+                raise busy.pop()
+            replace(src, dst)
+
+        with mock.patch("council._replace_file", refuse_at_first), mock.patch("council_session.time.sleep"):
+            with self.session._txn() as s:
+                s["decisions"].append("kept")
+        self.assertEqual(self.session.read()["decisions"], ["kept"])
+
+    def test_a_save_that_stays_refused_fails_and_keeps_the_old_state(self):
+        before = self.session.read()
+        with mock.patch("council._replace_file", side_effect=PermissionError(13, "in use")), \
+                mock.patch("council_session.time.sleep"), self.assertRaises(PermissionError):
+            with self.session._txn() as s:
+                s["decisions"].append("lost")
+        self.assertEqual(self.session.read(), before)
+        self.assertEqual(list(self.session.folder.glob(".session.*.tmp")), [])
+
+    def test_a_read_waits_for_a_save_to_finish(self):
+        expected, read_text, busy = self.session.read(), Path.read_text, [PermissionError(13, "in use")] * 3
+
+        def refuse_at_first(path, *args, **kwargs):
+            if busy:
+                raise busy.pop()
+            return read_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", refuse_at_first), mock.patch("council_session.time.sleep"):
+            self.assertEqual(self.session.read(), expected)
+        self.assertEqual(busy, [])
 
     # -- driving ---------------------------------------------------------------
     def step(self, seconds=1):

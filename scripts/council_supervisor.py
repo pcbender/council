@@ -135,16 +135,28 @@ def _log(session, now, text):
         pass
 
 
-def _write_status(session, status):
+def _write_status(session, status) -> bool:
+    """False when the file still holds the previous status, so that the caller tries again."""
+    temp = None
     try:
         folder = Path(session.folder)
         folder.mkdir(parents=True, exist_ok=True)
         path = status_path(folder)
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         temp.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
-        os.replace(temp, path)
+        for attempt in range(20):
+            try:
+                os.replace(temp, path)
+                return True
+            except PermissionError:  # Windows: a reader briefly holds the file open
+                if attempt < 19:
+                    time.sleep(0.05)
     except Exception:
         pass
+    if temp is not None:
+        with contextlib.suppress(OSError):
+            temp.unlink()
+    return False
 
 
 def run(session, make_agents, *, clock=time.time, sleep=time.sleep, limits=None, max_ticks=None):
@@ -165,8 +177,7 @@ def run(session, make_agents, *, clock=time.time, sleep=time.sleep, limits=None,
         due = (force or written["at"] is None or status["state"] != written["state"]
                or status["errors_in_a_row"] != written["errors"]
                or age < 0 or age >= REFRESH_SECONDS)
-        if due:
-            _write_status(session, status)
+        if due and _write_status(session, status):
             written.update(at=now, state=status["state"], errors=status["errors_in_a_row"])
 
     agents = None
