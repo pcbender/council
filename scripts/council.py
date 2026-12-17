@@ -5158,6 +5158,8 @@ def _cmd_task(args, config, events, scope):
                               "git_config_hooks", "council_governance", "stash")
                   if before[key] != after[key]]
     for ref in set(before["refs"]) | set(after["refs"]):
+        if ref.startswith("refs/prefetch/"):
+            continue  # scheduled `git maintenance` moves these by itself, and no branch or checkout uses them
         if before["refs"].get(ref) != after["refs"].get(ref) and not (
                 ref not in before["refs"] and ref.startswith("refs/heads/council/")):
             violations.append(f"ref {ref} changed during the run")
