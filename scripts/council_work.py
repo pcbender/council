@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import council_process
@@ -103,13 +104,21 @@ def _facts(core, run: Path, diff: Path) -> dict:
 
 
 def _check_tree(core, wt: Path, parent: str, tree: str, fingerprint: str) -> None:
-    # Reconstruct exactly the HEAD and cached binary diff seen by staged_fingerprint.
-    diff = core._fingerprint_git(wt, "diff", "--binary", parent, tree, "--")
-    if core._staged_fingerprint(parent, diff) != fingerprint:
+    """Reconstruct exactly the HEAD and cached binary diff seen by staged_fingerprint.
+
+    Only a cached diff has its prefixes under diff.mnemonicPrefix, so the tree goes through an index of its own."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp).resolve() / "index")}
+        for args in (("read-tree", tree), ("diff", "--cached", "--binary", parent, "--")):
+            # Decoded as in core._fingerprint_git, which takes no environment.
+            done = subprocess.run([core._git_executable(), "-C", str(wt), *args], text=True, encoding="utf-8",
+                                  errors="replace", capture_output=True, check=True, timeout=20, env=env)
+    if core._staged_fingerprint(parent, done.stdout) != fingerprint:
         raise ValueError("The commit tree does not match the gate fingerprint.")
 
 
-def _commit_branch(core, wt: Path) -> str:
+def _commit_branch(core, wt: Path, expected: str) -> None:
+    """Refuse a worktree that is not on its task's own branch."""
     try:
         name = core._fingerprint_git(wt, "symbolic-ref", "--quiet", "HEAD")
     except subprocess.CalledProcessError as exc:
@@ -118,7 +127,8 @@ def _commit_branch(core, wt: Path) -> str:
         name = ""
     if not name.strip().startswith("refs/heads/council/"):
         raise ValueError("Commit requires a council/ branch, not a detached HEAD or another branch.")
-    return name.strip().removeprefix("refs/heads/")
+    if name.strip() != f"refs/heads/{expected}":
+        raise ValueError("The worktree's branch or HEAD changed; it is not on the task's recorded branch.")
 
 
 def _passed_gate(run: Path, ledger: dict, s: dict) -> str:
@@ -152,7 +162,8 @@ def _assignment_commits(core, wt: Path, revisions: str, assignments: set[str]):
             yield matches, ids[0], ids[1], ids[2]
 
 
-def _commit_task(core, run: Path, ledger: dict) -> tuple[Path, str]:
+def _commit_task(core, run: Path, ledger: dict) -> tuple[Path, str, str]:
+    """The task's worktree, base commit and branch, once the worktree is proven to be the run's own."""
     import council_swarm
     path = run / f"swarm-{TASK}.json"
     task = council_swarm.read_task(core, path) if path.is_file() else {}
@@ -162,12 +173,18 @@ def _commit_task(core, run: Path, ledger: dict) -> tuple[Path, str]:
     wt = Path(worktree)
     if (not any(core._same_path(wt, p) for p in core.recorded_worktrees(ledger))
             or core._is_link_or_reparse(wt)
-            or not core._same_path(wt, core._fingerprint_git(wt, "rev-parse", "--show-toplevel").strip())):
+            or core._is_link_or_reparse(wt / ".git") or not (wt / ".git").is_file()
+            or not core._same_path(wt, core._fingerprint_git(wt, "rev-parse", "--show-toplevel").strip())
+            or (main := core.main_checkout(wt, timeout=20)) is None
+            or not core._same_path(main, ledger["checkout"])):
         raise ValueError("This is not a task worktree owned by the run.")
     base = task.get("base")
     if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", base):
         raise ValueError("The Swarm task has no valid base commit.")
-    return wt, base
+    branch = task.get("branch")
+    if not isinstance(branch, str) or not branch.startswith("council/"):
+        raise ValueError("The Swarm task has no valid council/ branch.")
+    return wt, base, branch
 
 
 def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
@@ -183,8 +200,8 @@ def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
                                          chair=current["chair"], ident=ident, op_kind="commit")
 
         admit()
-        wt, base = _commit_task(core, run, current)
-        branch = _commit_branch(core, wt)
+        wt, base, branch = _commit_task(core, run, current)
+        _commit_branch(core, wt, branch)
         fingerprint = _passed_gate(run, current, s)
         # A lost result is reconciled and retried under a fresh assignment ID.
         row = s["assignments"][ident]
@@ -230,8 +247,7 @@ def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
             created_info = next(_assignment_commits(core, wt, f"{commit}^!", {ident}), None)
             if created_info != ({ident}, commit, parent, tree):
                 raise ValueError("The new commit's trailer, parent or tree differs from the verified change.")
-            if _commit_branch(core, wt) != branch:
-                raise ValueError("The branch or HEAD changed during commit preparation.")
+            _commit_branch(core, wt, branch)  # it may have been switched during commit preparation
             admit()  # recheck after the last potentially slow Git read, just before publication
             core._fingerprint_git(wt, "update-ref", "--no-deref", f"refs/heads/{branch}", commit, parent)
         return {"exit": 0, "commit": commit, "branch": branch, "gate": "PASS",
@@ -261,8 +277,8 @@ def _step(core, session, ident: str) -> dict:
         try:
             ledger = core.load_ledger(run)
             if ledger["chair"] != row["chair"]:
-                wt, _ = _commit_task(core, run, ledger)
-                _commit_branch(core, wt)
+                wt, _, branch = _commit_task(core, run, ledger)
+                _commit_branch(core, wt, branch)
                 _passed_gate(run, ledger, s)
                 # Entering would advance the run epoch and invalidate even a currently matching gate.
                 raise ValueError("The run has another chair. Please gate again as the current chair.")

@@ -203,6 +203,19 @@ class SessionCliTest(unittest.TestCase):
         self.assertIn("blocked: question: a\\rb\\x1b[2Jc\\u202ed\n", out)
         self.assertIn(": x\\ny\n", out)
 
+    def test_status_shows_a_stored_grant_command_escaped_on_one_line(self):
+        folder = self.running()
+        row = {"id": "act1", "task": "t1", "action": "push", "commit": "1" * 40,
+               "details": {"branch": "feature/x"}, "status": "queued", "grant": None}
+        with self.session()._txn() as s:
+            s["actions"] = [row]
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn(f"queued actions:\n  act1 push t1: {session_cli._grant_command(folder, row)}\n", out)
+        with self.session()._txn() as s:  # an older record, written before limits were checked
+            s["actions"][0]["details"]["branch"] = "main\r\x1b[2K\n\tx\u202ey"
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn(" --branch 'main\\r\\x1b[2K\\n\\tx\\u202ey' --user-confirmed\n", out)
+
     def test_owner_controls_and_grant_limits(self):
         folder = self.running()
         code, _, err = self.invoke("add-task", "--dir", folder, "--chairman", "a", "--epoch", "1",

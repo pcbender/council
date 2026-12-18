@@ -277,7 +277,8 @@ def _display(session, state):
     queued = [row for row in state.get("actions", []) if row.get("status") == "queued"]
     print("queued actions:")
     for row in queued:
-        print(f"  {row.get('id')} {row.get('action')} {row.get('task')}: {_grant_command(session.folder, row)}")
+        command = _grant_command(session.folder, row)
+        print(_shown(f"  {row.get('id')} {row.get('action')} {row.get('task')}: {command}"))
     if not queued:
         print("  none")
 
