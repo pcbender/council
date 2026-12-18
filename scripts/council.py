@@ -1010,30 +1010,31 @@ def _run_plain(argv, stdin_text, cwd, timeout, finished=None, *, env=None):
         with _member_cancel_signals() as arm, subprocess.Popen(
                 argv, cwd=cwd, env=scrubbed_env() if env is None else env, stdin=stdin, stdout=stdout, stderr=stderr,
                 start_new_session=os.name != "nt") as proc:
-            code = None
             try:
                 arm()
-                code = _wait_for_exit(proc, timeout, reader, finished)
-            except subprocess.TimeoutExpired:
+                try:
+                    code = _wait_for_exit(proc, timeout, reader, finished)
+                except subprocess.TimeoutExpired:
+                    code = None
                 arm(False)
-                _kill_tree(proc)
-                output = _output_text(reader)
-                if finished is None or not finished(output):
-                    raise subprocess.TimeoutExpired(argv, timeout, output=output) from None
+                if code is None:
+                    _kill_tree(proc)
             except BaseException:
                 arm(False)
                 _kill_tree(proc)
                 raise
-            if code is None:
-                arm(False)
-                _kill_tree(proc)
+        output = _output_text(reader)
+        # Judge the final output: the process may have gone back to work just before it was stopped.
+        if code is None and (finished is None or not finished(output)):
+            raise subprocess.TimeoutExpired(argv, timeout, output=output)
         stderr.seek(0)
-        return subprocess.CompletedProcess(argv, code, _output_text(reader), stderr.read())
+        return subprocess.CompletedProcess(argv, code, output, stderr.read())
 
 
-def _output_text(reader) -> str:
+def _output_text(reader, end: int = -1) -> str:
+    """The output up to byte `end` (all of it by default), leaving `reader` positioned there."""
     reader.seek(0)
-    return reader.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return reader.read(end).decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _wait_for_exit(proc, timeout, reader, finished) -> int | None:
@@ -1052,7 +1053,7 @@ def _wait_for_exit(proc, timeout, reader, finished) -> int | None:
         if reader.read():
             quiet_since, checked = now, False
         elif not checked and now - quiet_since >= FINISH_GRACE:
-            if finished(_output_text(reader)):
+            if finished(_output_text(reader, reader.tell())):  # only what has been silent this long
                 return None
             checked = True
 
@@ -1064,26 +1065,30 @@ class CodexOutput:
     answer: str = ""
     messages: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    events: bool = False  # whether any line was an event
     other: str = ""  # lines that are not events, such as a launcher's own error
 
 
 def _codex_output(stdout: str) -> CodexOutput:
     out, other = CodexOutput(), []
-    for line in stdout.splitlines():
+    candidate = False  # the latest activity is a message that may be the answer
+    for line in stdout.split("\n"):  # splitlines() also splits on separators that JSON strings may contain
         try:
             event = json.loads(line)
             kind = event["type"]
         except (ValueError, RecursionError, TypeError, KeyError):
             other.append(line)
             continue
+        out.events = True
         item = event.get("item") if isinstance(event.get("item"), dict) else {}
         if kind == "item.completed" and item.get("type") == "agent_message":
             out.messages.append(str(item.get("text") or ""))
             out.finished = item.get("phase") == "final_answer"
-        elif kind in ("item.started", "turn.started", "turn.failed"):
-            out.finished = False  # a hook can send Codex back to work after its final answer
+            candidate = item.get("phase") != "commentary"  # a message without a phase counts once the turn ends
+        elif kind in ("item.started", "turn.started", "turn.failed", "error"):
+            out.finished = candidate = False  # a hook can send Codex back to work after its final answer
         elif kind == "turn.completed":
-            out.finished = True
+            out.finished = candidate
         if kind in ("error", "turn.failed"):
             error = event.get("error") if isinstance(event.get("error"), dict) else event
             text = str(error.get("message") or "")
@@ -1207,12 +1212,17 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
     return ANSI.sub("", "".join(chunks)).replace("\r", ""), os.waitstatus_to_exitcode(status)
 
 
+LOGIN_CUE = re.compile(r"\b(?:sign(?:ing)?|log(?:ging)?)[ -]?in\b|oauth|authoriz|authenticat|browser"
+                       r"|\b(?:device|verification|one-time|login)[ _-]?code\b", re.I)
+LOGIN_SECRET = re.compile(r"https?://|\bcode\b", re.I)
+
+
 def _partial_report(name: str, output: str, timeout: int) -> str:
     """What a member had said when its time ran out, labelled so that nobody takes it for an answer."""
-    if name == "codex":
+    if name == "codex":  # its messages are the model's own words, never the CLI's login prompt
         output = "\n\n".join(_codex_output(output).messages)
-    elif looks_like_auth(output):  # a login prompt can carry a link or code
-        output = ""
+    elif looks_like_auth(output) or (LOGIN_CUE.search(output) and LOGIN_SECRET.search(output)):
+        output = ""  # a login prompt can carry a link or code
     return f"(Unfinished: stopped after {timeout}s. Output so far:)\n\n{output.strip()}" if output.strip() else ""
 
 
@@ -1282,9 +1292,10 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                         argv[2:2] = ["--json"]
                     done = _run_plain(argv, stdin_text, cwd, timeout, _codex_finished)
                     events = _codex_output(done.stdout)
-                    stdout = events.answer or events.other
-                    # Plain mode prints these on stderr, where the failure checks look for them.
-                    done.stderr = "\n".join([done.stderr, *(f"ERROR: {text}" for text in events.errors)])
+                    stdout = events.answer if events.events else events.other
+                    # Plain mode prints errors on stderr, where the failure checks look for them.
+                    done.stderr = "\n".join([done.stderr, events.other if events.events else "",
+                                             *(f"ERROR: {text}" for text in events.errors)])
                     stopped = done.returncode is None
                     if stopped:
                         result.notes.append("Codex finished but did not exit, so Council stopped it.")
@@ -1292,7 +1303,8 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                     done = _run_plain(argv, stdin_text, cwd, timeout)
                     stdout = done.stdout
                 result.exit_code, result.stderr = done.returncode, done.stderr
-                text = adapter.read_answer(stdout, provider_file)
+                # A stopped Codex may have left an older or half-written answer file.
+                text = stdout if stopped else adapter.read_answer(stdout, provider_file)
                 if name == "gemini" and done.returncode == 0 and not text.strip():
                     changed = write and tree_state() != before_state
                     if changed:
@@ -1313,7 +1325,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                 prompt = prompt_file.read_text(encoding="utf-8", errors="replace")
                 _classify_failure(result, stdout, prompt)
             if name == "codex" and not (result.auth_problem or result.refused or result.timed_out):
-                if stopped:  # Codex may not have written its answer file before it hung
+                if stopped:
                     out_file.write_text(result.text, encoding="utf-8")
                 elif provider_file.is_file():
                     shutil.copyfile(provider_file, out_file)
