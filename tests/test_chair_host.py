@@ -17,7 +17,7 @@ import council_agents
 import council_chair
 import council_process
 from council_chair import Host, Turn, parse
-from council_session import Session
+from council_session import Session, SessionError
 
 STUB = r"""
 import json, os, re, sys, time
@@ -117,13 +117,52 @@ class HostTest(unittest.TestCase):
         self.assertIn("sent t1 out", self.prompts[1])
         self.assertEqual((self.work.starts, len(self.prompts)), ([self.ident()], 2))
 
+    def test_a_long_wait_costs_no_turn_and_keeps_the_chair(self):
+        minute, waited = 60, []
+        with self.session._txn() as s:
+            s["mandate"]["lease_seconds"] = 5 * minute  # so 20 minutes without renewals would lose the chair
+        before = self.session.read()["lease"]
+
+        def worker():  # each tick stands for a minute
+            s = self.session.read()
+            row = next(iter(s["assignments"].values()), None)
+            if row is None or row["status"] != "running":
+                return
+            waited.append(self.world.now)
+            self.assertEqual((len(self.prompts), s["state"], s["epoch"], s["transition"], s["lease"]["key"]),
+                             (1, "RUNNING", 1, None, before["key"]))
+            self.assertFalse(self.session._expired(s))
+            if waited[-1] - waited[0] >= 20 * minute:
+                self.on_tick = None
+                self.work.finish(self.session, self.ident(), state="review")
+                return
+            self.world.now += minute - 1
+            deadline = time.monotonic() + 10
+            while self.session.read()["lease"]["renewed_at"] != self.world.now and time.monotonic() < deadline:
+                time.sleep(0.01)  # only the keeper renews it: the main thread is here
+            self.assertEqual(self.session.read()["lease"]["renewed_at"], self.world.now)
+
+        def first(turn):
+            self.on_tick = worker
+            return answer(turn, add(), dispatch())
+
+        with mock.patch.object(council_chair, "RENEW_SECONDS", 0):  # renew at every poll
+            code = self.run_host(
+                first,
+                lambda turn: answer(turn, {"op": "finish_task", "task": "t1", "result": "done"}, then="complete"))
+        s = self.session.read()
+        self.assertEqual((code, s["state"], s["epoch"], len(self.prompts)), (0, "COMPLETED", 1, 2))
+        self.assertEqual((len(waited), waited[-1] - waited[0]), (21, 20 * minute))
+        self.assertEqual([agent.starts for agent in self.agents.values()], [1, 0, 0])
+        self.assertEqual((len(self.work.starts), s["failures"]), (1, {}))
+
     def test_an_answer_must_fit_exactly(self):
         good = {"turn": "t", "ops": [add(needs=["t0"], phase="")], "checkpoint": "c", "next": "wait"}
         self.assertEqual(parse("Here it is:\n```json\n" + json.dumps(good) + "\n```", "t")["ops"],
                          [{"op": "add_task", "task": "t1", "title": "t1", "needs": ["t0"]}])
         bad = [("turn's ID", {"turn": "old"}), ("exactly turn", {"epoch": 2}), ("at least", None),
                ("one of", {"next": "stop"}), ("checkpoint", {"checkpoint": " "}), ("20 operations", {"ops": [add()] * 21}),
-               ("`op`", {"ops": ["add_task"]}), ("`op`", {"ops": [{"op": "commit"}]}), ("`op`", {"ops": [{"op": []}]}),
+               ("`op`", {"ops": ["add_task"]}), ("`op`", {"ops": [{"op": "push"}]}), ("`op`", {"ops": [{"op": []}]}),
                ("no field epoch", {"ops": [dispatch(epoch=3)]}), ("no field workspace", {"ops": [dispatch(workspace="x")]}),
                ("no field gate_passed", {"ops": [{"op": "gate", "task": "t", "gate_passed": True}]}),
                ("needs title", {"ops": [{"op": "add_task", "task": "t"}]}),
@@ -157,6 +196,51 @@ class HostTest(unittest.TestCase):
         self.assertNotIn("About your last turn", self.prompts[3])
         self.assertIn("3 turns in a row", self.reasons()[0])
         self.assertIn("nothing is running", self.reasons()[0])
+
+    def test_commit_and_action_fields(self):
+        commit = {"op": "commit", "task": "t1", "message": "--amend"}
+        action = {"op": "request_action", "task": "t1", "action": "push", "limit": "main"}
+        for op in (dict(commit, message=" "), dict(commit, message="x" * (council_chair.TEXT + 1)),
+                   dict(commit, branch="main"), dict(action, action="spend"), dict(action, limit=1),
+                   dict(action, commit="a" * 40), dict(action, gate_passed=True)):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                parse(answer("t", op).text, "t")
+        with mock.patch.object(self.session, "request_work") as req:
+            self.assertEqual(self.run_host(lambda turn: answer(turn, commit, then="continue"),
+                                           lambda turn: answer(turn, then="complete")), 0)
+        req.assert_called_once_with("a", 1, "t1", "commit", message="--amend")
+
+    def test_action_uses_newest_successful_finished_commit_for_this_task(self):
+        host = self.host()
+        self.session.acknowledge(host.chair, host.epoch)
+        while self.session.read()["state"] != "RUNNING":
+            self.tick()
+        self.session.add_task(host.chair, host.epoch, "t1", "one")
+
+        def request(action):
+            op = {"op": "request_action", "task": "t1", "action": action, "limit": "v1"}
+            host._operate(parse(answer("t", op).text, "t")["ops"][0])
+
+        good = {"task": "t1", "kind": "commit", "status": "reported",
+                "result": {"exit": 0, "commit": "a" * 40, "gate": "PASS"}}
+        bad = {"running": dict(good, status="running"), "other": dict(good, task="t2"),
+               "gate": dict(good, kind="gate"), "failed": dict(good, result=dict(good["result"], exit=1)),
+               "short": dict(good, result=dict(good["result"], commit="deadbee")),
+               "missing": dict(good, result={"exit": 0, "commit": "b" * 40}),
+               "revise": dict(good, result=dict(good["result"], gate="REVISE"))}
+        with self.session._txn() as s:
+            s["assignments"] = bad
+        with self.assertRaisesRegex(SessionError, "successful commit"):
+            request("push")
+        self.assertEqual(self.session.read()["actions"], [])
+        with self.session._txn() as s:
+            latest = dict(good, status="closed", result=dict(good["result"], commit="c" * 64))
+            s["assignments"] = {"old": good, "latest": latest, **bad}
+        for action, field in (("push", "branch"), ("merge", "branch"), ("release", "version")):
+            request(action)
+            row = self.session.read()["actions"][-1]
+            self.assertEqual((row["action"], row["details"], row["commit"], row["status"]),
+                             (action, {field: "v1"}, "c" * 64, "queued"))
 
     def test_reconcile_op_is_parsed_and_dispatched(self):
         with mock.patch.object(self.session, "request_work") as req:

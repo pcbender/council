@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import council  # noqa: E402
+import council_agents  # noqa: E402
 import council_session  # noqa: E402
 from council_session import Session, SessionError  # noqa: E402
 import council_session_cli as session_cli  # noqa: E402
@@ -201,6 +202,19 @@ class SessionCliTest(unittest.TestCase):
         out = self.invoke("status", "--dir", folder)[1]
         self.assertIn("blocked: question: a\\rb\\x1b[2Jc\\u202ed\n", out)
         self.assertIn(": x\\ny\n", out)
+
+    def test_status_shows_a_stored_grant_command_escaped_on_one_line(self):
+        folder = self.running()
+        row = {"id": "act1", "task": "t1", "action": "push", "commit": "1" * 40,
+               "details": {"branch": "feature/x"}, "status": "queued", "grant": None}
+        with self.session()._txn() as s:
+            s["actions"] = [row]
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn(f"queued actions:\n  act1 push t1: {session_cli._grant_command(folder, row)}\n", out)
+        with self.session()._txn() as s:  # an older record, written before limits were checked
+            s["actions"][0]["details"]["branch"] = "main\r\x1b[2K\n\tx\u202ey"
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn(" --branch 'main\\r\\x1b[2K\\n\\tx\\u202ey' --user-confirmed\n", out)
 
     def test_owner_controls_and_grant_limits(self):
         folder = self.running()
@@ -649,6 +663,98 @@ class SessionCliTest(unittest.TestCase):
         self.assertEqual(seen_max_ticks, [session_cli.STOPPING_MAX_TICKS])
         self.assertIn("Could not confirm stopped", err)
         self.assertIn("a (", err)
+
+    def member_session(self, objective):
+        """A session chaired by real members, whose configuration and quota probes are stand-ins."""
+        config = {"members": {name: {"enabled": True, "tiers": {
+            tier: {"model": f"{name}-{tier}"} for tier in council.TIERS}} for name in ("codex", "claude")}}
+        for name, stand_in in (("load_config", mock.Mock(return_value=config)),
+                               ("_quota_snapshot", mock.Mock(side_effect=AssertionError("should not probe")))):
+            patcher = mock.patch.object(council, name, stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        code, out, err = self.invoke("start", "--objective", objective, "--chairs", "codex,claude",
+                                     "--user-confirmed", cwd=self.repo, config=config)
+        self.assertEqual(code, 0, err)
+        self.folder = Path(out.strip())
+        return self.folder
+
+    @contextlib.contextmanager
+    def tracked_monitors(self):
+        """Every quota monitor the command creates, with its `close` recorded."""
+        made, create = [], session_cli.chair_monitor
+
+        def tracked(*args):
+            monitor = create(*args)
+            monitor.close = mock.Mock(wraps=monitor.close)
+            made.append(monitor)
+            return monitor
+
+        with mock.patch.object(session_cli, "chair_monitor", side_effect=tracked):
+            yield made
+
+    def test_supervise_without_agents_runs_members_at_the_tier_with_one_monitor(self):
+        folder = self.member_session("real chairs")
+        for options, tier in (((), "standard"), (("--tier", "deep"), "deep")):
+            with self.subTest(tier=tier), self.tracked_monitors() as monitors:
+                def fake_run(_session, make_agents, **_kwargs):
+                    for agents in (make_agents(), make_agents()):
+                        self.assertEqual(set(agents), {"codex", "claude"})
+                        for agent in agents.values():
+                            self.assertIsInstance(agent, council_agents.ChairAgent)
+                            self.assertEqual(agent.argv[-2:], ["--tier", tier])
+                            self.assertIs(agent.monitor, monitors[0])
+                    self.assertEqual(monitors[0].members["codex"].model, f"codex-{tier}")
+                    monitors[0].close.assert_not_called()
+                    return 4
+
+                with mock.patch.object(council_supervisor, "run", side_effect=fake_run) as run:
+                    code, _, err = self.invoke("supervise", "--dir", folder, *options, "--user-confirmed")
+                self.assertEqual(code, 4, err)
+                run.assert_called_once()
+                self.assertEqual(len(monitors), 1)
+                monitors[0].close.assert_called_once_with()
+
+        with self.tracked_monitors() as monitors, \
+                mock.patch.object(council_supervisor, "run", side_effect=RuntimeError("loop fault")):
+            with self.assertRaisesRegex(RuntimeError, "loop fault"):
+                self.invoke("supervise", "--dir", folder, "--user-confirmed")
+        self.assertEqual(len(monitors), 1)
+        monitors[0].close.assert_called_once_with()
+
+    def test_supervise_refuses_tier_with_agents_and_chairs_that_are_not_members(self):
+        folder = self.member_session("tier refusal")
+        with mock.patch.object(council_supervisor, "run", side_effect=AssertionError("should not run")), \
+                mock.patch.object(session_cli.council_process, "start",
+                                  side_effect=AssertionError("should not launch")):
+            for extra in ((), ("--detach",)):
+                with self.subTest(extra=extra):
+                    self.assert_refused(self.invoke("supervise", "--dir", folder, "--agents", folder / "agents.json",
+                                                    "--tier", "fast", *extra, "--user-confirmed"), "--tier")
+            other = self.start("no members")
+            for extra in ((), ("--detach",)):
+                with self.subTest(other=extra):
+                    self.assert_refused(self.invoke("supervise", "--dir", other, *extra, "--user-confirmed"),
+                                        "a, b, c")
+
+    def test_supervise_detach_forwards_the_agents_file_or_the_tier(self):
+        folder = self.member_session("detach options")
+        agents_file = folder / "agents.json"
+        agents_file.write_text(json.dumps({"agents": {
+            chair: {"argv": [sys.executable, "-c", "pass"], "status_file": f"{chair}.json"}
+            for chair in ("codex", "claude")
+        }}), encoding="utf-8")
+        for options, forwarded in (((), ["--tier", "standard"]), (("--tier", "fast"), ["--tier", "fast"]),
+                                   (("--agents", agents_file), ["--agents", str(agents_file.resolve())])):
+            with self.subTest(forwarded=forwarded), self.tracked_monitors() as monitors, \
+                    mock.patch.object(session_cli.council_process, "start", return_value="token") as start:
+                code, _, err = self.invoke("supervise", "--dir", folder, *options, "--detach", "--user-confirmed")
+                self.assertEqual(code, 0, err)
+                argv = start.call_args.args[2]
+                self.assertEqual(argv[argv.index("--dir") + 2:], [*forwarded, "--user-confirmed"])
+                self.assertEqual(len(monitors), 0 if "--agents" in forwarded else 1)
+                for monitor in monitors:
+                    monitor.close.assert_called_once_with()
 
     def test_release_requires_confirmation_and_ended_session(self):
         folder = self.running("release cli")

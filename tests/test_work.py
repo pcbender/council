@@ -11,6 +11,7 @@ from unittest.mock import patch
 import test_task_mode as fixtures
 from test_task_mode import council
 from test_swarm import ACCEPT, worker
+import council_process
 import council_swarm as swarm
 import council_work
 from council_session import Session
@@ -99,6 +100,314 @@ class WorkTest(unittest.TestCase):
         result = council_work.Work(self.session).outcome(ident)
         self.settle(ident, result)
         return result
+
+    def commit_fixture(self):
+        """Real linked Git worktree, with the records normally left by dispatch and gate."""
+        dispatch = self.ask("dispatch", member="any", tier="standard", brief=BRIEF)
+        self.settle(dispatch, {"exit": 0})
+        s = self.session.read()
+        name = s["assignments"][dispatch]["run"]
+        run = self.repo / ".council" / "runs" / name
+        run.mkdir()
+        wt = self.repo / ".council" / "worktrees" / f"{name}-swarm-change"
+        fixtures.sh(self.repo, "git", "worktree", "add", "-qb", f"council/{wt.name}", str(wt))
+        base = council._fingerprint_head(wt)
+        (wt / "a.txt").write_bytes(b"hello\0world")
+        fixtures.sh(wt, "git", "add", "a.txt")
+        council.save_ledger(run, {
+            "version": 1, "run_id": "rid", "checkout": str(self.repo), "chair": "claude", "epoch": 1,
+            "chairs": ["claude"], "authors": ["codex"], "offer": None, "policy": {"votes": 1, "reviewers": []},
+            "chair_events": [], "ops": [], "progress": {"git": {}}, "candidates": [], "worktrees": [str(wt)],
+            "session": {"id": s["id"], "folder": ".council/sessions/s", "run": name},
+        })
+        fp = council.staged_fingerprint(wt)
+        task = dict(id="change", unit="swarm-change", worker="codex", chair="claude", tier="standard", round=1,
+                    state="approved", history=[], base=base, branch=f"council/{wt.name}", worktree=str(wt),
+                    fingerprint=fp)
+        (run / "swarm-change.json").write_text(json.dumps(task), encoding="utf-8")
+        gate = dict(decision="pass", staged_fingerprint=fp, run_id="rid", epoch=1, session_id=s["id"], session_epoch=1)
+        (run / "gate.json").write_text(json.dumps(gate), encoding="utf-8")
+        return wt, run / "gate.json", base
+
+    def test_commit_success_and_recovery_after_result_loss(self):
+        wt, gate, base = self.commit_fixture()
+        fp = council.staged_fingerprint(wt)
+        tree = council.git(wt, "write-tree", check=True).strip()
+        (wt / "a.txt").write_text("unstaged")
+        ident = self.ask("commit", message="--amend\n\nA message with quotes \" and $HOME")
+        with patch.object(council_work.subprocess, "run", wraps=council_work.subprocess.run) as run:
+            result = council_work._step(council, self.session, ident)  # crash before main writes the result
+        commits = [call for call in run.call_args_list if "commit-tree" in call.args[0]]
+        self.assertEqual([call.args[0] for call in commits], [[council._git_executable(), "-C", str(wt),
+                                                               "commit-tree", "--no-gpg-sign", tree, "-p", base,
+                                                               "-F", "-"]])
+        for call in run.call_args_list:
+            self.assertGreater(call.kwargs.get("timeout") or 0, 0, call.args[0])
+        self.assertTrue(commits[0].kwargs["input"].startswith(b"--amend\n"))
+        self.assertIsNone(council_work.Work(self.session).outcome(ident))
+        head = council._fingerprint_head(wt)
+        self.assertRegex(head, r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+        self.assertEqual((result["exit"], result["commit"], result["gate"], result["gate_fingerprint"],
+                          result["branch"]), (0, head, "PASS", fp, f"council/{wt.name}"))
+        self.assertEqual(council.git(wt, "rev-parse", "HEAD^", "HEAD^{tree}").splitlines(), [base, tree])
+        self.assertEqual(council.git(wt, "log", "-1", "--format=%B").strip(),
+                         f'--amend\n\nA message with quotes " and $HOME\n\nCouncil-Work: {ident}\n'
+                         f'Council-Session: {self.session.read()["id"]}')
+        self.assertEqual((wt / "a.txt").read_text(), "unstaged")
+        council_work.main(str(self.session.folder), ident)
+        self.assertEqual(council_work.Work(self.session).outcome(ident)["commit"], head)
+        self.assertEqual(council._fingerprint_head(wt), head)
+
+        fixtures.sh(wt, "git", "add", "a.txt")
+        fixtures.sh(wt, "git", "commit", "-qm", "later")
+        later = council._fingerprint_head(wt)
+        self.assertEqual(council_work._step(council, self.session, ident)["commit"], head)
+        evidence = json.loads(gate.read_text())
+        evidence["staged_fingerprint"] = council.staged_fingerprint(wt)
+        gate.write_text(json.dumps(evidence))
+        with self.assertRaisesRegex(ValueError, "gate fingerprint"):
+            council_work._step(council, self.session, ident)
+        self.assertEqual(council._fingerprint_head(wt), later)
+
+    def test_commit_recovery_after_reconciling_interrupted_assignment(self):
+        wt, _, base = self.commit_fixture()
+        first = self.ask("commit", message="ship")
+        published = council_work._step(council, self.session, first)
+        self.assertIsNone(council_work.Work(self.session).outcome(first))
+        with self.session._txn() as s:
+            s["assignments"][first].update(status="interrupted", result={"error": "lost result"})
+        self.session.reconcile("claude", 1, first, "Check Git for the original commit")
+        second = self.ask("commit", message="retry")
+        self.assertNotEqual(first, second)
+        for status in ("closed", "interrupted", "reported"):
+            with self.subTest(status=status):
+                with self.session._txn() as s:
+                    s["assignments"][first]["status"] = status
+                self.assertEqual(council_work._step(council, self.session, second), published)
+        self.assertEqual(council.git(wt, "rev-list", f"{base}..HEAD").splitlines(), [published["commit"]])
+
+    def test_commit_killed_before_it_publishes_is_made_once_by_the_next_assignment(self):
+        class Killed(BaseException):
+            """Not an Exception, so that `main` writes no result, as when its process dies."""
+
+        wt, _, base = self.commit_fixture()
+        branch = f"council/{wt.name}"
+        first = self.ask("commit", message="ship")
+        fingerprint_git = council._fingerprint_git
+
+        def die_at_publication(repo, *args):
+            if args[0] == "update-ref":
+                raise Killed
+            return fingerprint_git(repo, *args)
+
+        with patch.object(council, "_fingerprint_git", side_effect=die_at_publication), self.assertRaises(Killed):
+            council_work.main(str(self.session.folder), first)
+        self.assertEqual(council.git(wt, "rev-parse", branch, check=True).strip(), base)
+
+        # What its process host leaves: a spent key whose command ended. The engine had seen it start.
+        self.session.work = work = council_work.Work(self.session)
+        key = self.session.read()["assignments"][first]["key"]
+        entry = work.processes / council_process.token(key)
+        entry.mkdir(parents=True)
+        (entry / "host.json").write_text(json.dumps({"pid": 1, "created": 0}), encoding="utf-8")
+        for flag in ("started", "exited", "done"):
+            (entry / flag).touch()
+        with self.session._txn() as s:
+            s["assignments"][first]["launched"] = True
+        self.session._run_work(self.session.read())
+        row = self.session.read()["assignments"][first]
+        self.assertEqual((row["status"], row["result"]), ("interrupted", {"error": "it ended without a result"}))
+
+        self.session.reconcile("claude", 1, first, "The branch has no commit of it")
+        second = self.ask("commit", message="ship")
+        council_work.main(str(self.session.folder), second)
+        result = work.outcome(second)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertEqual(council.git(wt, "rev-list", f"{base}..{branch}", check=True).split(), [result["commit"]])
+        self.assertEqual(council.git(wt, "log", "--format=%(trailers:key=Council-Work,valueonly)", branch,
+                                     check=True).split(), [second])
+
+    def test_commit_recovery_rejects_merge_with_same_first_parent_diff(self):
+        wt, _, base = self.commit_fixture()
+        ident = self.ask("commit", message="ship")
+        tree = council.git(wt, "write-tree", check=True).strip()
+        side = council.git(wt, "commit-tree", tree, "-p", base, "-m", "side", check=True).strip()
+        merge = council.git(wt, "commit-tree", tree, "-p", base, "-p", side, "-m",
+                            f"merge\n\nCouncil-Work: {ident}", check=True).strip()
+        fixtures.sh(wt, "git", "update-ref", "HEAD", merge, base)
+        with self.assertRaisesRegex(ValueError, "exactly one parent"):
+            council_work._step(council, self.session, ident)
+        self.assertEqual(council._fingerprint_head(wt), merge)
+
+    def test_commit_requires_a_task_and_its_worktree(self):
+        wt, gate, base = self.commit_fixture()
+        task = gate.parent / "swarm-change.json"
+        record = json.loads(task.read_text(encoding="utf-8"))
+        task.unlink()
+        self.assertIn("no submitted change", self.step("commit", message="ship")["error"])
+        for worktree in (None, 1, str(self.repo)):
+            with self.subTest(worktree=worktree):
+                task.write_text(json.dumps(dict(record, worktree=worktree)), encoding="utf-8")
+                error = self.step("commit", message="ship")["error"]
+                self.assertIn("ValueError", error)
+                self.assertIn("owned by the run" if worktree == str(self.repo) else "no submitted change", error)
+
+        task.write_text(json.dumps(record), encoding="utf-8")
+        txn = council.session_ledger_txn
+
+        def remove_before_lock(run):
+            task.unlink()
+            return txn(run)
+
+        with patch.object(council, "session_ledger_txn", side_effect=remove_before_lock):
+            self.assertIn("no submitted change", self.step("commit", message="ship")["error"])
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_requires_matching_gate_and_unchanged_index(self):
+        wt, gate, base = self.commit_fixture()
+        evidence = json.loads(gate.read_text())
+        gate.unlink()
+        self.assertIn("gate.json", self.step("commit", message="ship")["error"])
+        for field in ("run_id", "epoch", "session_id", "session_epoch"):
+            with self.subTest(missing=field):
+                gate.write_text(json.dumps({k: v for k, v in evidence.items() if k != field}))
+                self.assertIn(field, self.step("commit", message="ship")["error"])
+        for field, value in (("decision", "REVISE"), ("run_id", "other"), ("epoch", 2),
+                             ("session_id", "other"), ("session_epoch", 3)):
+            with self.subTest(field=field):
+                gate.write_text(json.dumps({**evidence, field: value}))
+                self.assertIn("PASS" if field == "decision" else field, self.step("commit", message="ship")["error"])
+        gate.write_text(json.dumps(evidence))
+        (wt / "a.txt").write_text("drift")
+        fixtures.sh(wt, "git", "add", "a.txt")
+        self.assertIn("fingerprint", self.step("commit", message="ship")["error"])
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_refusal_before_lazy_entry_preserves_approvals(self):
+        wt, gate, base = self.commit_fixture()
+        task = gate.parent / "swarm-change.json"
+        record = dict(json.loads(task.read_text()), history=[{"action": "approve", "epoch": 1}])
+        task.write_text(json.dumps(record))
+        before = self.run_ledger()
+        self.hand_over("gemini", 2)
+        with patch.object(council, "session_enter") as enter:
+            self.assertIn("gate again as the current chair", self.step("commit", message="ship")["error"])
+            gate.write_text('{"decision":"REVISE"}')
+            self.assertIn("PASS", self.step("commit", message="ship")["error"])
+            gate.unlink()
+            self.assertIn("gate.json", self.step("commit", message="ship")["error"])
+            fixtures.sh(wt, "git", "switch", "--detach")
+            self.assertIn("detached", self.step("commit", message="ship")["error"])
+            enter.assert_not_called()
+        self.assertEqual(self.run_ledger(), before)
+        self.assertEqual(json.loads(task.read_text()), record)
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_requires_council_branch(self):
+        wt, _, base = self.commit_fixture()
+        fixtures.sh(wt, "git", "switch", "--detach")
+        self.assertIn("detached", self.step("commit", message="ship")["error"])
+        fixtures.sh(wt, "git", "switch", "-c", "feature")
+        self.assertIn("council/", self.step("commit", message="ship")["error"])
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_pins_verified_tree_against_concurrent_staging(self):
+        wt, _, base = self.commit_fixture()
+        approved = council.git(wt, "write-tree", check=True).strip()
+        check = council_work._check_tree
+
+        def stage_late(*args):
+            check(*args)
+            (wt / "a.txt").write_text("another writer")
+            fixtures.sh(wt, "git", "add", "a.txt")
+
+        with patch.object(council_work, "_check_tree", side_effect=stage_late):
+            result = self.step("commit", message="ship")
+        self.assertEqual(result["exit"], 0, result)
+        self.assertEqual(council.git(wt, "rev-parse", "HEAD^", "HEAD^{tree}").splitlines(), [base, approved])
+        self.assertEqual(council.git(wt, "show", ":a.txt"), "another writer")
+
+    def test_commit_refuses_branch_switch_during_preparation(self):
+        wt, _, base = self.commit_fixture()
+        check = council_work._check_tree
+
+        def switch_late(*args):
+            check(*args)
+            fixtures.sh(wt, "git", "switch", "-c", "council/other")
+
+        with patch.object(council_work, "_check_tree", side_effect=switch_late):
+            self.assertIn("branch or HEAD changed", self.step("commit", message="ship")["error"])
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_branch_switch_after_last_authority_check(self):
+        wt, _, base = self.commit_fixture()
+        check = council.check_session_authority
+        calls = 0
+
+        def switch_at_update(*args, **kwargs):
+            nonlocal calls
+            state = check(*args, **kwargs)
+            calls += 1
+            if calls == 2:
+                fixtures.sh(wt, "git", "switch", "main")
+            return state
+
+        with patch.object(council, "check_session_authority", side_effect=switch_at_update):
+            result = self.step("commit", message="ship")
+        self.assertEqual(council._fingerprint_head(wt), base)
+        self.assertEqual(council.git(wt, "rev-parse", f"council/{wt.name}").strip(), base)
+        self.assertIn("council/", result["error"])
+
+    def test_commit_refuses_lease_expiring_during_final_branch_lookup(self):
+        wt, _, base = self.commit_fixture()
+        ident = self.ask("commit", message="ship")
+        state = self.session.read()
+        now = state["lease"]["renewed_at"]
+        check = council.check_session_authority
+        branch = council_work._commit_branch
+        reads = 0
+
+        def lookup(*args):
+            nonlocal reads, now
+            reads += 1
+            if reads == 2:
+                now += state["mandate"]["lease_seconds"]
+            return branch(*args)
+
+        def admit(*args, **kwargs):
+            return check(*args, **kwargs, now=now)
+
+        with patch.object(council_work, "_commit_branch", side_effect=lookup), \
+                patch.object(council, "check_session_authority", side_effect=admit):
+            with self.assertRaisesRegex(ValueError, "lease"):
+                council_work._step(council, self.session, ident)
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_rechecks_authority(self):
+        wt, _, base = self.commit_fixture()
+        ident = self.ask("commit", message="ship")
+        initial = self.session.read()
+        # History and diff checks can outlast a lease, even while both locks are held.
+        now = initial["lease"]["renewed_at"]
+        times = iter([now, now + initial["mandate"]["lease_seconds"]])
+        check = council.check_session_authority
+
+        def admit(*args, **kwargs):
+            return check(*args, **kwargs, now=next(times))
+
+        with patch.object(council, "check_session_authority", side_effect=admit):
+            with self.assertRaisesRegex(ValueError, "lease"):
+                council_work._step(council, self.session, ident)
+        self.assertEqual(council._fingerprint_head(wt), base)
+        for update, reason in ((dict(paused=True), "paused"), (dict(epoch=2), "chair"),
+                               (dict(lease=dict(initial["lease"], renewed_at=0)), "lease"),
+                               (dict(released_runs=[initial["assignments"][ident]["run"]]), "released")):
+            with self.subTest(reason=reason):
+                with self.session._txn() as s:
+                    s.update(initial, **update)
+                with self.assertRaisesRegex(ValueError, reason):
+                    council_work._step(council, self.session, ident)
+                self.assertEqual(council._fingerprint_head(wt), base)
 
     def test_a_change_from_dispatch_to_gate(self):
         with self.workers():
@@ -239,6 +548,9 @@ class WorkTest(unittest.TestCase):
             self.hand_over("claude", 3)
             gated = self.step("gate")
             self.assertEqual((gated["exit"], gated["gate"], self.run_ledger()["epoch"]), (0, "pass", 1))
+            committed = self.step("commit", message="Add hello")
+            self.assertEqual(committed["exit"], 0, committed)
+            self.assertEqual(committed["commit"], council._fingerprint_head(Path(first["worktree"])))
 
     def test_bound_run_refuses_hand_commands_wrong_kind_unbound_work_and_ollama_test_cmd(self):
         with self.workers("claude", "gemini", "codex"):
@@ -398,6 +710,86 @@ class WorkTest(unittest.TestCase):
         self.assertFalse(work.alive(row["key"]))
         self.assertIsNone(work.outcome(ident))
         self.assertTrue(work.stop(row["key"]))
+
+    def test_commit_and_its_recovery_work_under_mnemonic_prefixes(self):
+        fixtures.sh(self.repo, "git", "config", "diff.mnemonicPrefix", "true")
+        wt, _, base = self.commit_fixture()
+        self.assertIn("diff --git c/a.txt i/a.txt", council.git(wt, "diff", "--cached", "--binary"))
+        first = self.ask("commit", message="ship")
+        published = council_work._step(council, self.session, first)  # its result is lost
+        self.assertEqual(published["commit"], council._fingerprint_head(wt))
+        with self.session._txn() as s:
+            s["assignments"][first].update(status="interrupted", result={"error": "lost result"})
+        self.session.reconcile("claude", 1, first, "Check Git for the original commit")
+        second = self.ask("commit", message="retry")
+        self.assertEqual(council_work._step(council, self.session, second), published)
+        self.assertEqual(council.git(wt, "rev-list", f"{base}..HEAD").splitlines(), [published["commit"]])
+
+    def test_tree_check_leaves_the_index_alone_and_raises_when_git_fails(self):
+        wt, _, base = self.commit_fixture()
+        fp = council.staged_fingerprint(wt)
+        tree = council.git(wt, "write-tree", check=True).strip()
+        index = Path(council.git(wt, "rev-parse", "--path-format=absolute", "--git-path", "index", check=True).strip())
+        before = index.read_bytes()
+        council_work._check_tree(council, wt, base, tree, fp)
+        with self.assertRaisesRegex(ValueError, "gate fingerprint"):
+            council_work._check_tree(council, wt, base, f"{base}^{{tree}}", fp)
+        with self.assertRaises(council_work.subprocess.CalledProcessError):
+            council_work._check_tree(council, wt, base, "0" * 40, fp)
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_commit_refuses_another_council_branch_at_the_same_base(self):
+        wt, _, base = self.commit_fixture()
+        fixtures.sh(wt, "git", "switch", "-c", "council/other")
+        self.assertIn("branch or HEAD changed", self.step("commit", message="ship")["error"])
+        self.assertEqual(council.git(wt, "rev-parse", "council/other", f"council/{wt.name}").splitlines(), [base, base])
+
+    def test_commit_refuses_a_task_without_a_council_branch(self):
+        wt, gate, base = self.commit_fixture()
+        path = gate.parent / "swarm-change.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        records = [dict(record, branch=b) for b in (None, 1, "", "main")]
+        records.append({k: v for k, v in record.items() if k != "branch"})
+        for bad in records:
+            with self.subTest(branch=bad.get("branch", "missing")):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                self.assertIn("no valid council/ branch", self.step("commit", message="ship")["error"])
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_commit_refuses_a_worktree_of_another_repository(self):
+        wt, gate, base = self.commit_fixture()
+        branch, fp = f"council/{wt.name}", json.loads(gate.read_text())["staged_fingerprint"]
+        is_link = council._is_link_or_reparse
+        with patch.object(council, "_is_link_or_reparse", side_effect=lambda p: Path(p).name == ".git" or is_link(p)):
+            self.assertIn("owned by the run", self.step("commit", message="ship")["error"])
+
+        other = self.repo.parent / "other"
+        fixtures.sh(self.repo.parent, "git", "clone", "-q", str(self.repo), str(other))
+        fixtures.sh(self.repo, "git", "worktree", "remove", "--force", str(wt))
+
+        def refused():
+            (wt / "a.txt").write_bytes(b"hello\0world")
+            fixtures.sh(wt, "git", "add", "a.txt")
+            self.assertEqual(council.staged_fingerprint(wt), fp)  # everything else matches the gate
+            self.assertIn("owned by the run", self.step("commit", message="ship")["error"])
+            self.assertEqual(council._fingerprint_head(wt), base)
+
+        with self.subTest("a worktree of another checkout"):
+            fixtures.sh(other, "git", "worktree", "add", "-qb", branch, str(wt))
+            refused()
+        with self.subTest("a checkout of its own"):
+            fixtures.sh(other, "git", "worktree", "remove", "--force", str(wt))
+            fixtures.sh(self.repo.parent, "git", "clone", "-q", str(self.repo), str(wt))
+            fixtures.sh(wt, "git", "switch", "-qC", branch, base)
+            refused()
+
+    def test_commit_assignment_cannot_enter_a_run(self):
+        _, gate, _ = self.commit_fixture()
+        ident = self.ask("commit", message="ship")
+        before = self.run_ledger()
+        with self.assertRaisesRegex(council.ChairError, "cannot authorize enter"):
+            council.session_enter(gate.parent, "claude", ident)
+        self.assertEqual(self.run_ledger(), before)
 
 
 if __name__ == "__main__":

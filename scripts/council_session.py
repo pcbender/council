@@ -37,8 +37,9 @@ MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "
 # One step of work the chair may ask for, with the details each must state. `dispatch` opens the task's run and the
 # others continue it. The chair never supplies a path, a flag or an epoch.
 WORK = {"dispatch": ("member", "tier", "brief"), "answer": ("text",), "resume": (), "review": (), "gate": (),
-        "approve": ("fingerprint",), "return": ("fingerprint", "text"), "reconcile_op": ("op_id", "note")}
-WRITE_WORK = frozenset({"dispatch", "answer", "resume", "return"})
+        "approve": ("fingerprint",), "return": ("fingerprint", "text"), "reconcile_op": ("op_id", "note"),
+        "commit": ("message",)}
+WRITE_WORK = frozenset({"dispatch", "answer", "resume", "return", "commit"})
 STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
 FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
 CONFIDENCE = {"measured": 0, "estimated": 1, "unknown": 2}
@@ -319,6 +320,8 @@ class Session:
         if kind not in WORK or set(details) != set(WORK[kind]) or not all(
                 isinstance(v, str) and v.strip() for v in details.values()):
             raise SessionError(f"{kind} is not a step of work, or does not state exactly its details.")
+        if kind == "commit":
+            _text(details["message"], "A commit message", plain=True)
         if len(details.get("text", "")) > 20_000:
             raise SessionError("Keep an answer or feedback under 20,000 characters.")  # Windows limits a command line
         with self._txn() as s:
@@ -396,6 +399,11 @@ class Session:
             raise SessionError("Give the full commit ID. A name like HEAD could point elsewhere later.")
         if action == "spend":
             _micros(details["amount"])
+        else:  # the owner is shown this inside a command to run
+            limit, what = details[ACTIONS[action]], f"A {ACTIONS[action]}"
+            _text(limit, what, plain=True)
+            if "\t" in limit or limit.splitlines() != [limit]:
+                raise SessionError(f"{what} must be on one line, without a tab.")
         with self._txn() as s:
             self._authorize(s, chair, epoch)
             if (s["tasks"].get(task) or {}).get("status") != "open":
