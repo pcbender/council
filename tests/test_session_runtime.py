@@ -22,7 +22,7 @@ import council_agents  # noqa: E402
 import council_process  # noqa: E402
 import council_session_cli  # noqa: E402
 import council_supervisor  # noqa: E402
-from council_session import Session, SessionError  # noqa: E402
+from council_session import Session, SessionError, _reading  # noqa: E402
 
 
 STANDIN_CHAIR = """
@@ -510,6 +510,116 @@ class SessionRuntimeTest(unittest.TestCase):
                 path.write_text(json.dumps(payload), encoding="utf-8")
                 with self.assertRaises(SessionError):
                     council_agents.load_agents(path, session)
+
+    def chair_session(self, chairs=("codex", "claude"), probe=None, **members):
+        """A session whose configuration, quota probe and login state are stand-ins."""
+        config = {"members": {name: {"enabled": True, "tiers": {"deep": {"model": f"{name}-deep"}}}
+                              for name in ("codex", "claude")}}
+        config["members"].update(members)
+        for name, stand_in in (("load_config", mock.Mock(return_value=config)),
+                               ("_quota_snapshot", mock.Mock(side_effect=probe or OSError("no quota"))),
+                               ("auth_block", mock.Mock(return_value=None))):
+            patcher = mock.patch.object(council, name, stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        folder = self.repo / ".council" / "sessions" / "chairs"
+        Session.create(council, folder, self.repo, "real chairs", list(chairs))
+        return Session(council, folder)
+
+    def chairs_of(self, session, tier="deep"):
+        monitor = council_agents.chair_monitor(session, tier)
+        self.addCleanup(monitor.close)
+        return monitor, council_agents.chair_agents(session, tier, monitor)
+
+    def test_chair_agent_reports_the_monitor_reading_and_a_login_block(self):
+        def probe(name, cfg, model):
+            return {"status": "live", "observed_at": time.time(), "buckets": [
+                {"id": "weekly", "scope": "model", "models": [f"{name}-deep"],
+                 "windows": [{"duration_minutes": 10080, "used_percent": 42, "resets_at": time.time() + 3600}]}]}
+
+        session = self.chair_session(probe=probe)
+        monitor, agents = self.chairs_of(session)
+        self.assertEqual(monitor.soft_percent, session.read()["mandate"]["soft_percent"])
+        self.assertTrue(monitor.refresh("codex", 15))
+        name, cfg, model = council._quota_snapshot.call_args.args
+        self.assertEqual((name, model), ("codex", "codex-deep"))
+        self.assertTrue(cfg["enabled"])
+
+        status = agents["codex"].status()
+        self.assertEqual(status["auth"], "ok")
+        self.assertEqual([(p["used"], p["confidence"]) for p in status["pools"]], [(42, "measured")])
+
+        council.auth_block.return_value = {"state": "expired"}
+        blocked = agents["codex"].status()
+        council.auth_block.assert_called_with("codex")
+        self.assertEqual(blocked["auth"], "expired")
+        self.assertEqual(blocked["pools"], status["pools"])
+        self.assertEqual(_reading(blocked)["auth"], "expired")
+
+    def test_chair_agent_quota_stays_unknown_when_the_probe_fails(self):
+        session = self.chair_session()
+        monitor, agents = self.chairs_of(session)
+        self.assertFalse(monitor.refresh("codex", 15))
+        self.assertEqual(_reading(agents["codex"].status()), {"auth": None, "pools": [], "error": None})
+        row = session._observe(agents, only="codex")["codex"]
+        self.assertEqual((row["used"], row["confidence"]), (None, "unknown"))
+
+        pool = {"id": "p1", "used": None, "resets_at": None, "confidence": "unknown"}
+        with mock.patch.object(monitor, "reading", return_value={"auth": "ok", "pools": [pool]}):
+            seen = _reading(agents["codex"].status())["pools"][0]
+        self.assertEqual((seen["used"], seen["confidence"]), (None, "unknown"))
+
+    def test_chair_agent_start_refreshes_first_and_launches_whatever_the_result(self):
+        session = self.chair_session()
+        monitor, agents = self.chairs_of(session)
+        key = f"{session.read()['id']}:1"
+        for fresh in (True, False):
+            with self.subTest(fresh=fresh), \
+                    mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "secret", "OPENAI_API_KEY": "secret"}):
+                calls = mock.Mock()
+                calls.refresh.return_value, calls.start.return_value = fresh, "token"
+                with mock.patch.object(monitor, "refresh", calls.refresh), \
+                        mock.patch.object(council_process, "start", calls.start):
+                    self.assertEqual(agents["claude"].start("the brief", key), "token")
+                self.assertEqual([call[0] for call in calls.mock_calls], ["refresh", "start"])
+                calls.refresh.assert_called_once_with("claude", 20)
+                _, started_key, argv, cwd, env = calls.start.call_args.args
+                self.assertEqual((started_key, cwd), (key, self.repo))
+                self.assertEqual(argv, [sys.executable, str(COUNCIL_PY.with_name("council_chair.py")),
+                                        "--tier", "deep"])
+                self.assertEqual(env["COUNCIL_SESSION_KEY"], key)
+                self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
+                self.assertEqual(calls.start.call_args.kwargs["stdin_text"], "the brief")
+
+    def test_chairs_must_be_enabled_members(self):
+        for label, chairs, members in (
+            ("not a member", ("codex", "gemini"), {}),
+            ("cannot chair", ("codex", "other"), {"other": {"enabled": True}}),
+            ("disabled", ("codex", "claude"), {"claude": {"enabled": False}}),
+        ):
+            with self.subTest(case=label):
+                config = {"members": {"codex": {"enabled": True}, **members}}
+                folder = self.repo / ".council" / "sessions" / label.replace(" ", "-")
+                Session.create(council, folder, self.repo, label, list(chairs))
+                session = Session(council, folder)
+                with mock.patch.object(council, "load_config", return_value=config):
+                    with self.assertRaisesRegex(SessionError, chairs[1]):
+                        council_agents.chair_agents(session, "standard", mock.Mock())
+                    with self.assertRaisesRegex(SessionError, chairs[1]):
+                        council_agents.chair_monitor(session, "standard")
+
+    def test_chair_monitor_without_a_pinned_model_and_with_a_bad_configuration(self):
+        session = self.chair_session(codex={"enabled": True, "model": "named", "extra_args": ["--model", "x"]})
+        monitor, _ = self.chairs_of(session)
+        self.assertEqual(monitor.members["codex"].model, council_agents.UNPINNED_MODEL)
+        self.assertFalse(monitor.refresh("codex", 15))
+        self.assertIsNone(council._quota_snapshot.call_args.args[2])
+
+        for broken in (mock.Mock(side_effect=ValueError("bad file")),
+                       mock.Mock(return_value={"members": {name: {"enabled": True, "model": 5}
+                                                           for name in ("codex", "claude")}})):
+            with mock.patch.object(council, "load_config", broken), self.assertRaises(SessionError):
+                council_agents.chair_monitor(session, "deep")
 
     def test_session_started_supervised_and_completed_end_to_end(self):
         folder = self.start_session("complete lifecycle")

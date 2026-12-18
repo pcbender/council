@@ -13,7 +13,7 @@ import time
 import unicodedata
 import uuid
 
-from council_agents import load_agents
+from council_agents import chair_agents, chair_monitor, load_agents
 import council_process
 from council_session import FINAL, Session, SessionError
 import council_supervisor
@@ -51,7 +51,10 @@ def add_command(sub) -> None:
     parser.add_argument("--json", action="store_true")
 
     parser = command("supervise", "run the session supervisor loop", owner=True)
-    parser.add_argument("--agents", required=True, help="JSON file defining session agent commands and status files")
+    parser.add_argument("--agents", help="JSON file defining session agent commands and status files, to use instead "
+                                         "of the members' own CLIs")
+    parser.add_argument("--tier", choices=("fast", "standard", "deep"),
+                        help="model tier of the members' own CLIs as chairs (default: standard); not with --agents")
     parser.add_argument("--detach", action="store_true", help="start the supervisor in the background")
 
     command("pause", "pause new work", owner=True)
@@ -357,7 +360,7 @@ def _finish_ended(session, make_agents, clock) -> int:
     return 1
 
 
-def _supervise_detach(session, state, agents_path: Path) -> int:
+def _supervise_detach(session, state, chair_options: list[str]) -> int:
     """Launch the foreground command outside the caller's process tree and report only that.
 
     Whether a supervisor is running is answered by `session status`, from the lock it holds. A launch that loses
@@ -366,7 +369,7 @@ def _supervise_detach(session, state, agents_path: Path) -> int:
     session_dir = session.folder.resolve()
     script = Path(__file__).resolve().with_name("council.py")
     argv = [str(Path(sys.executable).absolute()), str(script), "session", "supervise", "--dir", str(session_dir),
-            "--agents", str(agents_path), "--user-confirmed"]
+            *chair_options, "--user-confirmed"]
     key = f"supervisor:{state['id']}:{uuid.uuid4().hex}"
     processes = session_dir / "processes"
     log_path = session_dir / "logs" / f"supervisor-{council_process.token(key)[:12]}.log"
@@ -388,19 +391,30 @@ def _supervise_detach(session, state, agents_path: Path) -> int:
 
 
 def _supervise(args, core, session, clock) -> int:
-    agents_path = Path(args.agents).resolve()
+    if args.agents is not None and args.tier is not None:
+        raise SessionError("--tier sets the model of the members' own CLIs, so it cannot be used with --agents.")
     state = session.read()
     if state["state"] in FINAL and not _retiring_processes(state):
         print(f"Session already ended ({state['state']}); supervisor not started.")
         return 0
+    if args.agents is not None:
+        agents_path = Path(args.agents).resolve()
+        return _supervise_with(lambda: load_agents(agents_path, session), ["--agents", str(agents_path)],
+                               args.detach, core, session, state, clock)
+    tier = args.tier or "standard"
+    monitor = chair_monitor(session, tier)  # one for the whole run, so that new agents keep its readings
+    try:
+        return _supervise_with(lambda: chair_agents(session, tier, monitor), ["--tier", tier],
+                               args.detach, core, session, state, clock)
+    finally:
+        monitor.close()
 
-    def make_agents():
-        return load_agents(agents_path, session)
 
-    make_agents()
+def _supervise_with(make_agents, chair_options, detach, core, session, state, clock) -> int:
+    make_agents()  # refuse bad chairs now, not in the loop or in the background
     session.work = Work(session)
-    if args.detach and state["state"] not in FINAL:
-        return _supervise_detach(session, state, agents_path)
+    if detach and state["state"] not in FINAL:
+        return _supervise_detach(session, state, chair_options)
     try:
         with council_supervisor.acquire_lock(core, session.folder):
             current = session.read()
