@@ -17,7 +17,7 @@ import council_agents
 import council_chair
 import council_process
 from council_chair import Host, Turn, parse
-from council_session import Session
+from council_session import Session, SessionError
 
 STUB = r"""
 import json, os, re, sys, time
@@ -123,7 +123,7 @@ class HostTest(unittest.TestCase):
                          [{"op": "add_task", "task": "t1", "title": "t1", "needs": ["t0"]}])
         bad = [("turn's ID", {"turn": "old"}), ("exactly turn", {"epoch": 2}), ("at least", None),
                ("one of", {"next": "stop"}), ("checkpoint", {"checkpoint": " "}), ("20 operations", {"ops": [add()] * 21}),
-               ("`op`", {"ops": ["add_task"]}), ("`op`", {"ops": [{"op": "commit"}]}), ("`op`", {"ops": [{"op": []}]}),
+               ("`op`", {"ops": ["add_task"]}), ("`op`", {"ops": [{"op": "push"}]}), ("`op`", {"ops": [{"op": []}]}),
                ("no field epoch", {"ops": [dispatch(epoch=3)]}), ("no field workspace", {"ops": [dispatch(workspace="x")]}),
                ("no field gate_passed", {"ops": [{"op": "gate", "task": "t", "gate_passed": True}]}),
                ("needs title", {"ops": [{"op": "add_task", "task": "t"}]}),
@@ -157,6 +157,51 @@ class HostTest(unittest.TestCase):
         self.assertNotIn("About your last turn", self.prompts[3])
         self.assertIn("3 turns in a row", self.reasons()[0])
         self.assertIn("nothing is running", self.reasons()[0])
+
+    def test_commit_and_action_fields(self):
+        commit = {"op": "commit", "task": "t1", "message": "--amend"}
+        action = {"op": "request_action", "task": "t1", "action": "push", "limit": "main"}
+        for op in (dict(commit, message=" "), dict(commit, message="x" * (council_chair.TEXT + 1)),
+                   dict(commit, branch="main"), dict(action, action="spend"), dict(action, limit=1),
+                   dict(action, commit="a" * 40), dict(action, gate_passed=True)):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                parse(answer("t", op).text, "t")
+        with mock.patch.object(self.session, "request_work") as req:
+            self.assertEqual(self.run_host(lambda turn: answer(turn, commit, then="continue"),
+                                           lambda turn: answer(turn, then="complete")), 0)
+        req.assert_called_once_with("a", 1, "t1", "commit", message="--amend")
+
+    def test_action_uses_newest_successful_finished_commit_for_this_task(self):
+        host = self.host()
+        self.session.acknowledge(host.chair, host.epoch)
+        while self.session.read()["state"] != "RUNNING":
+            self.tick()
+        self.session.add_task(host.chair, host.epoch, "t1", "one")
+
+        def request(action):
+            op = {"op": "request_action", "task": "t1", "action": action, "limit": "v1"}
+            host._operate(parse(answer("t", op).text, "t")["ops"][0])
+
+        good = {"task": "t1", "kind": "commit", "status": "reported",
+                "result": {"exit": 0, "commit": "a" * 40, "gate": "PASS"}}
+        bad = {"running": dict(good, status="running"), "other": dict(good, task="t2"),
+               "gate": dict(good, kind="gate"), "failed": dict(good, result=dict(good["result"], exit=1)),
+               "short": dict(good, result=dict(good["result"], commit="deadbee")),
+               "missing": dict(good, result={"exit": 0, "commit": "b" * 40}),
+               "revise": dict(good, result=dict(good["result"], gate="REVISE"))}
+        with self.session._txn() as s:
+            s["assignments"] = bad
+        with self.assertRaisesRegex(SessionError, "successful commit"):
+            request("push")
+        self.assertEqual(self.session.read()["actions"], [])
+        with self.session._txn() as s:
+            latest = dict(good, status="closed", result=dict(good["result"], commit="c" * 64))
+            s["assignments"] = {"old": good, "latest": latest, **bad}
+        for action, field in (("push", "branch"), ("merge", "branch"), ("release", "version")):
+            request(action)
+            row = self.session.read()["actions"][-1]
+            self.assertEqual((row["action"], row["details"], row["commit"], row["status"]),
+                             (action, {field: "v1"}, "c" * 64, "queued"))
 
     def test_reconcile_op_is_parsed_and_dispatched(self):
         with mock.patch.object(self.session, "request_work") as req:

@@ -13,6 +13,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import signal
 import sys
 import threading
@@ -22,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
 
-from council_session import SessionError
+from council_session import ACTIONS, SessionError
 
 TURN_SECONDS = 600.0
 BAD_TURNS = 3  # in a row, before the chair gives up
@@ -45,6 +46,8 @@ OPS = {
     "approve": {"task": NAME, "fingerprint": NAME},
     "return": {"task": NAME, "fingerprint": NAME, "text": TEXT},
     "gate": {"task": NAME},
+    "commit": {"task": NAME, "message": TEXT},
+    "request_action": {"task": NAME, "action": ("merge", "push", "release"), "limit": NAME},
     "reconcile": {"assignment": NAME, "note": TEXT},
     "reconcile_op": {"task": NAME, "op_id": NAME, "note": TEXT},
     "ask_owner": {"question": TEXT},
@@ -80,7 +83,9 @@ How one task goes:
    - `question`: `answer` it. `queued`: `resume` it later. `failed` or `interrupted`: look at what is there first.
 3. Ask for an independent `review`. It needs a member that neither chairs nor did the work.
 4. After a pass, `approve` with the `fingerprint` from the result.
-5. When that has a result, `gate`. When the gate passed, `finish_task`. You cannot commit yet; the owner does that.
+5. After approval, `gate`. If it passes, `commit`, wait for success, then `finish_task`.
+   Before finishing, `request_action` can record a merge or push (branch) or release (version) for that commit.
+   It waits for the owner unless a grant covers it. Council never carries it out.
 
 Each of these is a turn of its own: a task takes one step at a time, and the next is refused until you `wait`ed for the
 result of the last. An `interrupted` assignment needs `reconcile` with its ID before the task can go on; an unfinished
@@ -332,6 +337,21 @@ class Host:
             session.record(*me, op["kind"], op["text"])
         elif kind in ("add_task", "finish_task", "reconcile", "ask_owner"):
             getattr(session, kind)(*me, **op)
+        elif kind == "request_action":
+            task, action = op["task"], op["action"]
+            # Assignments are appended in request order and run one at a time for a task.
+            for row in reversed(session.read()["assignments"].values()):
+                if row["task"] != task or row["kind"] != "commit" or row["status"] not in ("reported", "closed"):
+                    continue
+                result = row.get("result") or {}
+                commit = result.get("commit")
+                passed = result.get("gate") == "PASS"
+                if (type(result.get("exit")) is int and result["exit"] == 0 and passed
+                        and isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", commit)):
+                    session.request_action(*me, task, action, gate_passed=passed, commit=commit,
+                                           **{ACTIONS[action]: op["limit"]})
+                    return
+            raise SessionError(f"Task {task} needs a successful commit before requesting {action}.")
         else:
             session.request_work(*me, op.pop("task"), kind, **op)
 

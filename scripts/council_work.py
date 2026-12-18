@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -101,6 +102,142 @@ def _facts(core, run: Path, diff: Path) -> dict:
     return facts
 
 
+def _check_tree(core, wt: Path, parent: str, tree: str, fingerprint: str) -> None:
+    # Reconstruct exactly the HEAD and cached binary diff seen by staged_fingerprint.
+    diff = core._fingerprint_git(wt, "diff", "--binary", parent, tree, "--")
+    if core._staged_fingerprint(parent, diff) != fingerprint:
+        raise ValueError("The commit tree does not match the gate fingerprint.")
+
+
+def _commit_branch(core, wt: Path) -> str:
+    try:
+        name = core._fingerprint_git(wt, "symbolic-ref", "--quiet", "HEAD")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        name = ""
+    if not name.strip().startswith("refs/heads/council/"):
+        raise ValueError("Commit requires a council/ branch, not a detached HEAD or another branch.")
+    return name.strip().removeprefix("refs/heads/")
+
+
+def _passed_gate(run: Path, ledger: dict, s: dict) -> str:
+    try:
+        gate = json.loads((run / "gate.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("A readable gate.json is required before commit.") from exc
+    if not isinstance(gate, dict) or gate.get("decision") not in ("pass", "PASS"):
+        raise ValueError("Commit requires a PASS gate.")
+    for key, expected in (("run_id", ledger["run_id"]), ("epoch", ledger["epoch"]),
+                          ("session_id", s["id"]), ("session_epoch", s["epoch"])):
+        if type(gate.get(key)) is not type(expected) or gate[key] != expected:
+            raise ValueError(f"Gate {key} is missing or stale; gate again as the current chair.")
+    fingerprint = gate.get("staged_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint:
+        raise ValueError("The gate has no staged fingerprint.")
+    return fingerprint
+
+
+def _assignment_commits(core, wt: Path, revisions: str, assignments: set[str]):
+    """Read the ID, sole parent and tree from the same commit as the actual Git trailer."""
+    log = core._fingerprint_git(wt, "log", "-z", "--no-show-signature",
+                                "--format=%H %P %T%n%(trailers:key=Council-Work,valueonly)", revisions, "--")
+    for entry in log.split("\0"):
+        header, _, trailers = entry.partition("\n")
+        matches = assignments.intersection(trailers.splitlines())
+        if matches:
+            ids = header.split()
+            if len(ids) != 3:
+                raise ValueError("A session commit must have exactly one parent.")
+            yield matches, ids[0], ids[1], ids[2]
+
+
+def _commit_task(core, run: Path, ledger: dict) -> tuple[Path, str]:
+    import council_swarm
+    path = run / f"swarm-{TASK}.json"
+    task = council_swarm.read_task(core, path) if path.is_file() else {}
+    worktree = task.get("worktree")
+    if not isinstance(worktree, str) or not worktree or not Path(worktree).is_dir():
+        raise ValueError("There is no submitted change to commit yet.")
+    wt = Path(worktree)
+    if (not any(core._same_path(wt, p) for p in core.recorded_worktrees(ledger))
+            or core._is_link_or_reparse(wt)
+            or not core._same_path(wt, core._fingerprint_git(wt, "rev-parse", "--show-toplevel").strip())):
+        raise ValueError("This is not a task worktree owned by the run.")
+    base = task.get("base")
+    if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", base):
+        raise ValueError("The Swarm task has no valid base commit.")
+    return wt, base
+
+
+def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
+    with core.session_ledger_txn(run) as current:
+        if not current.get("session") or core._session_dir_from_ledger(current) != session.folder.resolve():
+            raise ValueError("This run is unbound, released or belongs to another session.")
+        if current["epoch"] != ledger["epoch"] or current["chair"] != ledger["chair"] or current["offer"]:
+            raise ValueError("Stale run epoch or pending chair transfer.")
+        s = session.read()
+
+        def admit():
+            core.check_session_authority(s, session_id=current["session"]["id"], run_name=run.name,
+                                         chair=current["chair"], ident=ident, op_kind="commit")
+
+        admit()
+        wt, base = _commit_task(core, run, current)
+        branch = _commit_branch(core, wt)
+        fingerprint = _passed_gate(run, current, s)
+        # A lost result is reconciled and retried under a fresh assignment ID.
+        row = s["assignments"][ident]
+        candidates = {ident}
+        for prior, work in s["assignments"].items():
+            if prior == ident:
+                break
+            if (work["kind"] == "commit" and work["task"] == row["task"] and work["run"] == row["run"]
+                    and work["status"] in ("interrupted", "reported", "closed")):
+                candidates.add(prior)
+        revisions = f"{base}..refs/heads/{branch}"
+        for matches, commit, parent, tree in _assignment_commits(core, wt, revisions, candidates):
+            try:
+                _check_tree(core, wt, parent, tree, fingerprint)
+            except ValueError:
+                if ident in matches:
+                    raise
+                continue  # an earlier assignment may belong to a different gated change
+            break
+        else:
+            if core.staged_fingerprint(wt) != fingerprint:
+                raise ValueError("The staged fingerprint changed since the gate passed.")
+            tree = core._fingerprint_git(wt, "write-tree").strip()
+            parent = core._fingerprint_head(wt)
+            _check_tree(core, wt, parent, tree, fingerprint)
+            message = row["details"]["message"]
+            body = f"{message.rstrip()}\n\nCouncil-Work: {ident}\nCouncil-Session: {s['id']}\n"
+            try:
+                core._fingerprint_git(wt, "rev-parse", "--verify", "--quiet", "MERGE_HEAD")
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode != 1:
+                    raise
+            else:
+                raise ValueError("A session commit cannot complete a merge.")
+            # Build and verify the object before publishing it. Never let Git resolve
+            # a different index or follow a concurrent switch of HEAD at publication.
+            git = [core._git_executable(), "-C", str(wt)]
+            admit()  # the lease can expire while reading history and hashing the change
+            # Supervisor commits use commit-tree, so repository commit hooks do not run.
+            created = subprocess.run([*git, "commit-tree", "--no-gpg-sign", tree, "-p", parent, "-F", "-"],
+                                     input=body.encode("utf-8"), capture_output=True, check=True, timeout=20)
+            commit = created.stdout.decode("ascii").strip()
+            created_info = next(_assignment_commits(core, wt, f"{commit}^!", {ident}), None)
+            if created_info != ({ident}, commit, parent, tree):
+                raise ValueError("The new commit's trailer, parent or tree differs from the verified change.")
+            if _commit_branch(core, wt) != branch:
+                raise ValueError("The branch or HEAD changed during commit preparation.")
+            admit()  # recheck after the last potentially slow Git read, just before publication
+            core._fingerprint_git(wt, "update-ref", "--no-deref", f"refs/heads/{branch}", commit, parent)
+        return {"exit": 0, "commit": commit, "branch": branch, "gate": "PASS",
+                "gate_fingerprint": fingerprint}
+
+
 def _step(core, session, ident: str) -> dict:
     s = session.read()
     row, checkout = s["assignments"][ident], Path(s["checkout"])
@@ -120,6 +257,21 @@ def _step(core, session, ident: str) -> dict:
                                  "--session", rel_session, work_id=ident)
         if code:
             return {"exit": code, "message": message, "state": None}
+    if kind == "commit":
+        try:
+            ledger = core.load_ledger(run)
+            if ledger["chair"] != row["chair"]:
+                wt, _ = _commit_task(core, run, ledger)
+                _commit_branch(core, wt)
+                _passed_gate(run, ledger, s)
+                # Entering would advance the run epoch and invalidate even a currently matching gate.
+                raise ValueError("The run has another chair. Please gate again as the current chair.")
+            return _commit(core, session, run, ledger, ident)
+        except subprocess.CalledProcessError as exc:
+            error = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else exc.stderr
+            raise ValueError(f"Git refused the commit step: {error or exc}") from exc
+        except (core.ChairError, OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(str(exc)) from exc
     ledger = core.load_ledger(run)
     diff_path = session.folder / "work" / f"{ident}.diff"
     if kind == "gate":

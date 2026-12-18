@@ -635,6 +635,33 @@ class SessionTest(unittest.TestCase):
         self.step()
         self.assertEqual(self.row(read_id)["status"], "running")
 
+    def test_commit_requires_plain_text_before_recording_work(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        before = self.session.read()["assignments"]
+        for message in ("ship\0more", "ship\x1b[0m", "ship\u202eexe"):
+            with self.subTest(message=message), self.assertRaisesRegex(SessionError, "plain text"):
+                self.session.request_work(chair, epoch, "t1", "commit", message=message)
+        self.assertEqual(self.session.read()["assignments"], before)
+
+    def test_commit_serializes_with_writes_on_other_runs(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        self.with_run(run_name="r3", task="t3")
+        for details in ({}, {"message": "ok", "branch": "main"}):
+            with self.assertRaises(SessionError):
+                self.session.request_work(chair, epoch, "t1", "commit", **details)
+        commit = self.session.request_work(chair, epoch, "t1", "commit", message="ship")
+        other = self.ask_work(chair, epoch, "t2")
+        review = self.session.request_work(chair, epoch, "t3", "review")
+        self.step()
+        self.assertEqual(self.row(commit)["details"], {"message": "ship"})
+        self.assertEqual((self.row(commit)["status"], self.row(other)["status"]), ("running", "requested"))
+        self.assertEqual(self.row(review)["status"], "requested")
+        self.work.finish(self.session, commit, exit=0, commit="a" * 40)
+        self.step()
+        self.assertEqual(self.row(other)["status"], "running")
+
     def test_a_task_whose_dispatch_created_no_run_is_dispatched_again_and_existing_run_refuses_redispatch(self):
         chair, epoch = self.running_chair("a")
         ident = self.ask_work(chair, epoch, "t1")
