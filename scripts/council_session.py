@@ -37,7 +37,8 @@ MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "
 # One step of work the chair may ask for, with the details each must state. `dispatch` opens the task's run and the
 # others continue it. The chair never supplies a path, a flag or an epoch.
 WORK = {"dispatch": ("member", "tier", "brief"), "answer": ("text",), "resume": (), "review": (), "gate": (),
-        "approve": ("fingerprint",), "return": ("fingerprint", "text")}
+        "approve": ("fingerprint",), "return": ("fingerprint", "text"), "reconcile_op": ("op_id", "note")}
+WRITE_WORK = frozenset({"dispatch", "answer", "resume", "return"})
 STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
 FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
 CONFIDENCE = {"measured": 0, "estimated": 1, "unknown": 2}
@@ -195,6 +196,7 @@ class Session:
             self._save({"version": 1, "id": uuid.uuid4().hex, "checkout": str(checkout), "state": "INITIALIZING",
                         "objective": objective, "constraints": list(constraints), "decisions": [], "questions": [],
                         "tests": [], "tasks": {}, "assignments": {}, "actions": [], "grants": {}, "reviewers": [],
+                        "released_runs": [],
                         "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
                         "epoch": 0, "lease": None, "transition": None, "checkpoint": None, "processes": [],
                         "cooldowns": {}, "failures": {}, "strikes": 0, "readings": {}, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
@@ -242,14 +244,10 @@ class Session:
         s["journal"].append({"at": self.clock(), "event": event, "epoch": s["epoch"], **details})
 
     def _authorize(self, s: dict, chair: str, epoch: int, *, during_succession: bool = False) -> None:
-        lease = s["lease"]
-        if s["state"] in FINAL or not lease or (lease["chair"], s["epoch"]) != (chair, epoch):
-            raise SessionError(f"{chair} at epoch {epoch} does not hold the chair; stop working on this session.")
-        if (s["transition"] or {}).get("lost") or self._expired(s):
-            raise SessionError(f"{chair}'s lease has ended; stop working on this session.")
-        if not during_succession and (s["state"] != "RUNNING" or s["paused"]):
-            raise SessionError("No new work starts while the session is paused or changing chairs.")
-        lease["renewed_at"] = self.clock()
+        if reason := self.core.session_lease_valid(s, chair, epoch, self.clock(),
+                                                  during_succession=during_succession):
+            raise SessionError(reason)
+        s["lease"]["renewed_at"] = self.clock()
 
     def _expired(self, s: dict) -> bool:
         return self.clock() - s["lease"]["renewed_at"] >= s["mandate"]["lease_seconds"]
@@ -330,7 +328,12 @@ class Session:
             if self._unsettled(s, task):
                 raise SessionError(f"Task {task} has work that is running or must be reconciled first.")
             ident, item = uuid.uuid4().hex, s["tasks"][task]
+            released = set(s.get("released_runs") or ())
             if kind == "dispatch":
+                if item.get("run") and item["run"] in released:
+                    raise SessionError(f"Task {task}'s run {item['run']} was released from this session.")
+                if item.get("run") and (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
+                    raise SessionError(f"Task {task} already has run {item['run']}; resume or reconcile it instead.")
                 brief = details.pop("brief").encode("utf-8", "surrogatepass")
                 details["brief_sha256"] = hashlib.sha256(brief).hexdigest()
                 path = self.brief_path(ident)
@@ -339,6 +342,10 @@ class Session:
                 item["run"] = f"{s['id'][:8]}-{ident[:8]}"
             elif not item.get("run"):
                 raise SessionError(f"Task {task} has no run yet; dispatch it first.")
+            elif item["run"] in released:
+                raise SessionError(f"Task {task}'s run {item['run']} was released from this session.")
+            elif not (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
+                raise SessionError(f"Task {task}'s dispatch did not create its run; dispatch it again.")
             for row in s["assignments"].values():
                 if row["task"] == task and row["status"] == "reported":
                     row["status"] = "closed"
@@ -516,10 +523,43 @@ class Session:
             s["cooldowns"].pop(chair, None)
             self._note(s, "retry", chair=chair)
 
+    def release(self, run: str) -> None:
+        """Owner only, after the session has ended: release a bound run back to ordinary hand chair control."""
+        if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", run) or run in (".", ".."):
+            raise SessionError(f"Invalid run name: {run!r}")
+        with self.core._file_lock(self.folder / "session.lock", timeout=60, required=True):
+            s = self.read()
+            if s["state"] not in FINAL:
+                raise SessionError("End or cancel the session before releasing a run.")
+            if any(p.get("status") == "retiring" for p in s.get("processes") or ()):
+                raise SessionError("Wait for retiring processes to stop before releasing a run.")
+            for row in s["assignments"].values():
+                if row["run"] == run and (row["status"] in ("requested", "running") or self._leftover(row)):
+                    raise SessionError(f"Run {run} still has active or unstopped work.")
+            run_dir = self._run_folder(s, run)
+            if not (run_dir / self.core.LEDGER_NAME).exists():
+                raise SessionError(f"Run {run} has no chair ledger.")
+            ledger = self.core.load_ledger(run_dir)
+            binding = ledger.get("session")
+            already_released = run in (s.get("released_runs") or ())
+            if binding is not None:
+                if binding["id"] != s["id"]:
+                    raise SessionError(f"Run {run} belongs to session {binding['id']}, not {s['id']}.")
+                if any(o["status"] == "running" and self.core.op_live(run_dir, o) for o in ledger["ops"]):
+                    raise SessionError(f"Run {run} still has a live operation.")
+            elif not already_released:
+                raise SessionError(f"Run {run} is not bound to this session.")
+            if not already_released:
+                s.setdefault("released_runs", []).append(run)
+                self._note(s, "run released", run=run)
+                self._save(s)
+            if binding is not None:
+                self.core.release_session_run(run_dir, s["id"])
+
     def _end(self, s: dict, state: str) -> None:
         self._retire(s)
         for row in s["assignments"].values():
-            if row["status"] == "running":
+            if row["status"] == "running" or self._leftover(row):
                 s["processes"].append({"agent": f"work on {row['task']}", "key": row["key"], "epoch": row["epoch"],
                                        "status": "retiring", "work": True})
             if row["status"] in ("requested", "running"):
@@ -568,6 +608,8 @@ class Session:
             return "busy"
         try:
             self._stop_retired(agents)
+            if self.work:
+                self._stop_leftovers()
             s = self.read()
             if self.work and s["state"] not in FINAL and not s["paused"]:
                 self._run_work(s)
@@ -593,15 +635,71 @@ class Session:
                         if row["key"] == p["key"]:
                             row["status"] = "stopped"
 
+    def _run_folder(self, s: dict, run: str) -> Path:
+        return Path(s["checkout"]) / ".council" / "runs" / run
+
+    @staticmethod
+    def _leftover(row: dict) -> bool:
+        """A finished step whose leftover process could not be stopped yet."""
+        return bool((row.get("result") or {}).get("leftover")) and not row.get("leftover_stopped")
+
+    def _busy_runs(self, s: dict) -> set[str]:
+        """Runs where a step of the session runs, or left a process that is not stopped yet."""
+        return {a["run"] for a in s["assignments"].values() if a["status"] == "running" or self._leftover(a)}
+
+    def _stop_leftovers(self) -> None:
+        """Keep trying to stop what a finished step left behind; until then its run counts as busy."""
+        for ident, row in self.read()["assignments"].items():
+            if self._leftover(row):
+                try:
+                    gone = self.work.stop(row["key"])
+                except Exception:
+                    gone = False
+                if gone:
+                    with self._txn() as s:
+                        s["assignments"][ident]["leftover_stopped"] = True
+
+    def _needed_reviewers(self, s: dict) -> list[str]:
+        """Chairs of the mandate that could still review an open task's change: neither its author nor a past chair of
+        its run. Selection takes them last, so that a change keeps its reviewers."""
+        released = set(s.get("released_runs") or ())
+        needed, critical = set(), set()
+        for item in s["tasks"].values():
+            if item["status"] == "done" or not item.get("run") or item["run"] in released:
+                continue
+            try:
+                ledger = self.core.load_ledger(self._run_folder(s, item["run"]))
+            except Exception:
+                continue  # not created yet: nobody is barred
+            left = set(s["mandate"]["chairs"]) - {*ledger["chairs"], *ledger["authors"]}
+            needed |= left
+            if len(left) <= ledger["policy"]["votes"]:
+                critical |= left  # every one of them is needed
+        return sorted(critical or needed)
+
     def _run_work(self, seen: dict) -> None:
         """Start requested work and collect what finished, whoever is chair. Work outlives the chair that asked."""
         for ident, row in seen["assignments"].items():
             if row["status"] == "requested":
                 with self._txn() as s:
-                    if s["state"] != "RUNNING" or s["paused"] or s["assignments"][ident]["status"] != "requested":
+                    cur = s["assignments"][ident]
+                    if cur["status"] != "requested":
+                        continue
+                    if cur["epoch"] != s["epoch"]:
+                        cur.update(status="interrupted", result={"error": "not started before the chair changed"})
+                        self._note(s, "work interrupted", task=cur["task"], kind=cur["kind"])
+                        continue
+                    busy = self._busy_runs(s)
+                    write_active = any(
+                        a["kind"] in WRITE_WORK and (a["status"] == "running" or self._leftover(a))
+                        for a in s["assignments"].values()
+                    )
+                    if (s["state"] != "RUNNING" or s["paused"] or self._expired(s)
+                            or (s["transition"] or {}).get("lost") or cur["run"] in busy
+                            or (cur["kind"] in WRITE_WORK and busy) or write_active):
                         continue
                     # From here its key counts as used, before anything starts.
-                    s["assignments"][ident].update(status="running", since=self.clock())
+                    cur.update(status="running", since=self.clock())
             elif row["status"] != "running":
                 continue
             change = self._work_step(ident)
@@ -628,7 +726,10 @@ class Session:
                 return {"status": "reported", "launched": True, "result": result}
             if living:
                 return None if row["launched"] and not row["doubts"] else {"launched": True, "doubts": 0}
-            if not row["launched"] and s["state"] == "RUNNING" and row["epoch"] == s["epoch"]:
+            now = self.read() if not row["launched"] else None  # the probes take time: look again after them
+            if now and now["assignments"][ident]["status"] == "running" and now["state"] == "RUNNING" \
+                    and not now["paused"] and row["epoch"] == now["epoch"] and now["lease"] \
+                    and not now["transition"] and not self._expired(now):
                 self.work.start(ident, row)  # one key never starts two processes, so a repeat is harmless
                 return {"launched": True, "doubts": 0}
         except Exception as exc:
@@ -736,6 +837,7 @@ class Session:
             if not s:
                 return
             s["workspace"] = workspace
+            s["reviewers"] = self._needed_reviewers(s)
             target = select(s, rows)
             if target and s["lease"] and target == s["lease"]["chair"] and not (
                     s["transition"].get("lost") or self._expired(s)):

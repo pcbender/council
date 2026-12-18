@@ -56,7 +56,7 @@ alone, so a successor needs nothing from the previous chair's conversation. The 
 | `next` | `continue`, `wait` or `complete`. |
 
 Operations: `record`, `add_task`, `finish_task`, `dispatch`, `answer`, `resume`, `review`, `return`, `approve`, `gate`,
-`reconcile` and `ask_owner`. `commit` and `request_action` come with P3-5, because until then there is no commit to act on. The host checks types, lengths, unknown fields and allowed values, then calls
+`reconcile`, `reconcile_op` and `ask_owner`. `commit` and `request_action` come with P3-5, because until then there is no commit to act on. The host checks types, lengths, unknown fields and allowed values, then calls
 the engine with its own chair name and epoch. The answer can never supply an epoch, a path to a program, a command-line flag, or a claim that
 a gate passed. An invalid answer changes nothing and is returned once with the reason.
 
@@ -95,15 +95,40 @@ never repeated automatically. Workers are not stopped when the chair changes. Ca
 Each reviewable change gets one Swarm run. Council's existing rules for worktrees, reviews, spending limits and
 self-review apply unchanged.
 
-### Moving the run ledgers
-The succession plan says a session transfer also moves the chair ledger of each open run. That code does not exist yet.
-Without it, the new chair would lead the session while the old one still leads its runs.
+### Session-owned runs
+A session's run has no separate chair authority of its own. Its ledger records `"session": {"id", "folder", "run"}` at
+creation through `swarm init --session`, and `session.json` is the single source of authority checked at admission under
+a strict lock order (`session.lock` -> `chair.lock`). Nothing moves between ledgers, so there is no offer, accept,
+history hash or move recovery.
 
-TRANSFER records which ledgers must move and their expected epochs. Each then moves through the existing
-`_offer_chair` and `_accept_chair`, and the successor gets no turn until all have moved. A repeat after a crash is
-harmless because each move carries the transition ID. Work that was running is handed over through the existing
-adoption and reconcile steps. Open runs also fill in `session["reviewers"]`, so selection can spare a member that a
-change still needs as its reviewer.
+- **Admission vs. finalization.** Starting new work, `session_enter`, `chair init --session`, offers, retries,
+  `approve`, auto-review and auto-reconcile require active session authority (`RUNNING`, not paused, valid un-expired
+  lease for the assignment's chair and epoch, matching assignment `status: running` and compatible `kind`, and run not
+  released). Once `cmd_task` or `cmd_run` has published under `chair.json`'s epoch, finalization checks `chair.json`
+  ownership only, so a mid-worker or mid-review succession or pause never strands finished work or its review proof.
+- **Lazy entry.** When a chair acts in an open run still led by another chair, `council_work` validates step
+  preconditions first, then calls `session_enter`. Under `session.lock` -> `chair.lock`, `session_enter` refuses if
+  earlier-epoch operations are still live or if adding the chair would leave fewer eligible reviewers than
+  `policy["votes"]`, marks dead running operations `interrupted`, appends a `"session"` chair event, bumps `epoch` and
+  `chairs`, and saves atomically. Untouched runs stay at their existing epoch, and a same-chair return (`A -> B -> A`
+  when `B` never entered) preserves valid verdicts and approvals.
+- **Reconciliation and waiting.** Unfinished operations in a run are not settled automatically; the chair inspects them
+  and settles them with `reconcile_op` (which invokes `chair reconcile --workers-stopped`), and `swarm resume` passes
+  `--workers-stopped` once the session waiting rule confirms no work process is alive. No step starts in a run while
+  another step or leftover process still runs there, write steps serialize across runs in `Session._run_work` so
+  `snapshot()` cannot flag concurrent governance changes, and an ended session keeps stopping leftovers until they exit.
+- **Release and hand commands.** `chair offer`, `accept`, `cancel`, `takeover` and `handoff` are refused on bound runs,
+  and `COUNCIL_SESSION_WORK` is refused on unbound or released runs. In this first release, `session release <run>
+  --user-confirmed` is allowed only after the session has ended (`COMPLETED` or `CANCELLED`) with all work processes
+  stopped and no live operations; it records the release in `session.json`, appends a `"release"` chair event, and clears
+  `ledger["session"]` idempotently.
+- **Approvals, reviewers and hooks.** Earlier-epoch Swarm approvals and independent-review proofs become reviewable
+  again; older records without an epoch count as epoch 1. A task whose dispatch created no run can be dispatched again,
+  while redispatch after a ledger exists is refused. At `SELECT`, open non-released tasks' ledgers populate
+  `session["reviewers"]`. Brief `## Test command` execution is disabled on session-bound runs until confined test
+  execution exists. The approval hook protects `session.json`, its lock files, briefs and `work/*.result.json` (including
+  Windows case, trailing-dot/space spellings and junctions), prompts for `session release`, and verifies `session.json`
+  in `chair_stamp_current`.
 
 ### Commits
 The supervisor commits. It requires the current session and run epochs, a passing gate for exactly the staged change
@@ -173,7 +198,7 @@ its weekly quota is used up until 2026-12-21 00:00 UTC, so the live tests come a
 | P3-1 | Quota readings: connect and package `council_registry`, background probes | |
 | P3-2 | Requests and dispatch in the engine and supervisor, worker checks, completion guards | |
 | P3-3 | Chair host, turn format and outcome table, with a stand-in model | P3-2 |
-| P3-4 | Run ledgers move with the session; reviewers filled in; `session.json` protected by the hook | P3-2 |
+| P3-4 | Session-owned runs (`session.json` authority, lazy entry, `session release`); reviewers filled in; `session.json` and stamps protected by the hook | P3-2 |
 | P3-5 | Supervisor commits | P3-4 |
 | P3-6 | `session supervise` with real chairs, recovery tests, then the live handovers | All |
 
@@ -184,6 +209,7 @@ pushes, merges or releases.
 
 ## 7. Main risk
 
-Authority is recorded in two places, the session and each run ledger, and a crash between them could leave the old chair
-able to publish. If the crash tests for P3-4 cannot show that this is closed, phase 3 will only hand over when no work is
-running, and the owner will be told about that limit.
+Authority for session-bound runs now lives in `session.json` (checked under `session.lock` -> `chair.lock` at
+admission), removing dual-authority ledger moves. The main remaining risk is keeping a clean boundary across processes
+between admission, post-publish finalization, lazy-entry reviewer capacity, `session release` fencing, and commit-gate
+stamp freshness; P3-4 tests exercise each of these boundaries directly.

@@ -25,6 +25,7 @@ def add_command(sub, tiers, workers):
     init.add_argument("--chairman", required=True)
     init.add_argument("--dir", required=True)
     init.add_argument("--reviewer", help="Reserve a specific voting peer for the required pass")
+    init.add_argument("--session", help="Bind this run to a session folder (.council/sessions/<id>)")
     for action in ("status", "dispatch", "answer", "resume", "review", "approve", "return"):
         p = actions.add_parser(action)
         p.add_argument("--chairman", required=True)
@@ -231,11 +232,27 @@ def read_task(core, path):
     return task
 
 
+def approved_before(task, ledger) -> bool:
+    """An approval given at an earlier epoch of the run, whose votes a change of chair made void: the change can be
+    reviewed and approved again. One recorded without an epoch was given before epochs were recorded with it, which on
+    a run still at epoch 1 means at this epoch."""
+    if task["state"] != "approved" or not ledger:
+        return False
+    last = next((h for h in reversed(task["history"]) if isinstance(h, dict) and h.get("action") == "approve"), {})
+    return last.get("epoch", 1) != ledger["epoch"]
+
+
 def board(core, folder):
+    try:
+        ledger = core.load_ledger(folder) if (folder / core.LEDGER_NAME).exists() else None
+    except Exception:
+        ledger = None
     for path in sorted(folder.glob("swarm-*.json")):
         if not re.fullmatch(r"swarm-[a-z0-9][a-z0-9_-]{0,63}\.json", path.name):
             continue  # A task id beginning with swarm- also generates *.task.json.
         task = read_task(core, path)
+        if approved_before(task, ledger):
+            task["state"] = "review"
         if task["state"] in ("review", "approved"):
             try:
                 submission(core, folder, task)
@@ -360,10 +377,10 @@ An acceptance binds you to the stated allowed paths. Ask about scope changes.
         return decision(result.text)
 
 
-def current(core, folder, args, ledger):
+def current(core, folder, args, ledger, *, check_session: bool = True, op_kind: str | None = None):
     if ledger:
         live = core.load_ledger(folder)
-        core.authorize(live, args)
+        core.authorize(live, args, op_kind=op_kind, check_session=check_session)
         return live
     return None
 
@@ -429,12 +446,39 @@ def checkpoint(core, folder, task, rec):
     wt = verify_checkpoint(core, folder, task)
     files = rec["files"]
     archive = folder / "checkpoints" / task["id"] / str(task["generation"])
-    archive.mkdir(parents=True, exist_ok=False)
     patch = core._fingerprint_git(wt, "diff", "--cached", "--binary")
-    core._write_utf8_atomic(archive / "work.patch", patch)
     report = Path(task["report"]).read_text(encoding="utf-8")
-    core._write_utf8_atomic(archive / "report.md", report)
-    save(core, archive / "record.json", rec)
+    if archive.exists():
+        if not archive.is_dir() or core._is_link_or_reparse(archive):
+            raise ValueError("Unexpected checkpoint archive.")
+        record_file, patch_file, report_file = archive / "record.json", archive / "work.patch", archive / "report.md"
+        try:
+            if patch_file.exists() and patch_file.read_text(encoding="utf-8") != patch:
+                raise ValueError("Conflicting checkpoint patch already exists.")
+            if report_file.exists() and report_file.read_text(encoding="utf-8") != report:
+                raise ValueError("Conflicting checkpoint report already exists.")
+            if record_file.exists():
+                existing = core._read_task_record(record_file)
+                if (existing.get("generation") != rec.get("generation")
+                        or existing.get("member") != rec.get("member")
+                        or existing.get("worktree") != rec.get("worktree")
+                        or existing.get("status") != rec.get("status")
+                        or existing.get("files") != rec.get("files")
+                        or not patch_file.exists() or not report_file.exists()):
+                    raise ValueError("Conflicting checkpoint archive already exists.")
+            else:
+                if not patch_file.exists():
+                    core._write_utf8_atomic(patch_file, patch)
+                if not report_file.exists():
+                    core._write_utf8_atomic(report_file, report)
+                save(core, record_file, rec)
+        except (OSError, UnicodeError) as exc:
+            raise ValueError("Existing checkpoint archive is incomplete or unreadable.") from exc
+    else:
+        archive.mkdir(parents=True, exist_ok=False)
+        core._write_utf8_atomic(archive / "work.patch", patch)
+        core._write_utf8_atomic(archive / "report.md", report)
+        save(core, archive / "record.json", rec)
     task["checkpoint"] = dict(generation=task["generation"], worker=task["worker"], files=files,
                               fingerprint=task["fingerprint"], outcome=rec["status"], archive=str(archive),
                               progress=report[:2000], at=time.time())
@@ -485,7 +529,7 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
             *(["--epoch", str(args.epoch)] if ledger else [])])
         if core.cmd_run(options, config, kind="review"):
             raise ValueError("Review failed. Retry swarm review.")
-        current(core, folder, args, ledger)
+        current(core, folder, args, ledger, check_session=False)
         submission(core, folder, task)
         verdict = core._read_task_record(folder / f"{name}.verdict.json")
         if (verdict.get("member") != name or verdict.get("fingerprint") != core.diff_fingerprint(wt)
@@ -493,7 +537,8 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
             raise ValueError("Review did not match the submission.")
         task["independent_review"] = dict(reviewer=name, verdict=verdict["verdict"],
                                           fingerprint=task["fingerprint"], generation=task["generation"],
-                                          summary=verdict.get("summary"), findings=verdict.get("findings"))
+                                          summary=verdict.get("summary"), findings=verdict.get("findings"),
+                                          **({"epoch": ledger["epoch"], "run_id": ledger["run_id"]} if ledger else {}))
         task["history"].append(dict(action="review", **task["independent_review"]))
         save(core, path, task)
         print(f"Independent review by {name}: {verdict['verdict']}")
@@ -548,13 +593,16 @@ def prepare(core, args, folder, path, ledger, task):
         raise ValueError("Expected the current submission awaiting review and its fingerprint.")
     submission(core, folder, task)
     resolution = dict(action=args.action, chair=args.chairman, fingerprint=args.fingerprint,
-                      round=task["round"], at=time.time())
+                      round=task["round"], at=time.time(), **({"epoch": ledger["epoch"]} if ledger else {}))
     if args.action == "approve":
         if args.chairman in task["authors"] or task.get("chair_authored"):
             proof = task.get("independent_review", {})
             if (proof.get("verdict") != "pass" or proof.get("fingerprint") != args.fingerprint
                     or proof.get("generation") != task["generation"]
-                    or proof.get("reviewer") in [args.chairman, *task["authors"]]):
+                    or proof.get("reviewer") in [args.chairman, *task["authors"]]
+                    # One from an earlier epoch is void; one recorded before epochs were counts as epoch 1.
+                    or (ledger and (proof.get("epoch", 1), proof.get("run_id", ledger["run_id"])) != (
+                        ledger["epoch"], ledger["run_id"]))):
                 raise ValueError("Chair-authored work needs an independent passing swarm review.")
         task["history"].append(resolution)
         task["state"] = "approved"
@@ -580,7 +628,7 @@ def dispatch_one(core, config, args, folder, task, path, ledger, name):
         reply = offer(core, cfg, folder, task, task["brief"])
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         reply = dict(decision="DECLINE", reason=f"Offer unavailable: {exc}")
-    current(core, folder, args, ledger)
+    current(core, folder, args, ledger, op_kind="task")
     event = dict(worker=name, generation=task["generation"], at=time.time(), **reply)
     task["history"].append(event)
     if reply["decision"] == "DECLINE":
@@ -617,13 +665,13 @@ def dispatch_one(core, config, args, folder, task, path, ledger, name):
     save(core, path, task)
     detail = "".join(f", {key} {value}" for key, value in settings.items() if value)
     print(f"Swarm assigned {task['id']} to {name} ({task['tier']}{detail}, round {task['round']})", flush=True)
-    options = argparse.Namespace(brief=str(brief_path), task_id=task["id"], member=name, base=task["base"],
+    options = argparse.Namespace(cmd="task", brief=str(brief_path), task_id=task["id"], member=name, base=task["base"],
                                  tier=task["tier"], workspace=str(folder.parents[2]), chairman=args.chairman,
                                  epoch=args.epoch, resume=resume, quota=True, swarm=True, swarm_unit=task["unit"],
                                  swarm_authors=task["authors"], generation=task["generation"], **settings)
     with heartbeat(core, path, task):
         code = core.cmd_task(options, config)
-    ledger = current(core, folder, args, ledger)
+    ledger = current(core, folder, args, ledger, check_session=False)
     if code == 2:
         task.update(state="interrupted", round=task["round"]-1)
         save(core, path, task)
@@ -680,7 +728,9 @@ def execute(core, args, config, folder, ledger, scope):
     path = folder / f"swarm-{args.task_id}.json"
     scope.enter_context(core._file_lock(path.with_suffix(".lock"), timeout=0, required=True))
     task = read_task(core, path) if path.exists() else None
-    ledger = current(core, folder, args, ledger)
+    ledger = current(core, folder, args, ledger, op_kind=args.action)
+    if task and approved_before(task, ledger):
+        task["state"] = "review"
     if args.action == "dispatch":
         if task:
             raise ValueError("Existing task. Use swarm resume, answer or return.")
@@ -693,7 +743,7 @@ def execute(core, args, config, folder, ledger, scope):
         return review(core, config, args, folder, task, path, ledger, args.member)
     else:
         if args.action == "approve" and ledger:
-            core.authorize(scope.enter_context(core.ledger_txn(folder)), args)
+            core.authorize(scope.enter_context(core.session_ledger_txn(folder)), args, op_kind="approve")
         previous = read_task(core, path) if args.action == "return" and not ledger else None
         pinned = prepare(core, args, folder, path, ledger, task)
         if args.action == "approve":
@@ -728,7 +778,7 @@ def execute(core, args, config, folder, ledger, scope):
         pinned = None
     while workers:
         if ledger:
-            reserved = reserved_reviewers(core, config, current(core, folder, args, ledger))
+            reserved = reserved_reviewers(core, config, current(core, folder, args, ledger, op_kind=args.action))
             workers = [w for w in workers if w["name"] not in reserved]
         with contextlib.ExitStack() as reservation:
             try:
@@ -744,7 +794,8 @@ def execute(core, args, config, folder, ledger, scope):
             outcome = dispatch_one(core, config, args, folder, task, path, ledger, name)
         if outcome == "review":
             if task.get("chair_authored") or args.chairman in task["authors"]:
-                return review(core, config, args, folder, task, path, current(core, folder, args, ledger))
+                return review(core, config, args, folder, task, path,
+                              current(core, folder, args, ledger, op_kind="review"))
             return 0
         if outcome == "pause":
             return 0
@@ -781,7 +832,8 @@ def run(args, config, core):
                 raise ValueError("Reserve only one Swarm reviewer.")
             init = core.build_parser().parse_args(["chair", "init", "--dir", args.dir,
                 "--chairman", args.chairman, "--votes", "1",
-                *(["--reviewers", args.reviewer] if args.reviewer else [])])
+                *(["--reviewers", args.reviewer] if args.reviewer else []),
+                *(["--session", args.session] if getattr(args, "session", None) else [])])
             return core.cmd_chair(init, config)
         folder = Path(args.dir).resolve() if args.dir else None
         ledger = None
