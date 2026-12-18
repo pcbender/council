@@ -635,6 +635,33 @@ class SessionTest(unittest.TestCase):
         self.step()
         self.assertEqual(self.row(read_id)["status"], "running")
 
+    def test_commit_requires_plain_text_before_recording_work(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        before = self.session.read()["assignments"]
+        for message in ("ship\0more", "ship\x1b[0m", "ship\u202eexe"):
+            with self.subTest(message=message), self.assertRaisesRegex(SessionError, "plain text"):
+                self.session.request_work(chair, epoch, "t1", "commit", message=message)
+        self.assertEqual(self.session.read()["assignments"], before)
+
+    def test_commit_serializes_with_writes_on_other_runs(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        self.with_run(run_name="r3", task="t3")
+        for details in ({}, {"message": "ok", "branch": "main"}):
+            with self.assertRaises(SessionError):
+                self.session.request_work(chair, epoch, "t1", "commit", **details)
+        commit = self.session.request_work(chair, epoch, "t1", "commit", message="ship")
+        other = self.ask_work(chair, epoch, "t2")
+        review = self.session.request_work(chair, epoch, "t3", "review")
+        self.step()
+        self.assertEqual(self.row(commit)["details"], {"message": "ship"})
+        self.assertEqual((self.row(commit)["status"], self.row(other)["status"]), ("running", "requested"))
+        self.assertEqual(self.row(review)["status"], "requested")
+        self.work.finish(self.session, commit, exit=0, commit="a" * 40)
+        self.step()
+        self.assertEqual(self.row(other)["status"], "running")
+
     def test_a_task_whose_dispatch_created_no_run_is_dispatched_again_and_existing_run_refuses_redispatch(self):
         chair, epoch = self.running_chair("a")
         ident = self.ask_work(chair, epoch, "t1")
@@ -908,6 +935,17 @@ class SessionTest(unittest.TestCase):
         self.assertEqual([self.ask(chair, epoch, "t1", "spend", commit="", amount=n)["status"] for n in (3, 3, 2)],
                          ["approved", "queued", "approved"])
 
+    def test_an_action_limit_is_plain_text_on_one_line(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        for action, name in (("push", "branch"), ("merge", "branch"), ("release", "version")):
+            for bad in ("v1\x1b[2K", "v1\rv2", "v1\nv2", "v1\n", "v1\tv2", "v1\u202ev2", "v1\u2028v2", " ", 1):
+                with self.subTest(action=action, bad=bad), self.assertRaisesRegex(SessionError, f"A {name} must be"):
+                    self.ask(chair, epoch, "t1", action, **{name: bad})
+        self.assertEqual(self.session.read()["actions"], [])
+        self.assertEqual(self.ask(chair, epoch, "t1", "release", version="v1.2-rc.1")["status"], "queued")
+        self.assertEqual(self.ask(chair, epoch, "t1", "push", branch="feature/é")["status"], "queued")
+
     # -- found by the critique of the first version ---------------------------------------------
     def test_process_is_tracked_even_if_starting_it_fails_or_is_interrupted(self):
         for broken, hook, end in (("after", None, "RUNNING"), ("", "cancel", "CANCELLED"), ("", "pause", "RUNNING")):
@@ -1173,10 +1211,11 @@ class SessionTest(unittest.TestCase):
                         lambda: self.session.add_task(chair, epoch, "t2", "x", phase=halves),
                         lambda: self.session.grant(["push"], tasks=["t1"], limits={"branch": halves}),
                         lambda: self.session.grant(["release"], tasks=["t1"], limits={"version": halves}),
-                        lambda: self.session.grant(["push"], tasks=["t1"], limits={"branch": ("x",)}),
-                        lambda: self.ask(chair, epoch, "t1", branch=halves)):
+                        lambda: self.session.grant(["push"], tasks=["t1"], limits={"branch": ("x",)})):
             with self.assertRaisesRegex(SessionError, "stored exactly"):
                 attempt()
+        with self.assertRaisesRegex(SessionError, "must be plain text"):  # refused before it is stored
+            self.ask(chair, epoch, "t1", branch=halves)
         self.assertEqual(self.session.read(), before)
         self.session.add_task(chair, epoch, whole, "a real character is fine")
 

@@ -2571,6 +2571,7 @@ SESSION_ALLOWED_OPS = {
     "review": {"review", "enter"},
     "approve": {"approve", "enter"},
     "gate": {"gate", "enter"},
+    "commit": {"commit"},  # entering would void the gate it needs, so a commit never enters a run
     "reconcile_op": {"reconcile", "enter"},
 }
 
@@ -5126,9 +5127,9 @@ def git(repo: Path, *args, check: bool = False) -> str:
     return done.stdout
 
 
-def git_ok(repo: Path, *args) -> tuple[bool, str]:
+def git_ok(repo: Path, *args, timeout: float | None = None) -> tuple[bool, str]:
     done = subprocess.run([_git_executable(), "-C", str(repo), *args], text=True, encoding="utf-8",
-                          errors="replace", capture_output=True, check=False)
+                          errors="replace", capture_output=True, check=False, timeout=timeout)
     return done.returncode == 0, done.stdout
 
 
@@ -5139,10 +5140,10 @@ def repo_root(start: Path) -> Path:
     return Path(top).resolve()
 
 
-def main_checkout(workspace: Path) -> Path | None:
+def main_checkout(workspace: Path, timeout: float | None = None) -> Path | None:
     """The main checkout when `workspace` is a linked worktree, else None."""
-    ok, top = git_ok(workspace, "rev-parse", "--show-toplevel")
-    ok2, common = git_ok(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    ok, top = git_ok(workspace, "rev-parse", "--show-toplevel", timeout=timeout)
+    ok2, common = git_ok(workspace, "rev-parse", "--path-format=absolute", "--git-common-dir", timeout=timeout)
     if not (ok and ok2):
         return None
     common_dir = Path(common.strip()).resolve()
