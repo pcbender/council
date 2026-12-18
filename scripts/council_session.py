@@ -399,6 +399,11 @@ class Session:
             raise SessionError("Give the full commit ID. A name like HEAD could point elsewhere later.")
         if action == "spend":
             _micros(details["amount"])
+        else:  # the owner is shown this inside a command to run
+            limit, what = details[ACTIONS[action]], f"A {ACTIONS[action]}"
+            _text(limit, what, plain=True)
+            if "\t" in limit or limit.splitlines() != [limit]:
+                raise SessionError(f"{what} must be on one line, without a tab.")
         with self._txn() as s:
             self._authorize(s, chair, epoch)
             if (s["tasks"].get(task) or {}).get("status") != "open":
