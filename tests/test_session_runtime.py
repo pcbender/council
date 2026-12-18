@@ -591,6 +591,102 @@ class SessionRuntimeTest(unittest.TestCase):
                 self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & set(env))
                 self.assertEqual(calls.start.call_args.kwargs["stdin_text"], "the brief")
 
+    def live_chairs(self, **used):
+        """Real chair agents on a fake clock. `used` is the quota each reads, None for unknown; tests change it.
+
+        Returns the session, the quota, the calls that reached the monitor or a process, the briefs by chair, and a
+        function that takes one runtime step and then does what a working chair would."""
+        session = self.chair_session(tuple(used), gemini={"enabled": True})
+        now, calls, live, briefs = [1_000_000.0], [], {}, {}
+        session.clock = lambda: now[0]
+
+        class Monitor:
+            def reading(self, name):
+                return {"auth": None, "pools": [] if used[name] is None else [
+                    {"id": f"{name}-pool", "used": used[name], "resets_at": now[0] + 9000, "confidence": "measured"}]}
+
+            def refresh(self, name, timeout):
+                calls.append(("refresh", name))
+                return used[name] is not None
+
+        def start(folder, key, argv, cwd, env, *, stdin_text="", log):
+            name = session.read()["lease"]["chair"]
+            calls.append(("start", name))
+            briefs[name] = json.loads(stdin_text)
+            live[council_process.token(key)] = name
+            return council_process.token(key)
+
+        def stop(folder, token, grace=5.0):
+            calls.append(("stop", live.pop(token, None)))
+            return True
+
+        patcher = mock.patch.multiple(council_process, start=start, stop=stop,
+                                      running=lambda folder, token: token in live)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        agents = council_agents.chair_agents(session, "deep", Monitor())
+
+        def step():
+            now[0] += 1
+            session.tick(agents)
+            s = session.read()
+            lease = s["lease"]
+            if lease and council_process.token(lease["key"]) in live:
+                if not lease["acknowledged"]:
+                    session.acknowledge(lease["chair"], s["epoch"])
+                elif (s["transition"] or {}).get("stage") == "CHECKPOINT" \
+                        and agents[lease["chair"]].checkpoint_path(lease["key"]).exists():
+                    session.checkpoint(lease["chair"], s["epoch"], f"notes from {lease['chair']}")
+            return s
+
+        return session, used, calls, briefs, step
+
+    def until_chair(self, step, name):
+        for _ in range(40):
+            s = step()
+            if s["state"] == "RUNNING" and not s["transition"] and s["lease"]["chair"] == name:
+                return s
+        self.fail(f"{name} never took the chair: {json.dumps(s['journal'][-6:], indent=1)}")
+
+    def test_a_live_reading_at_the_soft_limit_hands_over_to_a_freshly_read_chair(self):
+        session, used, calls, briefs, step = self.live_chairs(claude=10, gemini=20)
+        soft = session.read()["mandate"]["soft_percent"]
+        self.until_chair(step, "claude")
+        self.assertEqual(calls, [("refresh", "claude"), ("start", "claude")])
+
+        used["claude"] = soft - 1
+        for _ in range(3):
+            s = step()
+            self.assertEqual((s["state"], s["transition"], s["epoch"]), ("RUNNING", None, 1))
+
+        calls.clear()
+        used["claude"] = soft
+        s = self.until_chair(step, "gemini")
+        self.assertEqual(s["epoch"], 2)
+        self.assertEqual(calls, [("stop", "claude"), ("refresh", "gemini"), ("start", "gemini")])
+        self.assertEqual(briefs["gemini"]["last_checkpoint"]["notes"], "notes from claude")
+        self.assertEqual(s["failures"], {})
+
+    def test_the_only_other_chair_is_selected_though_its_quota_is_unknown(self):
+        session, used, calls, _, step = self.live_chairs(claude=10, gemini=None)
+        self.until_chair(step, "claude")
+        calls.clear()
+        used["claude"] = session.read()["mandate"]["soft_percent"] + 5
+        s = self.until_chair(step, "gemini")
+        self.assertEqual(calls, [("stop", "claude"), ("refresh", "gemini"), ("start", "gemini")])
+        row = s["resources"]["gemini"]
+        self.assertEqual((row["eligible"], row["used"], row["confidence"]), (True, None, "unknown"))
+
+    def test_a_chair_with_unknown_quota_comes_after_every_measured_one(self):
+        # gemini is ahead in the mandate, and codex has used much of its quota: only the confidence decides
+        session, used, calls, _, step = self.live_chairs(claude=10, gemini=None, codex=80)
+        soft = session.read()["mandate"]["soft_percent"]
+        for chair, after in (("claude", "codex"), ("codex", "gemini")):
+            self.until_chair(step, chair)
+            used[chair] = soft
+            self.until_chair(step, after)
+        self.assertEqual([name for call, name in calls if call == "start"], ["claude", "codex", "gemini"])
+
     def test_chairs_must_be_enabled_members(self):
         for label, chairs, members in (
             ("not a member", ("codex", "gemini"), {}),
