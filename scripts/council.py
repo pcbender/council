@@ -3226,10 +3226,11 @@ def _record_chair_event(ledger: dict, action: str, **details) -> None:
          "id": token, "at": _timestamp(), **details})
 
 
-def _offer_chair(ledger: dict, target: str, now: dict, excluded: set[str]) -> None:
+def _offer_chair(ledger: dict, target: str, now: dict, excluded: set[str], ident: str | None = None) -> None:
     baseline = {p: state for p, state in ledger["progress"].get("git", {}).items() if p not in excluded}
     frozen = {p: state for p, state in ledger["progress"].get("git", {}).items() if p in excluded}
-    ledger["offer"] = {"id": uuid.uuid4().hex, "to": target, "created_at": _timestamp(), "git": {**frozen, **now},
+    ledger["offer"] = {"id": ident or uuid.uuid4().hex, "to": target, "created_at": _timestamp(),
+                       "git": {**frozen, **now},
                        "drift": git_drift(baseline, now)}
     _record_chair_event(ledger, "offer")
 
@@ -3258,6 +3259,64 @@ def _accept_chair(run_dir: Path, ledger: dict, args, target: str, rows: dict[str
     if adopted:
         message += "\nAdopted operations: " + ", ".join(adopted)
     return message
+
+
+def follow_session(run_dir: Path, *, session: str, epoch: int, target: str, first: str, workers_stopped: bool,
+                   rows: dict[str, dict], timeout: float = 5) -> dict:
+    """Give one of a session's runs to the session's chair, with the offer and acceptance of `chair takeover`.
+
+    Only a run that nobody changed outside the session moves: it still has the chair that created it and no transfer, or
+    its last transfer was made by this session. A repeat after a crash finds the move done. Git changes since the run's
+    checkpoint do not stop it, because a session chair only reads files; they are returned as `drift`."""
+    def token(n: int) -> str:  # an offer ID, which only this session at this epoch makes
+        return hashlib.sha256(f"council session {session} epoch {n}".encode()).hexdigest()[:32]
+
+    with _file_lock(run_dir / LEDGER_LOCK, timeout=timeout, required=True):
+        ledger = load_ledger(run_dir)
+        events = ledger.get("chair_events", [])
+        last = events[-1] if events else None
+        ours = not ledger["offer"] and (
+            (ledger["chair"], ledger["epoch"]) == (first, 1) if last is None else
+            last["action"] == "accept" and last.get("id") in {token(n) for n in range(1, epoch + 1)}
+            and (ledger["chair"], ledger["epoch"]) == (last["to"], last["epoch"] + 1))
+        if not ours:
+            raise ChairError(f"Run {run_dir.name} was changed outside the session ({ledger['chair']} at epoch "
+                             f"{ledger['epoch']}). Only the owner can sort this out.")
+        if ledger["chair"] == target:
+            return {"chair": target, "epoch": ledger["epoch"], "adopted": [], "drift": []}
+        if target not in CHAIR_HOSTS or target in RETIRED_CHAIRS:
+            raise ChairError(f"{target} cannot chair a run.")
+        running = [o for o in ledger["ops"] if o["status"] == "running"]
+        live = [o for o in running if op_live(run_dir, o)]
+        live_ids = {o["id"] for o in live}
+        excluded = task_workspaces(ledger, live)
+        now = run_git_state(ledger, excluded)
+        _offer_chair(ledger, target, now, excluded, ident=token(epoch))
+        drift = _drift_outside(ledger["offer"]["drift"], excluded)
+        args = argparse.Namespace(workers_stopped=workers_stopped, accept_drift=True)
+        _accept_chair(run_dir, ledger, args, target, rows, running, live_ids, excluded, now)
+        save_ledger(run_dir, ledger)
+        return {"chair": target, "epoch": ledger["epoch"], "adopted": sorted(live_ids), "drift": drift}
+
+
+def settle_session_run(run_dir: Path, chair: str, epoch: int, note: str, timeout: float = 60) -> list[str]:
+    """Mark what earlier steps of a session left in a run as inspected, as `chair reconcile` does. The session only
+    runs the next step once its chair has read the last result, and after it stopped every earlier step's processes."""
+    with _file_lock(run_dir / LEDGER_LOCK, timeout=timeout, required=True):
+        ledger = load_ledger(run_dir)
+        if (ledger["chair"], ledger["epoch"]) != (chair, epoch) or ledger["offer"]:
+            return []
+        settled = []
+        for op in pending_reconcile(run_dir, ledger):
+            if op["status"] == "running":
+                op["status"] = "interrupted"
+            op["reconciled"] = {"epoch": ledger["epoch"], "note": note, "at": _timestamp(),
+                                "git": git_state(Path(op["workspace"]))}
+            settled.append(op["id"])
+        if settled:
+            checkpoint(run_dir, ledger)
+            save_ledger(run_dir, ledger)
+        return settled
 
 
 # Session markers a parent CLI leaves in its children. Inherited, they make the successor look like

@@ -1,6 +1,6 @@
 # Phase 3: real chairs
 
-**Status:** approved by the owner on 2026-12-17. P3-1 to P3-3 are implemented.
+**Status:** approved by the owner on 2026-12-17. P3-1 to P3-4 are implemented.
 
 This specifies phase 3 of [chairman succession](chairman-succession.md): Claude, Codex and Gemini chair a session
 without a person at the keyboard, and the session sees their real quota. It is done when one supervised live
@@ -99,11 +99,40 @@ self-review apply unchanged.
 The succession plan says a session transfer also moves the chair ledger of each open run. That code does not exist yet.
 Without it, the new chair would lead the session while the old one still leads its runs.
 
-TRANSFER records which ledgers must move and their expected epochs. Each then moves through the existing
-`_offer_chair` and `_accept_chair`, and the successor gets no turn until all have moved. A repeat after a crash is
-harmless because each move carries the transition ID. Work that was running is handed over through the existing
-adoption and reconcile steps. Open runs also fill in `session["reviewers"]`, so selection can spare a member that a
-change still needs as its reviewer.
+The session records every run it creates, with the chair that asked for it. Each active run whose ledger names another
+chair than the lease moves to the lease's chair, through the existing `_offer_chair` and `_accept_chair` in one save,
+as `chair takeover` does. Active runs are each open task's current run and any run that still has a process. A finished
+task's run keeps its chair, and with it its approvals and reviewers.
+
+- **When.** Runs move at RESUME, after the successor started and acknowledged, and only while it is alive. One that
+  exits there is replaced, and a successor that fails before then never
+  becomes a past chair of a run, which would keep it from reviewing there. No work starts before RUNNING, so the
+  successor cannot act in a run that is not its own. While RUNNING, runs are checked on every tick as well, because a
+  step from an earlier epoch may still create its run.
+- **Waiting for work.** A run moves only while none of the session's work runs in it and no finished step left a
+  process that could not be stopped. A step from an earlier epoch can no longer stage or publish once its run has moved,
+  so the run waits for its result instead of losing it. The successor goes on meanwhile; only new steps in that run
+  wait until it has moved. RESUME waits, with a `ledger` block, only for runs that could move but did not. The
+  successor renews its own lease meanwhile, and a lease that ends while it waits moves nothing.
+- **Only the session's own moves.** A run moves only if nobody changed it outside the session: it still has the chair
+  that created it and no transfer, or its last transfer was one of this session's. Each move uses an offer ID made from
+  the session and epoch, so a repeat after a crash finds the move done and only records it. A run changed by hand is
+  left alone and named in a `ledger` block, for the owner, also while RUNNING. No step is asked for in it meanwhile, and
+  one that was waiting ends with that reason.
+- **No prompts.** Git changes since the run's checkpoint are recorded in the journal and do not stop the move: a
+  session chair only reads files. Every step's processes are stopped before the session stops waiting for it, so the
+  move states that the workers have stopped.
+- **Settling leftovers.** A step runs only in a run whose ledger is exactly as the session recorded it. Before it runs,
+  what earlier steps left unfinished in its run is marked as inspected, as `chair reconcile` does: the chair asked for
+  this step after reading the last result. No step starts in a run, for any chair, while a process an earlier step
+  left there still runs.
+- **Unchanged chair.** When the same chair is selected again in a new epoch, its runs stay as they are, and so do their
+  verdicts and approvals.
+
+At SELECT, the open tasks' runs fill in `session["reviewers"]`: the mandate's chairs that are neither an author nor a
+past chair of the run. When a run has no more of them left than it needs votes, only its own count. Selection takes them
+last, so a change keeps its reviewers. The approval hook refuses edits to a
+session's `session.json`, its lock files and the results of its work (`work/*.result.json`).
 
 ### Commits
 The supervisor commits. It requires the current session and run epochs, a passing gate for exactly the staged change

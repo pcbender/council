@@ -195,7 +195,7 @@ class Session:
             self._save({"version": 1, "id": uuid.uuid4().hex, "checkout": str(checkout), "state": "INITIALIZING",
                         "objective": objective, "constraints": list(constraints), "decisions": [], "questions": [],
                         "tests": [], "tasks": {}, "assignments": {}, "actions": [], "grants": {}, "reviewers": [],
-                        "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
+                        "runs": {}, "mandate": {"chairs": list(chairs), **MANDATE, **limits}, "override": None, "paused": False,
                         "epoch": 0, "lease": None, "transition": None, "checkpoint": None, "processes": [],
                         "cooldowns": {}, "failures": {}, "strikes": 0, "readings": {}, "resources": {}, "workspace": None, "wake_at": None, "recovers_at": None,
                         "blocked": None, "journal": []})
@@ -337,8 +337,11 @@ class Session:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(brief)  # before the record, which is what makes it count
                 item["run"] = f"{s['id'][:8]}-{ident[:8]}"
+                s.setdefault("runs", {})[item["run"]] = {"first": chair, "chair": chair, "epoch": 1}
             elif not item.get("run"):
                 raise SessionError(f"Task {task} has no run yet; dispatch it first.")
+            elif problem := ((s.get("runs") or {}).get(item["run"]) or {}).get("problem"):
+                raise SessionError(f"Task {task}'s run cannot be used until the owner sorts it out: {problem}")
             for row in s["assignments"].values():
                 if row["task"] == task and row["status"] == "reported":
                     row["status"] = "closed"
@@ -569,6 +572,12 @@ class Session:
         try:
             self._stop_retired(agents)
             s = self.read()
+            if self.work:
+                self._stop_leftovers()
+                s = self.read()
+            if s["state"] == "RUNNING" and not s["paused"] and not self._expired(s):
+                self._follow(s)  # a run created late by an earlier epoch's step; before any work starts here
+                s = self.read()
             if self.work and s["state"] not in FINAL and not s["paused"]:
                 self._run_work(s)
                 s = self.read()  # the owner may have ended or paused the session meanwhile
@@ -580,6 +589,121 @@ class Session:
             return "STOPPING" if stopping else s["state"]
         finally:
             lock.__exit__(None, None, None)
+
+    def _run_folder(self, s: dict, run: str) -> Path:
+        return Path(s["checkout"]) / ".council" / "runs" / run
+
+    def _follow(self, seen: dict) -> None:
+        """Give every run of the session to the chair that holds the lease, so that authority is in one place.
+
+        A run moves only while none of the session's work runs in it: work from an earlier epoch could no longer
+        publish its result, so the successor waits for it instead. A run is created by its first step, which may still
+        run when the chair changes, so this is checked on every tick and not only at a transfer. What keeps a run from
+        following is recorded as its `problem`."""
+        lease, runs, busy = seen["lease"], seen.get("runs") or {}, self._busy_runs(seen)
+        rows = {n: {"name": n, "eligible": bool(r.get("eligible")), "reason": r.get("reason") or "",
+                    "last_success": 0.0, "auth": "session", "quota": r.get("used")}
+                for n, r in (seen.get("resources") or {}).items()}
+        for run in self._active_runs(seen):
+            row, folder = runs[run], self._run_folder(seen, run)
+            if run in busy or not (folder / "chair.json").exists():
+                continue  # not created yet, or work still runs in it
+            try:
+                ledger = self.core.load_ledger(folder)
+                if (ledger["chair"], ledger["epoch"], row["chair"]) == (lease["chair"], row["epoch"], lease["chair"]) \
+                        and not ledger["offer"] and not row.get("problem"):
+                    continue
+                # No step runs in it and every step's processes were stopped, so every worker of this run has.
+                moved, problem = self.core.follow_session(
+                    folder, session=seen["id"], epoch=seen["epoch"], target=lease["chair"], first=row["first"],
+                    workers_stopped=True, rows=rows), None
+            except Exception as exc:
+                moved, problem = None, f"{type(exc).__name__}: {exc}"[:500]
+            with self._txn() as s:
+                record = s["runs"][run]
+                if moved:
+                    if (moved["chair"], moved["epoch"]) != (record["chair"], record["epoch"]):
+                        self._note(s, "run moved", run=run, chair=moved["chair"], adopted=moved["adopted"],
+                                   drift=moved["drift"])
+                    record.update(chair=moved["chair"], epoch=moved["epoch"])
+                    record.pop("problem", None)
+                elif record.get("problem") != problem:
+                    record["problem"] = problem
+                    self._note(s, "run not moved", run=run, reason=problem)
+        fresh = self.read()
+        if fresh["state"] != "RUNNING" or not (fresh["blocked"] or any(
+                r.get("problem") for r in (fresh.get("runs") or {}).values())):
+            return
+        with self._txn() as s:
+            if s["state"] != "RUNNING" or (s["blocked"] or {}).get("kind", "ledger") != "ledger":
+                return
+            # Work in such a run cannot start, so the owner must see it, as at RESUME.
+            problems = [f"{r}: {s['runs'][r]['problem']}" for r in self._active_runs(s) if s["runs"][r].get("problem")]
+            blocked = {"kind": "ledger", "reason": "; ".join(problems)} if problems else None
+            if blocked != s["blocked"]:
+                s["blocked"] = blocked
+                if blocked:
+                    self._note(s, "blocked", **blocked)
+
+    @staticmethod
+    def _leftover(row: dict) -> bool:
+        """A finished step whose leftover process could not be stopped yet."""
+        return bool((row.get("result") or {}).get("leftover")) and not row.get("leftover_stopped")
+
+    def _busy_runs(self, s: dict) -> set[str]:
+        """Runs where a step of the session runs, or left a process that is not stopped yet."""
+        return {a["run"] for a in s["assignments"].values() if a["status"] == "running" or self._leftover(a)}
+
+    def _active_runs(self, s: dict) -> list[str]:
+        """The runs a chair still works in: each open task's current run, and any run that still has a process. A
+        finished task's run keeps its chair, so that its approvals and reviewers stay as they were."""
+        runs = s.get("runs") or {}
+        open_runs = {item["run"] for item in s["tasks"].values() if item["status"] != "done" and item.get("run")}
+        return [run for run in runs if run in open_runs | self._busy_runs(s)]
+
+    def _unfollowed(self, s: dict) -> list[str]:
+        """Active runs that could follow the lease now but do not: they exist and no work runs in them. A busy run
+        follows once its work is over, and until then no new step starts in it."""
+        busy = self._busy_runs(s)
+        return [run for run in self._active_runs(s) if run not in busy
+                and (s["runs"][run]["chair"] != s["lease"]["chair"] or s["runs"][run].get("problem"))
+                and (self._run_folder(s, run) / "chair.json").exists()]
+
+    def _follows(self, s: dict, run: str) -> bool:
+        """Whether a step of the current chair may start in this run: it has that chair, and nothing an earlier step
+        left there still runs."""
+        record = (s.get("runs") or {}).get(run)
+        return run not in self._busy_runs(s) and (
+            record is None or (record["chair"] == s["lease"]["chair"] and not record.get("problem")))
+
+    def _stop_leftovers(self) -> None:
+        """Keep trying to stop what a finished step left behind; until then its run counts as busy."""
+        for ident, row in self.read()["assignments"].items():
+            if self._leftover(row):
+                try:
+                    gone = self.work.stop(row["key"])
+                except Exception:
+                    gone = False
+                if gone:
+                    with self._txn() as s:
+                        s["assignments"][ident]["leftover_stopped"] = True
+
+    def _needed_reviewers(self, s: dict) -> list[str]:
+        """Chairs of the mandate that could still review an open task's change: neither its author nor a past chair of
+        its run. Selection takes them last, so that a change keeps its reviewers."""
+        needed, critical = set(), set()
+        for item in s["tasks"].values():
+            if item["status"] == "done" or not item.get("run"):
+                continue
+            try:
+                ledger = self.core.load_ledger(self._run_folder(s, item["run"]))
+            except Exception:
+                continue  # not created yet: nobody is barred
+            left = set(s["mandate"]["chairs"]) - {*ledger["chairs"], *ledger["authors"]}
+            needed |= left
+            if len(left) <= ledger["policy"]["votes"]:
+                critical |= left  # every one of them is needed
+        return sorted(critical or needed)
 
     def _stop_retired(self, agents: dict) -> None:
         for p in [p for p in self.read()["processes"] if p["status"] == "retiring"]:
@@ -600,6 +724,12 @@ class Session:
                 with self._txn() as s:
                     if s["state"] != "RUNNING" or s["paused"] or s["assignments"][ident]["status"] != "requested":
                         continue
+                    if problem := ((s.get("runs") or {}).get(row["run"]) or {}).get("problem"):
+                        s["assignments"][ident].update(status="reported", result={"error": f"its run cannot be used: "
+                                                                                            f"{problem}"})
+                        continue
+                    if row["epoch"] == s["epoch"] and not self._follows(s, row["run"]):
+                        continue  # a run another chair still leads waits until its work is over and it moved
                     # From here its key counts as used, before anything starts.
                     s["assignments"][ident].update(status="running", since=self.clock())
             elif row["status"] != "running":
@@ -732,10 +862,11 @@ class Session:
             workspace = self.core.git_state(Path(seen["checkout"]))
         except Exception:
             workspace = "unreadable"
+        reviewers = self._needed_reviewers(seen)
         with self._step(seen) as s:
             if not s:
                 return
-            s["workspace"] = workspace
+            s["workspace"], s["reviewers"] = workspace, reviewers
             target = select(s, rows)
             if target and s["lease"] and target == s["lease"]["chair"] and not (
                     s["transition"].get("lost") or self._expired(s)):
@@ -860,13 +991,26 @@ class Session:
                 self._stage(s, "RESUME")
 
     def _on_resume(self, seen, agents):
+        # The runs move only to a successor that started and acknowledged, so one that fails never becomes a past
+        # chair of a run, which would keep it from reviewing there. No work starts before RUNNING.
+        alive = self._alive(agents, seen["lease"]["chair"], seen["lease"]["key"])
+        if alive is not False and not self._expired(seen):
+            self._follow(seen)
         with self._step(seen) as s:
             if not s:
                 return
-            if self._expired(s):  # the runtime was down too long; only a new epoch may go on
-                self._failed(s, s["lease"]["chair"], "lease ended before it could resume")
+            if alive is False or self._expired(s):  # it exited, or the runtime was down too long
+                s["blocked"] = None
+                self._failed(s, s["lease"]["chair"], "exited before it could resume" if alive is False
+                             else "lease ended before it could resume")
                 self._retire(s)
                 self._stage(s, "SELECT", target=None)
+                return
+            if waiting := self._unfollowed(s):
+                reason = "; ".join(f"{r}: {s['runs'][r].get('problem') or 'not moved yet'}" for r in waiting)
+                if (s["blocked"] or {}).get("reason") != reason:
+                    s["blocked"] = {"kind": "ledger", "reason": reason}
+                    self._note(s, "blocked", **s["blocked"])
                 return
             s.update(state="RUNNING", transition=None, blocked=None)
             s["lease"].update(since=self.clock(), renewed_at=self.clock())

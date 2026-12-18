@@ -104,6 +104,17 @@ def _step(core, session, ident: str) -> dict:
     ledger = core.load_ledger(run)
     if ledger["chair"] != row["chair"]:
         raise ValueError(f"{ledger['chair']} still leads run {row['run']}, not {row['chair']}.")
+    record = (s.get("runs") or {}).get(row["run"]) or {}
+    if record.get("problem") or ledger["offer"] or (record.get("chair"), record.get("epoch")) != (
+            ledger["chair"], ledger["epoch"]):
+        raise ValueError(f"Run {row['run']} is not as the session recorded it; the session must settle it first.")
+    # The chair asked for this step after reading the last one's result, and the session stopped the processes of
+    # every earlier step, so what they left in the run counts as inspected.
+    if any(a["run"] == row["run"] and (a.get("result") or {}).get("leftover") and not a.get("leftover_stopped")
+           for a in s["assignments"].values()):
+        raise ValueError("A process an earlier step left in this run still runs.")
+    core.settle_session_run(run, row["chair"], ledger["epoch"],
+                            f"{row['chair']} read the result before it asked for {kind}")
     owner = ["--dir", str(run), "--chairman", row["chair"], "--epoch", str(ledger["epoch"])]
     if kind == "gate":
         facts, record = _facts(core, run, session.folder / "work" / f"{ident}.diff"), run / "gate.json"

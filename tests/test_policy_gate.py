@@ -929,7 +929,9 @@ EOF
                     "codex exec -s danger-full-access -", "cat ~/.codex/auth.json",
                     "echo {} > .council/runs/x/codex.verdict.json",
                     "Set-Content .council/approved.json '{}'",
-                    "cp fake.json .council/runs/x/gate.json"):
+                    "cp fake.json .council/runs/x/gate.json",
+                    "echo {} > .council/sessions/s1/session.json",
+                    "Set-Content .council/sessions/s1/work/a.result.json '{}'"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.bash(cmd), "deny")
 
@@ -940,6 +942,16 @@ EOF
         self.assertEqual(self.edit(str(self.repo / ".gitignore")), "ask")
         self.assertEqual(self.edit(str(self.repo / "council" / "council.config.json")), "ask")
         self.assertEqual(self.edit(str(self.repo / ".council" / "runs" / "x" / "gemini.verdict.json")), "deny")
+        session = self.repo / ".council" / "sessions" / "s1"
+        for name in ("session.json", "session.lock", "tick.lock", "supervisor.lock", "work/0a.result.json"):
+            with self.subTest(name=name):
+                self.assertEqual(self.edit(str(session / name)), "deny")
+        for name in ("work/0a.brief.md", "logs/chair.log", "notes.json"):  # Council's to read, not records
+            with self.subTest(name=name):
+                self.assertEqual(self.edit(str(session / name)), "allow")
+        self.assertEqual(self.edit(str(self.repo / "docs" / "sessions" / "session.json")), "allow")
+        self.assertEqual(self.edit(str(self.repo / ".council" / "worktrees" / "w" / "docs" / "sessions" / "session.json")),
+                         "allow")
 
     # Commit gate (kept from commit_gate.py)
     def test_commit_gate(self):

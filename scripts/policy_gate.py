@@ -118,10 +118,13 @@ def parts_lower(path: Path) -> list[str]:
 
 
 def is_forgery(path: Path) -> bool:
-    name = path.name.lower()
+    name, parts = path.name.lower(), parts_lower(path)
+    in_session = any(a == ".council" and b == "sessions" for a, b in zip(parts, parts[1:]))
     return name.endswith(".verdict.json") or (
         (name in ("gate.json", "approved.json", "chair.json", "chair.lock") or name.endswith(".oplock"))
-        and ".council" in parts_lower(path))
+        and ".council" in parts) or (
+        # A session's record, its locks and the results of its work: only Council writes them.
+        in_session and (name == "session.json" or name.endswith((".lock", ".result.json"))))
 
 
 def is_secret(path: Path) -> bool:
