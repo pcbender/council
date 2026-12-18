@@ -11,6 +11,7 @@ from unittest.mock import patch
 import test_task_mode as fixtures
 from test_task_mode import council
 from test_swarm import ACCEPT, worker
+import council_process
 import council_swarm as swarm
 import council_work
 from council_session import Session
@@ -184,6 +185,47 @@ class WorkTest(unittest.TestCase):
                     s["assignments"][first]["status"] = status
                 self.assertEqual(council_work._step(council, self.session, second), published)
         self.assertEqual(council.git(wt, "rev-list", f"{base}..HEAD").splitlines(), [published["commit"]])
+
+    def test_commit_killed_before_it_publishes_is_made_once_by_the_next_assignment(self):
+        class Killed(BaseException):
+            """Not an Exception, so that `main` writes no result, as when its process dies."""
+
+        wt, _, base = self.commit_fixture()
+        branch = f"council/{wt.name}"
+        first = self.ask("commit", message="ship")
+        fingerprint_git = council._fingerprint_git
+
+        def die_at_publication(repo, *args):
+            if args[0] == "update-ref":
+                raise Killed
+            return fingerprint_git(repo, *args)
+
+        with patch.object(council, "_fingerprint_git", side_effect=die_at_publication), self.assertRaises(Killed):
+            council_work.main(str(self.session.folder), first)
+        self.assertEqual(council.git(wt, "rev-parse", branch, check=True).strip(), base)
+
+        # What its process host leaves: a spent key whose command ended. The engine had seen it start.
+        self.session.work = work = council_work.Work(self.session)
+        key = self.session.read()["assignments"][first]["key"]
+        entry = work.processes / council_process.token(key)
+        entry.mkdir(parents=True)
+        (entry / "host.json").write_text(json.dumps({"pid": 1, "created": 0}), encoding="utf-8")
+        for flag in ("started", "exited", "done"):
+            (entry / flag).touch()
+        with self.session._txn() as s:
+            s["assignments"][first]["launched"] = True
+        self.session._run_work(self.session.read())
+        row = self.session.read()["assignments"][first]
+        self.assertEqual((row["status"], row["result"]), ("interrupted", {"error": "it ended without a result"}))
+
+        self.session.reconcile("claude", 1, first, "The branch has no commit of it")
+        second = self.ask("commit", message="ship")
+        council_work.main(str(self.session.folder), second)
+        result = work.outcome(second)
+        self.assertEqual(result["exit"], 0, result)
+        self.assertEqual(council.git(wt, "rev-list", f"{base}..{branch}", check=True).split(), [result["commit"]])
+        self.assertEqual(council.git(wt, "log", "--format=%(trailers:key=Council-Work,valueonly)", branch,
+                                     check=True).split(), [second])
 
     def test_commit_recovery_rejects_merge_with_same_first_parent_diff(self):
         wt, _, base = self.commit_fixture()

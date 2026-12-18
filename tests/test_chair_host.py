@@ -117,6 +117,45 @@ class HostTest(unittest.TestCase):
         self.assertIn("sent t1 out", self.prompts[1])
         self.assertEqual((self.work.starts, len(self.prompts)), ([self.ident()], 2))
 
+    def test_a_long_wait_costs_no_turn_and_keeps_the_chair(self):
+        minute, waited = 60, []
+        with self.session._txn() as s:
+            s["mandate"]["lease_seconds"] = 5 * minute  # so 20 minutes without renewals would lose the chair
+        before = self.session.read()["lease"]
+
+        def worker():  # each tick stands for a minute
+            s = self.session.read()
+            row = next(iter(s["assignments"].values()), None)
+            if row is None or row["status"] != "running":
+                return
+            waited.append(self.world.now)
+            self.assertEqual((len(self.prompts), s["state"], s["epoch"], s["transition"], s["lease"]["key"]),
+                             (1, "RUNNING", 1, None, before["key"]))
+            self.assertFalse(self.session._expired(s))
+            if waited[-1] - waited[0] >= 20 * minute:
+                self.on_tick = None
+                self.work.finish(self.session, self.ident(), state="review")
+                return
+            self.world.now += minute - 1
+            deadline = time.monotonic() + 10
+            while self.session.read()["lease"]["renewed_at"] != self.world.now and time.monotonic() < deadline:
+                time.sleep(0.01)  # only the keeper renews it: the main thread is here
+            self.assertEqual(self.session.read()["lease"]["renewed_at"], self.world.now)
+
+        def first(turn):
+            self.on_tick = worker
+            return answer(turn, add(), dispatch())
+
+        with mock.patch.object(council_chair, "RENEW_SECONDS", 0):  # renew at every poll
+            code = self.run_host(
+                first,
+                lambda turn: answer(turn, {"op": "finish_task", "task": "t1", "result": "done"}, then="complete"))
+        s = self.session.read()
+        self.assertEqual((code, s["state"], s["epoch"], len(self.prompts)), (0, "COMPLETED", 1, 2))
+        self.assertEqual((len(waited), waited[-1] - waited[0]), (21, 20 * minute))
+        self.assertEqual([agent.starts for agent in self.agents.values()], [1, 0, 0])
+        self.assertEqual((len(self.work.starts), s["failures"]), (1, {}))
+
     def test_an_answer_must_fit_exactly(self):
         good = {"turn": "t", "ops": [add(needs=["t0"], phase="")], "checkpoint": "c", "next": "wait"}
         self.assertEqual(parse("Here it is:\n```json\n" + json.dumps(good) + "\n```", "t")["ops"],
