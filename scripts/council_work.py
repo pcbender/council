@@ -18,7 +18,8 @@ import council_process
 
 TASK = "change"  # every run made here holds exactly one Swarm task
 MESSAGE_CHARS = 2000
-CHAIR_ENV = ("COUNCIL_CHAIRMAN", "COUNCIL_SESSION_DIR", "COUNCIL_SESSION_KEY", "COUNCIL_CHECKPOINT_FILE")
+CHAIR_ENV = ("COUNCIL_CHAIRMAN", "COUNCIL_SESSION_DIR", "COUNCIL_SESSION_KEY", "COUNCIL_CHECKPOINT_FILE",
+             "COUNCIL_SESSION_WORK")
 
 
 class Work:
@@ -63,9 +64,11 @@ def _result_path(folder: Path, ident: str) -> Path:
     return folder / "work" / f"{ident}.result.json"
 
 
-def _council(core, checkout: Path, *args: str) -> tuple[int, str]:
+def _council(core, checkout: Path, *args: str, work_id: str | None = None) -> tuple[int, str]:
+    env = {**os.environ, "COUNCIL_SESSION_WORK": work_id} if work_id is not None else None
     done = subprocess.run([sys.executable, core.__file__, *args], cwd=checkout, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                          env=env)
     print(done.stdout, flush=True)
     return done.returncode, done.stdout.strip()[-MESSAGE_CHARS:]
 
@@ -73,11 +76,22 @@ def _council(core, checkout: Path, *args: str) -> tuple[int, str]:
 def _facts(core, run: Path, diff: Path) -> dict:
     """What the run's own records say, whatever the command's exit code was."""
     import council_swarm
+    facts: dict = {}
+    if (run / core.LEDGER_NAME).exists():
+        try:
+            ledger = core.load_ledger(run)
+            facts["ledger_chair"] = ledger["chair"]
+            facts["pending_reconcile"] = [
+                {k: o.get(k) for k in ("id", "kind", "member", "epoch", "status", "workspace")}
+                for o in core.pending_reconcile(run, ledger)
+            ]
+        except Exception:
+            pass
     task = next((t for t in council_swarm.board(core, run) if t["id"] == TASK), None)
     if task is None:
-        return {"state": None}
-    facts = {k: task.get(k) for k in ("state", "worker", "round", "fingerprint", "question", "worktree",
-                                      "independent_review")}
+        return {**facts, "state": None}
+    facts.update({k: task.get(k) for k in ("state", "worker", "round", "fingerprint", "question", "worktree",
+                                          "independent_review")})
     facts["report"] = str(run / f"{task['unit']}.md")
     if task["state"] in ("review", "approved"):
         shown = subprocess.run(["git", "-C", task["worktree"], "diff", "--cached", "--no-ext-diff", "--no-color"],
@@ -90,31 +104,51 @@ def _facts(core, run: Path, diff: Path) -> dict:
 def _step(core, session, ident: str) -> dict:
     s = session.read()
     row, checkout = s["assignments"][ident], Path(s["checkout"])
+    if row["status"] != "running":
+        raise ValueError("The session is not running this step.")
     kind, details = row["kind"], row["details"]
     run = checkout / ".council" / "runs" / row["run"]
     if kind == "dispatch":
         brief = session.brief_path(ident)
         if hashlib.sha256(brief.read_bytes()).hexdigest() != details["brief_sha256"]:
             raise ValueError("The brief changed after the chair asked for this work.")
-        if not (run / "chair.json").exists():
-            run.mkdir(parents=True, exist_ok=True)
-            code, message = _council(core, checkout, "swarm", "init", "--dir", str(run), "--chairman", row["chair"])
-            if code:
-                return {"exit": code, "message": message, "state": None}
+        if (run / core.LEDGER_NAME).exists():
+            raise ValueError(f"Run {row['run']} already exists; resume or reconcile it instead.")
+        run.mkdir(parents=True, exist_ok=True)
+        rel_session = session.folder.resolve().relative_to(checkout.resolve()).as_posix()
+        code, message = _council(core, checkout, "swarm", "init", "--dir", str(run), "--chairman", row["chair"],
+                                 "--session", rel_session, work_id=ident)
+        if code:
+            return {"exit": code, "message": message, "state": None}
     ledger = core.load_ledger(run)
-    if ledger["chair"] != row["chair"]:
-        raise ValueError(f"{ledger['chair']} still leads run {row['run']}, not {row['chair']}.")
-    owner = ["--dir", str(run), "--chairman", row["chair"], "--epoch", str(ledger["epoch"])]
+    diff_path = session.folder / "work" / f"{ident}.diff"
     if kind == "gate":
-        facts, record = _facts(core, run, session.folder / "work" / f"{ident}.diff"), run / "gate.json"
+        facts, record = _facts(core, run, diff_path), run / "gate.json"
         if not facts.get("worktree") or not Path(facts["worktree"]).is_dir():
             raise ValueError("There is no submitted change to gate yet.")
+    elif kind == "reconcile_op":
+        if not details["note"].strip():
+            raise ValueError("A reconcile note cannot be empty.")
+        target_epoch = ledger["epoch"] + (1 if ledger["chair"] != row["chair"] else 0)
+        if not any(o["id"] == details["op_id"] for o in core.pending_reconcile(run, ledger, epoch=target_epoch)):
+            raise ValueError(f"Operation {details['op_id']} does not need reconciliation.")
+    elif kind != "dispatch":
+        if not (run / f"swarm-{TASK}.json").is_file():
+            raise ValueError(f"Run {row['run']} has no Swarm task yet.")
+    if ledger["chair"] != row["chair"]:
+        ledger = core.session_enter(run, row["chair"], ident)
+    owner = ["--dir", str(run), "--chairman", row["chair"], "--epoch", str(ledger["epoch"])]
+    if kind == "gate":
         before = record.stat().st_mtime_ns if record.exists() else None
-        code, message = _council(core, checkout, "gate", *owner, "--workspace", facts["worktree"])
+        code, message = _council(core, checkout, "gate", *owner, "--workspace", facts["worktree"], work_id=ident)
         fresh = record.exists() and record.stat().st_mtime_ns != before  # a crashed gate leaves an earlier record
         gate = json.loads(record.read_text(encoding="utf-8")) if fresh else {}
-        return {**facts, "exit": code, "message": message, "gate": gate.get("decision"),
+        return {**_facts(core, run, diff_path), "exit": code, "message": message, "gate": gate.get("decision"),
                 "gate_fingerprint": gate.get("staged_fingerprint")}
+    if kind == "reconcile_op":
+        code, message = _council(core, checkout, "chair", "reconcile", *owner, f"--op={details['op_id']}",
+                                 f"--note={details['note']}", "--workers-stopped", work_id=ident)
+        return {"exit": code, "message": message, **_facts(core, run, diff_path)}
     # `--name=value` keeps text that starts with a dash from being read as a flag.
     flags = {"answer": {"answer": "text"}, "approve": {"fingerprint": "fingerprint"},
              "return": {"fingerprint": "fingerprint", "feedback": "text"}}.get(kind, {})
@@ -123,8 +157,10 @@ def _step(core, session, ident: str) -> dict:
         args = [f"--brief={brief}", f"--tier={details['tier']}"]
         if details["member"] != "any":
             args.append(f"--member={details['member']}")
-    code, message = _council(core, checkout, "swarm", kind, *owner, "--task-id", TASK, *args)
-    return {"exit": code, "message": message, **_facts(core, run, session.folder / "work" / f"{ident}.diff")}
+    elif kind == "resume":
+        args.append("--workers-stopped")
+    code, message = _council(core, checkout, "swarm", kind, *owner, "--task-id", TASK, *args, work_id=ident)
+    return {"exit": code, "message": message, **_facts(core, run, diff_path)}
 
 
 def main(folder: str, ident: str) -> int:

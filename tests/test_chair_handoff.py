@@ -1525,6 +1525,40 @@ class ChairHandoffTest(unittest.TestCase):
         self.assertTrue(council.ledger_tamper(before, view()))
         self.refused("refusing", *self.run_cmd("consult", "codex"))
 
+    def test_session_and_release_events_replay_and_detect_tampering(self):
+        self.init("--votes", "1")
+        path = self.run_dir / "chair.json"
+        base = council.load_ledger(self.run_dir)
+        bound = {**base, "session": {"id": "sess1", "folder": ".council/sessions/s1", "run": self.run_dir.name}}
+        council.save_ledger(self.run_dir, bound)
+        before_bound = {"run": council.ledger_view(path)}
+        entered = {
+            **bound, "chair": "gemini", "chairs": ["claude", "gemini"], "epoch": 2,
+            "chair_events": [{"action": "session", "from": "claude", "to": "gemini", "epoch": 1,
+                              "assignment": "a1", "session_id": "sess1", "at": "t"}],
+        }
+        council.save_ledger(self.run_dir, entered)
+        self.assertEqual(council.ledger_tamper(before_bound, {"run": council.ledger_view(path)}), [])
+        released = {
+            **entered,
+            "chair_events": [*entered["chair_events"],
+                             {"action": "release", "from": "gemini", "to": "gemini", "epoch": 2,
+                              "session_id": "sess1", "at": "t2"}],
+        }
+        released.pop("session")
+        council.save_ledger(self.run_dir, released)
+        self.assertEqual(council.ledger_tamper(before_bound, {"run": council.ledger_view(path)}), [])
+
+        # Tampering: stripping session without a release event, or binding an unbound run after init.
+        stripped = {**entered}
+        stripped.pop("session")
+        council.save_ledger(self.run_dir, stripped)
+        self.assertTrue(council.ledger_tamper(before_bound, {"run": council.ledger_view(path)}))
+        council.save_ledger(self.run_dir, base)
+        before_unbound = {"run": council.ledger_view(path)}
+        council.save_ledger(self.run_dir, bound)
+        self.assertTrue(council.ledger_tamper(before_unbound, {"run": council.ledger_view(path)}))
+
     def test_task_tolerates_journal_writes_and_flags_removed_authors(self):
         self.init("--votes", "1")
 

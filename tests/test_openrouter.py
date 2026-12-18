@@ -63,7 +63,7 @@ class IsolatedWorker(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, "ISOLATED", "")
             config = (Path(env["CODEX_HOME"]) / "config.toml").read_text()
             port = int(config.split("127.0.0.1:")[1].split("/")[0])
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             try:
                 conn.request("POST", "/api/v1/responses", json.dumps(
                     {"model": router.DEFAULT_MODEL, "stream": True}),
@@ -97,18 +97,22 @@ class IsolatedWorker(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, "ISOLATED", "")
             self.assertIn("--ephemeral", argv)
             port = int(config.split("127.0.0.1:")[1].split("/")[0])
-            def post(nonce):
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            # Omit the body on the rejected probe: do_POST returns 403 before reading it,
+            # and closing with unread bytes can RST on Windows (WinError 10053/10054).
+            def post(nonce, body=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
                 try:
-                    conn.request("POST", "/api/v1/responses", json.dumps(
-                        {"model": router.DEFAULT_MODEL, "stream": True}), {"Authorization": "Bearer " + nonce})
+                    conn.request("POST", "/api/v1/responses", body, {"Authorization": "Bearer " + nonce})
                     response = conn.getresponse()
                     response.read()
                     return response.status
                 finally:
                     conn.close()
             self.assertEqual(post("wrong-nonce"), 403)
-            self.assertEqual(post(env["COUNCIL_ROUTER_NONCE"]), 200)
+            self.assertEqual(
+                post(env["COUNCIL_ROUTER_NONCE"], json.dumps({"model": router.DEFAULT_MODEL, "stream": True})),
+                200,
+            )
             Path(argv[argv.index("-o")+1]).write_text("finished")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -118,9 +122,9 @@ class IsolatedWorker(unittest.TestCase):
             response.__iter__.return_value = [b'data: {"type":"response.completed","response":'
                 b'{"model":"deepseek/deepseek-v4-pro","usage":{"cost":0.02,"input_tokens":7,"output_tokens":2}}}\n']
             self.execute(run)
+            self.assertTrue(self.result.ok, self.result.notes)
             connection.assert_called_once_with("openrouter.ai", timeout=60)
             self.assertEqual(connection.return_value.request.call_count, 1)
-        self.assertTrue(self.result.ok, self.result.notes)
         self.assertEqual(self.result.billing["cost"], .02)
         self.assertEqual(self.result.billing["input_tokens"], 7)
 
@@ -131,7 +135,7 @@ class IsolatedWorker(unittest.TestCase):
             if argv[1] == "sandbox":
                 return subprocess.CompletedProcess(argv, 0, "ISOLATED", "")
             config = (Path(env["CODEX_HOME"]) / "config.toml").read_text()
-            conn = http.client.HTTPConnection("127.0.0.1", int(config.split("127.0.0.1:")[1].split("/")[0]), timeout=3)
+            conn = http.client.HTTPConnection("127.0.0.1", int(config.split("127.0.0.1:")[1].split("/")[0]), timeout=10)
             try:
                 conn.request("POST", "/api/v1/responses", json.dumps({"model": router.DEFAULT_MODEL, "stream": True}),
                              {"Authorization": "Bearer " + env["COUNCIL_ROUTER_NONCE"]})

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -55,7 +56,7 @@ class PolicyGateTest(unittest.TestCase):
 
     def test_session_owner_commands_ask_and_chair_or_status_allow(self):
         owner_actions = ("start", "supervise", "pause", "unpause", "cancel",
-                         "prefer", "retry", "grant", "revoke", "answer")
+                         "prefer", "retry", "grant", "revoke", "answer", "release")
         for action in owner_actions:
             for cmd in (
                 f"python scripts/council.py session {action} --dir .council/sessions/s1 --user-confirmed",
@@ -92,7 +93,7 @@ class PolicyGateTest(unittest.TestCase):
 
     def test_council_subcommand_spellings_module_options_quotes_and_stop_parsing(self):
         owner_actions = ("start", "supervise", "pause", "unpause", "cancel",
-                         "prefer", "retry", "grant", "revoke", "answer")
+                         "prefer", "retry", "grant", "revoke", "answer", "release")
         chair_actions = ("handoff", "offer", "accept", "cancel", "takeover")
         install_actions = ("install", "update", "uninstall")
 
@@ -940,6 +941,66 @@ EOF
         self.assertEqual(self.edit(str(self.repo / ".gitignore")), "ask")
         self.assertEqual(self.edit(str(self.repo / "council" / "council.config.json")), "ask")
         self.assertEqual(self.edit(str(self.repo / ".council" / "runs" / "x" / "gemini.verdict.json")), "deny")
+        session = self.repo / ".council" / "sessions" / "s1"
+        for name in ("session.json", "session.lock", "tick.lock", "supervisor.lock", "work/0a.result.json"):
+            with self.subTest(name=name):
+                self.assertEqual(self.edit(str(session / name)), "deny")
+        for name in ("work/0a.brief.md", "logs/chair.log", "notes.json"):
+            with self.subTest(name=name):
+                self.assertEqual(self.edit(str(session / name)), "allow")
+        # Windows drops trailing dots and spaces, and a junction can hide the folders: the same files either way.
+        for spelled in (session / "SESSION.JSON.", session / "session.json. ", self.repo / ".council." / "sessions" /
+                        "s1" / "session.json", self.repo / ".council" / "runs" / "x" / "chair.json."):
+            with self.subTest(spelled=str(spelled)):
+                self.assertEqual(self.edit(str(spelled)), "deny")
+        if os.name == "nt":
+            session.mkdir(parents=True, exist_ok=True)
+            alias = self.repo / "alias"
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(self.repo / ".council")], check=True,
+                           capture_output=True)
+            self.assertEqual(self.edit(str(alias / "sessions" / "s1" / "session.json")), "deny")
+
+    def test_chair_stamp_current_checks_session_binding(self):
+        run = self.repo / ".council" / "runs" / "r1"
+        run.mkdir(parents=True)
+        session_dir = self.repo / ".council" / "sessions" / "s1"
+        session_dir.mkdir(parents=True)
+        now = time.time()
+        ledger = {
+            "version": 1, "run_id": "r" * 32, "checkout": str(self.repo), "chair": "claude",
+            "chairs": ["claude"], "epoch": 1, "offer": None, "authors": [],
+            "policy": {"votes": 1, "reviewers": []}, "ops": [], "progress": {}, "candidates": [],
+            "session": {"id": "sess1", "folder": ".council/sessions/s1", "run": "r1"},
+        }
+        (run / "chair.json").write_text(json.dumps(ledger), encoding="utf-8")
+        session_data = {
+            "version": 1, "id": "sess1", "state": "RUNNING", "paused": False, "epoch": 1,
+            "transition": None, "released_runs": [],
+            "mandate": {"lease_seconds": 1800},
+            "lease": {"chair": "claude", "renewed_at": now},
+        }
+        (session_dir / "session.json").write_text(json.dumps(session_data), encoding="utf-8")
+        approved = {"run": str(run), "run_id": "r" * 32, "epoch": 1,
+                    "session_id": "sess1", "session_epoch": 1}
+        self.assertTrue(policy_gate.chair_stamp_current(approved, self.repo, self.repo))
+        for label, mutate in (
+            ("transferred", lambda s: s.update(epoch=2, lease={"chair": "gemini", "renewed_at": now})),
+            ("paused", lambda s: s.update(paused=True)),
+            ("expired", lambda s: s.update(lease={"chair": "claude", "renewed_at": now - 3600})),
+            ("cancelled", lambda s: s.update(state="CANCELLED", lease=None)),
+            ("released_in_session", lambda s: s.update(released_runs=["r1"])),
+        ):
+            with self.subTest(case=label):
+                bad = json.loads(json.dumps(session_data))
+                mutate(bad)
+                (session_dir / "session.json").write_text(json.dumps(bad), encoding="utf-8")
+                self.assertFalse(policy_gate.chair_stamp_current(approved, self.repo, self.repo))
+        # Released ledger without session binding rejects old session-stamped approved.json, accepts fresh hand stamp.
+        ledger.pop("session")
+        (run / "chair.json").write_text(json.dumps(ledger), encoding="utf-8")
+        self.assertFalse(policy_gate.chair_stamp_current(approved, self.repo, self.repo))
+        self.assertTrue(policy_gate.chair_stamp_current({"run": str(run), "run_id": "r" * 32, "epoch": 1},
+                                                        self.repo, self.repo))
 
     # Commit gate (kept from commit_gate.py)
     def test_commit_gate(self):

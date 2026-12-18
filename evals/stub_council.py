@@ -239,7 +239,7 @@ def fixture_command(args, kind, handler, argv, started, load_config, live):
         git(worktree, "--literal-pathspecs", "add", "--", relative)
         return real.RunResult(member, True, text=f"## Changed\n- {relative}\n", exit_code=0)
 
-    def canned_ollama(_, worktree, allowed, config, timeout, desired_model=None):
+    def canned_ollama(_, worktree, allowed, config, timeout, desired_model=None, **_kwargs):
         return edit_worktree("ollama", worktree)
 
     try:

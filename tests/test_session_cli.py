@@ -650,6 +650,34 @@ class SessionCliTest(unittest.TestCase):
         self.assertIn("Could not confirm stopped", err)
         self.assertIn("a (", err)
 
+    def test_release_requires_confirmation_and_ended_session(self):
+        folder = self.running("release cli")
+        self.assert_refused(
+            self.invoke("release", "--dir", folder, "r1"),
+            "`session release` needs the user's confirmation: ask them, then pass --user-confirmed.",
+        )
+        self.assert_refused(
+            self.invoke("release", "--dir", folder, "r1", "--user-confirmed"),
+            "End or cancel the session",
+        )
+        run_dir = self.repo / ".council" / "runs" / "r1"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ledger = {
+            "version": 1, "run_id": "r" * 32, "checkout": str(self.repo), "chair": "claude",
+            "chairs": ["claude"], "epoch": 1, "offer": None, "authors": [],
+            "policy": {"votes": 1, "reviewers": []}, "ops": [], "progress": {"git": {}},
+            "candidates": [], "worktrees": [],
+            "session": {"id": self.session().read()["id"], "folder": f".council/sessions/{folder.name}", "run": "r1"},
+        }
+        council.save_ledger(run_dir, ledger)
+        self.assertEqual(self.invoke("cancel", "--dir", folder, "--user-confirmed")[0], 0)
+        code, _, err = self.invoke("release", "--dir", folder, "r1", "--user-confirmed")
+        self.assertEqual(code, 0, err)
+        released = council.load_ledger(run_dir)
+        self.assertNotIn("session", released)
+        self.assertEqual(released["chair_events"][-1]["action"], "release")
+        self.assertIn("r1", self.session().read()["released_runs"])
+
 
 if __name__ == "__main__":
     unittest.main()

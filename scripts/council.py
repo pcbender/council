@@ -1725,7 +1725,8 @@ def _extract_inline_tool_calls(content: str) -> list[dict]:
 
 
 def run_ollama_task(brief_text: str, wt: Path, allowed: list[str], cfg: dict,
-                    timeout: int, desired_model: str | None = None) -> RunResult:
+                    timeout: int, desired_model: str | None = None, *,
+                    allow_test_cmd: bool = True) -> RunResult:
     base_url = cfg.get("base_url") or "http://127.0.0.1:11434"
     result = RunResult(member="ollama", ok=False)
     start = time.time()
@@ -1744,7 +1745,7 @@ def run_ollama_task(brief_text: str, wt: Path, allowed: list[str], cfg: dict,
     if fallback_note:
         result.notes.append(fallback_note)
 
-    test_cmd = parse_test_command(brief_text)
+    test_cmd = parse_test_command(brief_text) if allow_test_cmd else None
     tools = _ollama_tools(has_test_cmd=bool(test_cmd))
     max_steps = int(cfg.get("max_steps") or 25)
     test_timeout = float(cfg.get("test_timeout_seconds") or 120)
@@ -2111,54 +2112,143 @@ def _block_valid(block) -> bool:
     return block["status"] != "resolved" or (claim and claim not in {r["op"] for r in released})
 
 
+def _valid_session_folder(folder: str) -> bool:
+    """Checkout-relative POSIX path to a session folder under `.council/sessions/`."""
+    if not isinstance(folder, str) or not folder or "\\" in folder or ":" in folder or "\0" in folder:
+        return False
+    parts = folder.split("/")
+    if len(parts) != 3 or parts[:2] != [".council", "sessions"]:
+        return False
+    name = parts[2]
+    return bool(name) and name not in (".", "..") and not name.endswith((".", " "))
+
+
+def _session_binding_valid(info) -> bool:
+    if not isinstance(info, dict) or set(info) != {"id", "folder", "run"}:
+        return False
+    sid, folder, run = info.get("id"), info.get("folder"), info.get("run")
+    return (isinstance(sid, str) and bool(sid)
+            and _valid_session_folder(folder)
+            and isinstance(run, str) and bool(re.fullmatch(r"[A-Za-z0-9._-]+", run)) and run not in (".", ".."))
+
+
+def _session_identity(info) -> tuple | None:
+    return (info["id"], info["folder"], info["run"]) if _session_binding_valid(info) else None
+
+
+def _session_dir_from_ledger(ledger: dict) -> Path:
+    checkout = Path(ledger["checkout"]).resolve()
+    binding = ledger["session"]
+    if not _session_binding_valid(binding):
+        raise ChairError("Malformed session binding in chair ledger.")
+    council_dir = checkout / ".council"
+    sessions_dir = council_dir / "sessions"
+    session_dir = sessions_dir / binding["folder"].split("/")[2]
+    session_file = session_dir / "session.json"
+    for p in (council_dir, sessions_dir, session_dir, session_file):
+        if _is_link_or_reparse(p):
+            raise ChairError(f"Refusing symlink or reparse point at {p}.")
+    return session_dir
+
+
+def _read_session_file(session_dir: Path) -> dict:
+    path = session_dir / "session.json"
+    for attempt in range(40):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            break
+        except PermissionError as exc:
+            if attempt == 39:
+                raise ChairError(f"Cannot read session {path}: {exc}") from exc
+            time.sleep(0.05)
+        except OSError as exc:
+            raise ChairError(f"Cannot read session {path}: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ChairError(f"Cannot read session {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("id"), str):
+        raise ChairError(f"Session file {path} is malformed.")
+    return data
+
+
 def _offer_identity(offer: dict | None) -> tuple | None:
     return (offer["to"], offer.get("id")) if offer is not None else None
 
 
-def _replay_chair_events(chairs: list[str], epoch: int, offer: tuple | None, events: list[dict]) -> tuple | None:
-    """Replay offer identities and epoch changes, including an atomic offer and accept."""
+def _replay_chair_events(chairs: list[str], epoch: int, offer: tuple | None, events: list[dict],
+                         session_id: str | None = None) -> tuple | None:
+    """Replay offer identities, session entries, releases, and epoch changes."""
     for event in events:
         target, token = event["to"], event.get("id")
-        if (event["from"] != chairs[-1] or event["epoch"] != epoch
-                or target not in LEDGER_CHAIRS or target == chairs[-1]):
+        if event["from"] != chairs[-1] or event["epoch"] != epoch or target not in LEDGER_CHAIRS:
             return None
-        if event["action"] == "offer":
-            if offer is not None or not token:
+        action = event["action"]
+        if action == "session":
+            if (offer is not None or session_id is None or event.get("session_id") != session_id
+                    or target not in CHAIR_HOSTS or target in RETIRED_CHAIRS or target == chairs[-1]):
+                return None
+            chairs = [*chairs, target]
+            epoch += 1
+        elif action == "release":
+            if (offer is not None or session_id is None or event.get("session_id") != session_id
+                    or target != chairs[-1]):
+                return None
+            session_id = None
+        elif action == "offer":
+            if session_id is not None or offer is not None or not token or target == chairs[-1]:
                 return None
             offer = (target, token)
         else:
-            if offer != (target, token):
+            if session_id is not None or target == chairs[-1] or offer != (target, token):
                 return None
             offer = None
-            if event["action"] == "accept":
+            if action == "accept":
                 chairs = [*chairs, target]
                 epoch += 1
-    return chairs, epoch, offer
+    return chairs, epoch, offer, session_id
 
 
 def _chair_events_valid(data: dict, by_id: dict) -> bool:
     events = data.get("chair_events", [])
     if not isinstance(events, list) or not all(
-            isinstance(e, dict) and e.get("action") in ("offer", "cancel", "accept")
+            isinstance(e, dict) and e.get("action") in ("offer", "cancel", "accept", "session", "release")
             and all(isinstance(e.get(k), str) for k in ("from", "to"))
-            and (e.get("id") is None or (isinstance(e["id"], str) and re.fullmatch(r"[0-9a-f]{32}", e["id"])))
             and type(e.get("epoch")) is int
-            and (("adopted" not in e) if e["action"] != "accept" else (
-                _strings(e.get("adopted")) and len(set(e["adopted"])) == len(e["adopted"])
-                and all(i in by_id and by_id[i]["epoch"] <= e["epoch"] for i in e["adopted"])))
+            and (
+                (e["action"] == "session"
+                 and "id" not in e and "adopted" not in e
+                 and isinstance(e.get("assignment"), str) and bool(e["assignment"])
+                 and isinstance(e.get("session_id"), str) and bool(e["session_id"]))
+                or (e["action"] == "release"
+                    and "id" not in e and "adopted" not in e and e["from"] == e["to"]
+                    and isinstance(e.get("session_id"), str) and bool(e["session_id"]))
+                or (e["action"] in ("offer", "cancel", "accept")
+                    and (e.get("id") is None or (isinstance(e["id"], str) and re.fullmatch(r"[0-9a-f]{32}", e["id"])))
+                    and (("adopted" not in e) if e["action"] != "accept" else (
+                        _strings(e.get("adopted")) and len(set(e["adopted"])) == len(e["adopted"])
+                        and all(i in by_id and by_id[i]["epoch"] <= e["epoch"] for i in e["adopted"]))))
+            )
             for e in events):
+        return False
+    session_info = data.get("session")
+    current_sid = session_info["id"] if isinstance(session_info, dict) and isinstance(session_info.get("id"), str) else None
+    releases = [e for e in events if e["action"] == "release"]
+    if len(releases) > 1 or (releases and current_sid is not None):
         return False
     if not events:
         return True  # old ledgers have no transfer journal
-    transfers = sum(e["action"] == "accept" for e in events)
+    transfers = sum(e["action"] in ("accept", "session") for e in events)
     chairs, epoch = data["chairs"], data["epoch"]
     if len(chairs) <= transfers or epoch <= transfers:
         return False
     first = events[0]
     # The first journaled action may close a pending offer created by an older Council.
-    legacy_offer = (first["to"], None) if first["action"] != "offer" and first.get("id") is None else None
-    return _replay_chair_events(chairs[:len(chairs) - transfers], epoch - transfers, legacy_offer, events) == (
-        chairs, epoch, _offer_identity(data["offer"]))
+    legacy_offer = (first["to"], None) if first["action"] in ("cancel", "accept") and first.get("id") is None else None
+    initial_sid = releases[0]["session_id"] if releases else current_sid
+    return _replay_chair_events(
+        chairs[:len(chairs) - transfers], epoch - transfers, legacy_offer, events, initial_sid
+    ) == (chairs, epoch, _offer_identity(data["offer"]), current_sid)
 
 
 def ledger_valid(data) -> bool:
@@ -2204,6 +2294,7 @@ def ledger_valid(data) -> bool:
             isinstance(offer, dict) and isinstance(offer.get("to"), str)
             and ("id" not in offer or (isinstance(offer["id"], str) and re.fullmatch(r"[0-9a-f]{32}", offer["id"])))
             and isinstance(offer.get("git", {}), dict) and _strings(offer.get("drift", []))))
+        and ("session" not in data or (_session_binding_valid(data["session"]) and offer is None))
         and _chair_events_valid(data, by_id)
         and isinstance(progress, dict) and isinstance(progress.get("git", {}), dict)
         and isinstance(rows, list) and all(
@@ -2220,6 +2311,8 @@ def load_ledger(run_dir: Path) -> dict:
         raise ChairError(f"Chair ledger {path} is malformed; refusing to continue.")
     if len(run_dir.parents) < 3 or not _same_path(data["checkout"], run_dir.parents[2]):
         raise ChairError(f"Chair ledger {path} belongs to checkout {data['checkout']}, not this one.")
+    if (binding := data.get("session")) and binding["run"] != run_dir.name:
+        raise ChairError(f"Chair ledger {path} is bound to run {binding['run']}, not {run_dir.name}.")
     return data
 
 
@@ -2248,6 +2341,7 @@ def ledger_view(path: Path) -> dict | str:
     return {
         "owner": [data["run_id"], data["checkout"], data["chair"], data["chairs"], data["epoch"],
                   data["policy"]["votes"], data["policy"].get("chair_review", False)],
+        "session": _session_identity(data.get("session")),
         "offer": _offer_identity(data["offer"]), "chair_events": data.get("chair_events", []),
         "authors": set(data["authors"]), "reviewers": set(data["policy"]["reviewers"]),
         "worktrees": set(data.get("worktrees", [])),
@@ -2289,11 +2383,15 @@ def _owner_rewritten(before: dict, after: dict) -> bool:
     _, _, chair, chairs, epoch, *_ = new
     if old[:2] != new[:2] or old[5:] != new[5:] or chair != chairs[-1]:
         return True
+    if after["session"] is not None and before["session"] != after["session"]:
+        return True
     events, later = before["chair_events"], after["chair_events"]
     if later[:len(events)] != events:
         return True
-    return _replay_chair_events(old[3], old[4], before["offer"], later[len(events):]) != (
-        chairs, epoch, after["offer"])
+    before_sid = before["session"][0] if before["session"] else None
+    after_sid = after["session"][0] if after["session"] else None
+    return _replay_chair_events(old[3], old[4], before["offer"], later[len(events):], before_sid) != (
+        chairs, epoch, after["offer"], after_sid)
 
 
 def ledger_tamper(before: dict, after: dict) -> list[str]:
@@ -2346,7 +2444,78 @@ def ledger_txn(run_dir: Path):
         yield load_ledger(run_dir)
 
 
-def authorize(ledger: dict, args, *, offer_ok: bool = False) -> None:
+SESSION_FINAL_STATES = ("COMPLETED", "CANCELLED")
+SESSION_ALLOWED_OPS = {
+    "dispatch": {"init", "dispatch", "task", "review", "reconcile", "enter"},
+    "answer": {"answer", "task", "review", "reconcile", "enter"},
+    "resume": {"resume", "task", "review", "reconcile", "enter"},
+    "return": {"return", "task", "review", "reconcile", "enter"},
+    "review": {"review", "enter"},
+    "approve": {"approve", "enter"},
+    "gate": {"gate", "enter"},
+    "reconcile_op": {"reconcile", "enter"},
+}
+
+
+def session_lease_valid(s: dict, chair: str, epoch: int, now: float, *,
+                        during_succession: bool = False) -> str | None:
+    """Pure read-only lease check shared with Session._authorize. Never renews the lease."""
+    lease = s.get("lease")
+    if s.get("state") in SESSION_FINAL_STATES or not isinstance(lease, dict) or (
+            lease.get("chair"), s.get("epoch")) != (chair, epoch):
+        return f"{chair} at epoch {epoch} does not hold the chair; stop working on this session."
+    try:
+        expired = bool((s.get("transition") or {}).get("lost")) or (
+            now - lease["renewed_at"] >= s["mandate"]["lease_seconds"])
+    except (KeyError, TypeError):
+        expired = True
+    if expired:
+        return f"{chair}'s lease has ended; stop working on this session."
+    if not during_succession and (s.get("state") != "RUNNING" or s.get("paused")):
+        return "No new work starts while the session is paused or changing chairs."
+    return None
+
+
+def check_session_authority(s: dict, *, session_id: str | None, run_name: str, chair: str,
+                            ident: str, op_kind: str, now: float | None = None) -> dict:
+    if session_id is not None and s.get("id") != session_id:
+        raise ChairError(f"Run {run_name} belongs to session {session_id}, not {s.get('id')}.")
+    if run_name in (s.get("released_runs") or ()):
+        raise ChairError(f"Run {run_name} was released from session {s.get('id')}.")
+    row = (s.get("assignments") or {}).get(ident)
+    if not isinstance(row, dict) or row.get("status") != "running":
+        raise ChairError(f"Session assignment {ident} is not running.")
+    if row.get("run") != run_name:
+        raise ChairError(f"Session assignment {ident} belongs to run {row.get('run')}, not {run_name}.")
+    if row.get("chair") != chair:
+        raise ChairError(f"Session assignment {ident} belongs to {row.get('chair')}, not {chair}.")
+    if op_kind not in SESSION_ALLOWED_OPS.get(row.get("kind"), ()):
+        raise ChairError(f"Session assignment {ident} ({row.get('kind')}) cannot authorize {op_kind}.")
+    if reason := session_lease_valid(s, chair, row.get("epoch"), time.time() if now is None else now):
+        raise ChairError(reason)
+    return s
+
+
+@contextlib.contextmanager
+def session_ledger_txn(run_dir: Path):
+    """Acquire `session.lock` (when bound) before `chair.lock` so lock order never inverts."""
+    peek = load_ledger(run_dir)
+    if binding := peek.get("session"):
+        session_dir = _session_dir_from_ledger(peek)
+        with _file_lock(session_dir / "session.lock", timeout=60, required=True):
+            with ledger_txn(run_dir) as ledger:
+                if ledger.get("session") not in (binding, None):
+                    raise ChairError(f"Run {run_dir.name} changed session binding concurrently.")
+                yield ledger
+    else:
+        with ledger_txn(run_dir) as ledger:
+            if ledger.get("session") is not None:
+                raise ChairError(f"Run {run_dir.name} gained a session binding concurrently; retry.")
+            yield ledger
+
+
+def authorize(ledger: dict, args, *, offer_ok: bool = False, op_kind: str | None = None,
+              check_session: bool = True) -> dict | None:
     try:
         name = getattr(args, "chairman", None)
         # A former Pi chair can only relinquish an old run from a neutral terminal.
@@ -2365,6 +2534,82 @@ def authorize(ledger: dict, args, *, offer_ok: bool = False) -> None:
     if ledger["offer"] and not offer_ok:
         raise ChairError(f"A transfer to {ledger['offer'].get('to')} is pending; no new work starts until "
                          "it is accepted or cancelled.")
+    work_id = os.environ.get("COUNCIL_SESSION_WORK", "").strip()
+    binding = ledger.get("session")
+    if binding is None:
+        if work_id:
+            raise ChairError("Session work cannot act on an unbound or released run.")
+        return None
+    if not check_session:
+        return None
+    if not work_id:
+        raise ChairError(f"Run {binding['run']} belongs to session {binding['id']}; release it first.")
+    kind = op_kind if op_kind is not None else (
+        getattr(args, "action", None) if getattr(args, "cmd", None) in ("chair", "swarm")
+        else getattr(args, "cmd", None))
+    s = _read_session_file(_session_dir_from_ledger(ledger))
+    return check_session_authority(s, session_id=binding["id"], run_name=binding["run"],
+                                   chair=chair, ident=work_id, op_kind=kind or "")
+
+
+def session_enter(run_dir: Path, chair: str, ident: str, config: dict | None = None) -> dict:
+    """Enter a session-owned run as `chair` in one atomic ledger save (lazy succession)."""
+    with session_ledger_txn(run_dir) as ledger:
+        binding = ledger.get("session")
+        if binding is None:
+            raise ChairError(f"Run {run_dir.name} is not bound to a session.")
+        s = _read_session_file(_session_dir_from_ledger(ledger))
+        check_session_authority(s, session_id=binding["id"], run_name=binding["run"],
+                                chair=chair, ident=ident, op_kind="enter")
+        if ledger["chair"] == chair:
+            return ledger
+        if chair not in CHAIR_HOSTS or chair in RETIRED_CHAIRS:
+            raise ChairError(f"{chair} cannot chair a run.")
+        running = [o for o in ledger["ops"] if o["status"] == "running"]
+        if live := [o["id"] for o in running if op_live(run_dir, o)]:
+            raise ChairError(f"Run {run_dir.name} has live operation(s): {', '.join(live)}.")
+        if chair in ledger["policy"]["reviewers"]:
+            raise ChairError(f"{chair} is a required reviewer of this run and cannot chair it.")
+        cfg = config if config is not None else load_config()
+        remaining = _enabled_reviewers(cfg, {*ledger["chairs"], chair, *ledger["authors"]})
+        if len(remaining) < ledger["policy"]["votes"]:
+            raise ChairError(f"Entering {chair} would leave only {len(remaining)} eligible reviewer(s) "
+                             f"for {ledger['policy']['votes']} required vote(s).")
+        for op in running:
+            op["status"] = "interrupted"
+        ledger.setdefault("chair_events", []).append({
+            "action": "session", "from": ledger["chair"], "to": chair, "epoch": ledger["epoch"],
+            "assignment": ident, "session_id": binding["id"], "at": _timestamp(),
+        })
+        ledger.update(chair=chair, chairs=[*ledger["chairs"], chair], epoch=ledger["epoch"] + 1,
+                      offer=None, candidates=[])
+        checkpoint(run_dir, ledger)
+        save_ledger(run_dir, ledger)
+        return ledger
+
+
+def release_session_run(run_dir: Path, session_id: str) -> bool:
+    """Remove session binding from `run_dir` under `chair.lock` (caller holds `session.lock`)."""
+    with ledger_txn(run_dir) as ledger:
+        binding = ledger.get("session")
+        if binding is None:
+            released = any(e.get("action") == "release" and e.get("session_id") == session_id
+                           for e in ledger.get("chair_events", []))
+            if released:
+                return False
+            raise ChairError(f"Run {run_dir.name} is not bound to session {session_id}.")
+        if binding["id"] != session_id:
+            raise ChairError(f"Run {run_dir.name} belongs to session {binding['id']}, not {session_id}.")
+        if live := [o["id"] for o in ledger["ops"] if o["status"] == "running" and op_live(run_dir, o)]:
+            raise ChairError(f"Run {run_dir.name} has live operation(s): {', '.join(live)}.")
+        ledger.setdefault("chair_events", []).append({
+            "action": "release", "from": ledger["chair"], "to": ledger["chair"],
+            "epoch": ledger["epoch"], "session_id": session_id, "at": _timestamp(),
+        })
+        ledger.pop("session", None)
+        checkpoint(run_dir, ledger)
+        save_ledger(run_dir, ledger)
+        return True
 
 
 def git_state(path: Path) -> dict | str:
@@ -2605,8 +2850,8 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
           "brief_sha": brief_sha, "status": "running", "started_at": _timestamp(), **details}
     try:
         with _file_lock(lock, required=True):
-            with ledger_txn(run_dir) as ledger:
-                authorize(ledger, args)
+            with session_ledger_txn(run_dir) as ledger:
+                authorize(ledger, args, op_kind=kind)
                 backlog = Path(details["backlog"]) if "backlog" in details else None
                 guard_adopted(ledger, kind, workspace, brief, backlog)
                 live = [o for o in ledger["ops"] if o["status"] == "running" and op_live(run_dir, o)]
@@ -3037,9 +3282,10 @@ def _next_commands(run_dir: Path, ledger: dict, candidates: list[dict]) -> list[
     out = [_reconcile_command(run_dir, ledger, op) for op in pending.values()]
     out += [chair_command(run_dir, "resume", f"{owner} --block {b['id']}")
             for b in ledger.get("blocks", []) if _needs_resume(run_dir, ledger, b)]
-    ready =next((c["name"] for c in candidates if c["eligible"] and c["name"] != ledger["chair"]), None)
-    if ready:
-        out.append(chair_command(run_dir, "offer", f"{owner} --to {ready} --user-confirmed"))
+    if not ledger.get("session"):
+        ready = next((c["name"] for c in candidates if c["eligible"] and c["name"] != ledger["chair"]), None)
+        if ready:
+            out.append(chair_command(run_dir, "offer", f"{owner} --to {ready} --user-confirmed"))
     return out
 
 
@@ -3144,7 +3390,7 @@ def _chair_resume(run_dir: Path, args, config) -> int:
         raise ChairError("--supersede takes a note and does not combine with --acknowledge.")
 
     def find(ledger: dict) -> dict:
-        authorize(ledger, args)
+        authorize(ledger, args, op_kind="resume")
         block = next((b for b in ledger.get("blocks", []) if b["id"] == args.block), None)
         if block is None:
             raise ChairError(f"No blocked step {args.block}; see `chair status`.")
@@ -3162,7 +3408,7 @@ def _chair_resume(run_dir: Path, args, config) -> int:
         return block
 
     if args.supersede is not None:
-        with ledger_txn(run_dir) as ledger:
+        with session_ledger_txn(run_dir) as ledger:
             block = find(ledger)
             block.update(status="superseded", superseded={"epoch": ledger["epoch"], "chair": ledger["chair"],
                                                           "at": _timestamp(), "note": args.supersede.strip()})
@@ -3175,7 +3421,7 @@ def _chair_resume(run_dir: Path, args, config) -> int:
     state_path = _state_file()
     # Both locks (ledger, then auth state, the order used everywhere) are held from the decision
     # through the clearance, so no expiry recorded meanwhile is overwritten or missed.
-    with ledger_txn(run_dir) as ledger, _file_lock(state_path.with_suffix(".lock"), required=True):
+    with session_ledger_txn(run_dir) as ledger, _file_lock(state_path.with_suffix(".lock"), required=True):
         block = find(ledger)  # under the lock: a concurrent resume or claim wins once
         if block_identity(block) != block_identity(probed):
             raise ChairError(f"Blocked step {block['id']} changed while its logins were checked; run resume again.")
@@ -3263,7 +3509,7 @@ def _accept_chair(run_dir: Path, ledger: dict, args, target: str, rows: dict[str
 # Session markers a parent CLI leaves in its children. Inherited, they make the successor look like
 # the outgoing chair to detect_chairman (and to the CLI itself). Codex also injects Git overrides.
 SESSION_ENV_PREFIXES = ("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PID", "CODEX_", "ANTIGRAVITY_", "GIT_CONFIG_")
-SESSION_ENV_KEYS = {"COUNCIL_CHAIRMAN", "CLAUDE_EFFORT", "NO_COLOR", "TERM", "CI",
+SESSION_ENV_KEYS = {"COUNCIL_CHAIRMAN", "COUNCIL_SESSION_WORK", "CLAUDE_EFFORT", "NO_COLOR", "TERM", "CI",
                     "GIT_EDITOR", "GIT_PAGER", "PAGER", "GIT_TERMINAL_PROMPT", "GIT_DIR", "GIT_WORK_TREE",
                     "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE",
                     "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
@@ -3413,6 +3659,8 @@ def _cmd_handoff(args, config) -> int:
         run_dir, epoch = Path(args.dir).resolve(), args.epoch
         if not re.fullmatch(r"[A-Za-z0-9._-]+", run_dir.name):
             raise ChairError(f"Run folder name {run_dir.name!r} cannot be passed safely on a command line.")
+        if binding := load_ledger(run_dir).get("session"):
+            raise ChairError(f"Run {run_dir.name} belongs to session {binding['id']}; release it first.")
         _refuse_parallel_handoff(Path(load_ledger(run_dir)["checkout"]), run_dir)
     else:
         checkout = repo_root(Path.cwd())
@@ -3516,6 +3764,24 @@ def _cmd_chair(args, config) -> int:
         max_votes = len(peers) + int(chair_review)
         if not 1 <= votes <= max_votes or not set(reviewers) <= set(peers):
             raise ChairError(f"--votes must be 1..{max_votes} and --reviewers drawn from {peers}.")
+        session_arg = getattr(args, "session", None)
+        work_id = os.environ.get("COUNCIL_SESSION_WORK", "").strip()
+        if session_arg and not _valid_session_folder(session_arg):
+            raise ChairError(f"Invalid session folder {session_arg!r}; expected .council/sessions/<name>.")
+        if session_arg and not work_id:
+            raise ChairError("--session requires COUNCIL_SESSION_WORK.")
+        if not session_arg and work_id:
+            raise ChairError("Session work must bind its run with --session.")
+        session_dir = None
+        if session_arg:
+            checkout = run_dir.parents[2].resolve()
+            council_dir = checkout / ".council"
+            sessions_dir = council_dir / "sessions"
+            session_dir = sessions_dir / session_arg.split("/")[2]
+            session_file = session_dir / "session.json"
+            for p in (council_dir, sessions_dir, session_dir, session_file):
+                if _is_link_or_reparse(p):
+                    raise ChairError(f"Refusing symlink or reparse point at {p}.")
         adopted = []  # worktrees of tasks that ran before opt-in, matched exactly to this run's records
         for record in sorted(run_dir.glob("*.task.json")):
             unit = record.name.removesuffix(".task.json")
@@ -3525,7 +3791,13 @@ def _cmd_chair(args, config) -> int:
                     adopted.append(str(expected))
             except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 continue
-        with _file_lock(run_dir / LEDGER_LOCK, required=True):
+        lock_ctx = (_file_lock(session_dir / "session.lock", timeout=60, required=True)
+                    if session_dir is not None else contextlib.nullcontext())
+        with lock_ctx, _file_lock(run_dir / LEDGER_LOCK, required=True):
+            if session_dir is not None:
+                s = _read_session_file(session_dir)
+                check_session_authority(s, session_id=None, run_name=run_dir.name, chair=chair,
+                                        ident=work_id, op_kind="init")
             if (run_dir / LEDGER_NAME).exists():
                 raise ChairError("This run already has a chair ledger.")
             ledger = {"version": 1, "run_id": uuid.uuid4().hex, "checkout": str(run_dir.parents[2]),
@@ -3535,7 +3807,10 @@ def _cmd_chair(args, config) -> int:
                                  **({"chair_review": True} if chair_review else {})},
                       "ops": [], "progress": {},
                       "candidates": [], "worktrees": adopted}
-            ledger["candidates"] = successor_candidates(ledger, config)
+            if session_dir is not None:
+                ledger["session"] = {"id": s["id"], "folder": session_arg, "run": run_dir.name}
+            else:
+                ledger["candidates"] = successor_candidates(ledger, config)
             checkpoint(run_dir, ledger, args.phase, args.next_action)
             save_ledger(run_dir, ledger)
         print(f"ledger created: chair={chair} epoch=1 votes={votes}"
@@ -3562,6 +3837,7 @@ def _cmd_chair(args, config) -> int:
                  and ("backlog" not in o or _matches_input(o["backlog"], o["backlog_sha"]))]
         report = {
             **{k: ledger[k] for k in ("run_id", "checkout", "chair", "chairs", "epoch", "authors", "policy")},
+            "session": ledger.get("session"),
             "offer": ledger["offer"] and {k: ledger["offer"].get(k) for k in ("id", "to", "created_at", "drift")},
             "progress": {k: v for k, v in ledger["progress"].items() if k != "git"},
             "drift": git_drift(ledger["progress"].get("git") or {},
@@ -3588,6 +3864,8 @@ def _cmd_chair(args, config) -> int:
             return 0
         print(f"chair {ledger['chair']} epoch {ledger['epoch']} | history {ledger['chairs']} | authors "
               f"{ledger['authors']} | votes {ledger['policy']['votes']}")
+        if binding := ledger.get("session"):
+            print(f"session {binding['id']} ({binding['folder']})")
         print(f"phase {report['progress'].get('phase')}: {report['progress'].get('next_action')}")
         if ledger["offer"]:
             offer = ledger["offer"]
@@ -3617,8 +3895,11 @@ def _cmd_chair(args, config) -> int:
             print(f"next: {command}")
         return 0
 
-    if action in ("offer", "cancel", "accept", "takeover") and not args.user_confirmed:
-        raise ChairError(f"`chair {action}` needs the user's confirmation: ask them, then pass --user-confirmed.")
+    if action in ("offer", "cancel", "accept", "takeover"):
+        if binding := load_ledger(run_dir).get("session"):
+            raise ChairError(f"Run {run_dir.name} belongs to session {binding['id']}; release it first.")
+        if not args.user_confirmed:
+            raise ChairError(f"`chair {action}` needs the user's confirmation: ask them, then pass --user-confirmed.")
     if action in ("offer", "accept", "takeover"):
         # Probes CLIs outside the lock; ownership and ranking use the record read inside it.
         rows = probe_members(config)
@@ -3627,7 +3908,9 @@ def _cmd_chair(args, config) -> int:
             raise ChairError(f"{requested} is not an eligible successor: retired chair.")
         target = resolve_chairman(requested)
 
-    with ledger_txn(run_dir) as ledger:
+    with session_ledger_txn(run_dir) as ledger:
+        if action in ("offer", "cancel", "accept", "takeover") and (binding := ledger.get("session")):
+            raise ChairError(f"Run {run_dir.name} belongs to session {binding['id']}; release it first.")
         if action == "accept":
             offer = ledger["offer"]
             if args.epoch != ledger["epoch"] or not offer or offer["to"] != target:
@@ -3636,7 +3919,7 @@ def _cmd_chair(args, config) -> int:
                 raise ChairError(f"No matching offer ID for {target} at epoch {args.epoch}; "
                                  "use the accept command from `chair status`.")
         else:
-            authorize(ledger, args, offer_ok=action == "cancel")
+            authorize(ledger, args, offer_ok=action == "cancel", op_kind=action)
         if action in ("offer", "accept", "takeover"):
             candidates = rank_candidates(ledger, rows)
             row = next((c for c in candidates if c["name"] == target), None)
@@ -3711,6 +3994,7 @@ def add_chair_commands(sub) -> None:
     p.add_argument("--chair-review", action="store_true",
                    help="let the chair's own model review from a separate headless session and count toward "
                         "--votes only, while it has authored nothing in this run; ends at a chair transfer")
+    p.add_argument("--session", help="bind this run to a session folder (.council/sessions/<id>)")
     p = command("status", "show owner, progress, drift, ranked successors and next commands", owner=False,
                 aliases=["candidates"])
     p.add_argument("--json", action="store_true")
@@ -4304,7 +4588,7 @@ def _cmd_run(args, config, kind: str, events, scope):
     if getattr(args, "block", None) and not ledger:
         raise ChairError("--block resumes a blocked step of a chair-ledgered run; this run has no ledger.")
     if ledger:
-        authorize(ledger, args)
+        authorize(ledger, args, op_kind=kind)
         guard_adopted(ledger, kind, workspace, brief, backlog)
         pinned = pin_workspace(ledger, workspace)
     try:
@@ -4525,19 +4809,22 @@ def cmd_gate(args, config):
         return 2
     try:
         ledger_dir = run_ledger(out_dir, args, main_checkout(repo) or repo)
-        with ledger_txn(ledger_dir) if ledger_dir else contextlib.nullcontext() as ledger:
+        if not ledger_dir and os.environ.get("COUNCIL_SESSION_WORK", "").strip():
+            raise ChairError("Session work cannot act on an unledgered run.")
+        with (session_ledger_txn(ledger_dir) if ledger_dir else contextlib.nullcontext()) as ledger:
+            session_state = None
             if ledger:
-                authorize(ledger, args)
+                session_state = authorize(ledger, args, op_kind="gate")
                 guard_adopted(ledger, "gate")
                 pin_workspace(ledger, repo)
-            return _gate(args, config, out_dir, ws_arg, repo, chairman, ledger)
+            return _gate(args, config, out_dir, ws_arg, repo, chairman, ledger, session_state)
     except ChairError as exc:
         print(exc, file=sys.stderr)
         return 2
 
 
 def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman: str | None,
-          ledger: dict | None) -> int:
+          ledger: dict | None, session_state: dict | None = None) -> int:
     raw_author = getattr(args, "author", None)
     authors = ({a.strip() for a in raw_author.split(",") if a.strip()} if raw_author else
                (_infer_task_authors(out_dir, ws_arg) if chairman is not None else set()))
@@ -4677,6 +4964,8 @@ def _gate(args, config, out_dir: Path, ws_arg: Path | None, repo: Path, chairman
     owner = {}
     if ledger:
         owner = {"run": str(out_dir), "run_id": ledger["run_id"], "epoch": ledger["epoch"]}
+        if session_state is not None:
+            owner.update(session_id=session_state["id"], session_epoch=session_state["epoch"])
         if chair_ok and not chair_refusal and chair_ok in by_member:
             # The commit hook re-checks that this chair still authored nothing in the run.
             owner["chair_review"] = chair_ok
@@ -5009,7 +5298,7 @@ def _cmd_task(args, config, events, scope):
     options = dispatch_options(args, "task", repo)
     if ledger_dir:
         admission = load_ledger(ledger_dir)
-        authorize(admission, args)
+        authorize(admission, args, op_kind="task")
         guard_adopted(admission, "task", wt, brief)
         if args.member in admission["policy"]["reviewers"]:
             # It would become an author, and the run's fixed reviewer requirement could never be met.
@@ -5053,7 +5342,7 @@ def _cmd_task(args, config, events, scope):
         probe_reviewers = not getattr(args, "swarm", False) and args.member != "openrouter"
         if ledger_dir and probe_reviewers:
             ledger = load_ledger(ledger_dir)
-            authorize(ledger, args)
+            authorize(ledger, args, op_kind="task")
             reviewers = _enabled_reviewers(config, {args.member, *barred_reviewers(ledger)})
             required = ledger["policy"]["reviewers"]
             votes = ledger["policy"]["votes"]
@@ -5127,7 +5416,8 @@ def _cmd_task(args, config, events, scope):
     with worker_temp(wt) as temp_state:
         if not provider_task:
             check_resumed_launch()
-            result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model)
+            kwargs = {"allow_test_cmd": False} if (ledger_dir and admission.get("session")) else {}
+            result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model, **kwargs)
         else:
             prompt = (f"You are a council member doing a task. Your role: {cfg.get('role', '')}\n\n"
                       + brief_text + "\n" + WRITE_INSTRUCTIONS.format(
@@ -5434,8 +5724,8 @@ def _cmd_cleanup(args, config, scope):
     ledger_dir, ledger = run_ledger(run_dir, args, repo), None
     if ledger_dir:
         # Held for the whole cleanup, so no transfer or dispatch can interleave.
-        ledger = scope.enter_context(ledger_txn(ledger_dir))
-        authorize(ledger, args)
+        ledger = scope.enter_context(session_ledger_txn(ledger_dir))
+        authorize(ledger, args, op_kind="cleanup")
         guard_adopted(ledger, "cleanup")
         # Journaled units are known even when no task record was ever published.
         for old in ledger["ops"]:

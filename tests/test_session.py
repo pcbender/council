@@ -349,12 +349,48 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(SessionError):
             self.session.prefer("stranger")
 
-    def test_needed_reviewer_is_the_last_choice(self):
-        self.running_chair("a")
+    def with_run(self, chairs=("a",), authors=(), *, run_name="r1", task="t1"):
+        """An open task whose run ledger is a stand-in: these chairs cannot chair a real run."""
+        if task not in self.session.read()["tasks"]:
+            self.session.add_task("a", 1, task, f"task {task}")
+        ledger = {
+            "version": 1, "run_id": "rid", "checkout": str(self.repo), "chair": chairs[-1],
+            "epoch": len(chairs), "chairs": list(chairs), "authors": list(authors), "offer": None,
+            "policy": {"votes": 1, "reviewers": []}, "chair_events": [], "ops": [], "progress": {"git": {}},
+            "candidates": [], "worktrees": [],
+            "session": {"id": self.session.read()["id"], "folder": f".council/sessions/{self.session.folder.name}",
+                        "run": run_name},
+        }
         with self.session._txn() as s:
-            s["reviewers"] = ["b"]
+            s["tasks"][task]["run"] = run_name
+        folder = self.repo / ".council" / "runs" / run_name
+        folder.mkdir(parents=True, exist_ok=True)
+        council.save_ledger(folder, ledger)
+        return ledger
+
+    def test_selection_spares_a_member_a_change_still_needs_as_its_reviewer(self):
+        self.running_chair("a")
+        self.with_run(chairs=("a",), authors=("b",))
+        self.world.pools["b"]["used"], self.world.pools["c"]["used"] = 50, 5
         self.exhaust("a")
-        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+        ledger = {"chairs": ["a"], "authors": ["b"], "policy": {"votes": 1}}
+        with mock.patch.object(council, "load_ledger", return_value=ledger):
+            s = self.next_chair()
+        self.assertEqual((s["reviewers"], s["lease"]["chair"]), (["c"], "b"))  # c would be chosen otherwise
+
+    def test_a_reviewer_that_is_the_last_one_left_comes_before_one_of_several(self):
+        self.running_chair("a")
+        self.with_run(chairs=("a",), authors=("b",), run_name="r1", task="t1")
+        self.with_run(chairs=("a",), authors=(), run_name="r2", task="t2")
+        ledgers = {"r1": {"chairs": ["a"], "authors": ["b"]}, "r2": {"chairs": ["a"], "authors": []}}
+        with mock.patch.object(council, "load_ledger",
+                               lambda folder: {**ledgers[folder.name], "policy": {"votes": 1}}):
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), ["c"])
+            with self.session._txn() as s:
+                s["released_runs"] = ["r1"]
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), ["b", "c"])
+            ledgers["r2"]["authors"] = ["b"]
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), ["c"])
 
     # -- resources -----------------------------------------------------------------
     def test_members_on_one_pool_are_exhausted_together(self):
@@ -436,9 +472,26 @@ class SessionTest(unittest.TestCase):
     def row(self, ident):
         return self.session.read()["assignments"][ident]
 
+    def created(self, ident):
+        """What `swarm init` leaves for a dispatch: these tests never run the real command."""
+        row = self.row(ident)
+        folder = self.repo / ".council" / "runs" / row["run"]
+        folder.mkdir(parents=True, exist_ok=True)
+        ledger = {
+            "version": 1, "run_id": "rid", "checkout": str(self.repo), "chair": row["chair"],
+            "epoch": 1, "chairs": [row["chair"]], "authors": [], "offer": None,
+            "policy": {"votes": 1, "reviewers": []}, "chair_events": [], "ops": [], "progress": {"git": {}},
+            "candidates": [], "worktrees": [],
+            "session": {"id": self.session.read()["id"], "folder": f".council/sessions/{self.session.folder.name}",
+                        "run": row["run"]},
+        }
+        council.save_ledger(folder, ledger)
+
     def test_uncommitted_work_and_assignments_survive_succession(self):
         chair, epoch = self.running_chair("a")
-        one, two, done = (self.ask_work(chair, epoch, t) for t in ("t1", "t2", "t3"))
+        for idx, t in enumerate(("t1", "t2", "t3"), 1):
+            self.with_run(chairs=("a",), run_name=f"r{idx}", task=t)
+        one, two, done = (self.session.request_work(chair, epoch, t, "review") for t in ("t1", "t2", "t3"))
         self.step()
         (self.repo / "a.txt").write_text("uncommitted\n")
         self.exhaust("a")
@@ -456,10 +509,10 @@ class SessionTest(unittest.TestCase):
         self.step()
         self.assertEqual(self.row(one)["result"], {"state": "review"})
         with self.assertRaisesRegex(SessionError, "reconcile"):
-            self.ask_work("b", s["epoch"], "t2")  # never replayed over unknown writes
+            self.session.request_work("b", s["epoch"], "t2", "review")
         self.session.reconcile("b", s["epoch"], two, "worktree was empty")
-        again = self.ask_work("b", s["epoch"], "t2")
-        self.assertNotEqual(self.row(again)["run"], self.row(two)["run"])
+        again = self.session.request_work("b", s["epoch"], "t2", "review")
+        self.assertEqual(self.row(again)["run"], self.row(two)["run"])
         self.assertEqual(self.work.starts, [one, two, done])
 
     def test_work_starts_after_its_key_is_recorded_and_the_next_step_continues_its_run(self):
@@ -473,6 +526,7 @@ class SessionTest(unittest.TestCase):
             self.session.request_work(chair, epoch, "t1", "review")
         self.work.finish(self.session, first, state="review", fingerprint="f1")
         self.step()
+        self.created(first)
         second = self.session.request_work(chair, epoch, "t1", "approve", fingerprint="f1")
         self.assertEqual((self.row(first)["status"], self.row(second)["run"]), ("closed", self.row(first)["run"]))
 
@@ -484,6 +538,7 @@ class SessionTest(unittest.TestCase):
         self.step()
         self.assertEqual((self.row(ident)["status"], self.row(ident)["key"] in self.world.running), ("reported", False))
         self.assertNotIn("leftover", self.row(ident)["result"])
+        self.created(ident)
         ident = self.session.request_work(chair, epoch, "t1", "review")
         self.step()
         self.work.results[ident], self.work.unstoppable = {"state": "review"}, True
@@ -492,7 +547,10 @@ class SessionTest(unittest.TestCase):
 
     def test_the_owner_may_pause_or_cancel_while_work_is_handled(self):
         chair, epoch = self.running_chair("a")
-        first, second = self.ask_work(chair, epoch, "t1"), self.ask_work(chair, epoch, "t2")
+        self.with_run(chairs=("a",), run_name="r1", task="t1")
+        self.with_run(chairs=("a",), run_name="r2", task="t2")
+        first = self.session.request_work(chair, epoch, "t1", "review")
+        second = self.session.request_work(chair, epoch, "t2", "review")
         self.exhaust("a")
         self.work.hook = lambda when: self.session.pause() if when == "after" else None
         self.assertEqual(self.session.tick(self.agents), "RUNNING")  # the quota is gone, but nothing moves
@@ -563,6 +621,138 @@ class SessionTest(unittest.TestCase):
                 self.step()
                 self.assertEqual((self.row(ident)["status"], self.row(ident)["launched"]), ("running", True))
                 self.assertEqual(self.work.starts.count(ident), 1)
+                self.work.finish(self.session, ident, state="review")
+                self.step()
+
+    def test_write_steps_serialize_across_runs_while_reads_run_together(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run(chairs=("a",), run_name="r2", task="t2")
+        write_id = self.ask_work(chair, epoch, "t1")
+        read_id = self.session.request_work(chair, epoch, "t2", "review")
+        self.step()
+        self.assertEqual((self.row(write_id)["status"], self.row(read_id)["status"]), ("running", "requested"))
+        self.work.finish(self.session, write_id, state="review")
+        self.step()
+        self.assertEqual(self.row(read_id)["status"], "running")
+
+    def test_a_task_whose_dispatch_created_no_run_is_dispatched_again_and_existing_run_refuses_redispatch(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch, "t1")
+        self.step()
+        self.work.finish(self.session, ident, error="swarm init failed")
+        self.step()
+        with self.assertRaisesRegex(SessionError, "dispatch it again"):
+            self.session.request_work(chair, epoch, "t1", "review")
+        again = self.ask_work(chair, epoch, "t1")
+        self.assertNotEqual(self.row(again)["run"], self.row(ident)["run"])
+        self.step()
+        self.work.finish(self.session, again, state="review")
+        self.step()
+        self.created(again)
+        with self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
+
+    def test_stale_epoch_requested_assignment_transitions_to_interrupted(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run(chairs=("a",), run_name="r1", task="t1")
+        first = self.session.request_work(chair, epoch, "t1", "dispatch", member="openrouter", tier="fast",
+                                          brief="do it") if False else None
+        # Hold t1 behind an active write step on t2, exhaust chair, then verify stale requested expires on tick.
+        blocker = self.ask_work(chair, epoch, "t2")
+        self.step()
+        stale = self.session.request_work(chair, epoch, "t1", "review")
+        self.exhaust("a")
+        s = self.next_chair()
+        self.step()
+        self.assertEqual(self.row(stale)["status"], "interrupted")
+        self.assertIn("not started before the chair changed", self.row(stale)["result"]["error"])
+
+    def test_work_waiting_behind_a_leftover_does_not_start_once_the_lease_ended(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run(chairs=("a",), run_name="r1", task="t1")
+        first = self.session.request_work(chair, epoch, "t1", "review")
+        self.step()
+        self.work.unstoppable = True
+        self.work.finish(self.session, first, state="review", leftover="a helper would not stop")
+        self.step()
+        nxt = self.session.request_work(chair, epoch, "t1", "approve", fingerprint="f")
+        self.step()
+        self.work.unstoppable, self.agents[chair].working = False, False
+        self.step(1800)  # the leftover stops in the same tick in which the lease is found to have ended
+        self.assertEqual(self.row(nxt)["status"], "requested")  # not even claimed
+        self.next_chair()
+        self.step()  # the next chair's first tick ends it
+        self.assertEqual((self.work.starts, self.row(nxt)["status"]), ([first], "interrupted"))
+
+    def test_a_step_claimed_just_before_the_lease_ended_never_starts(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run(chairs=("a",), run_name="r1", task="t1")
+        ident = self.session.request_work(chair, epoch, "t1", "review")
+        probe = self.work.alive
+
+        def late(key):
+            self.world.now += 3600
+            return probe(key)
+
+        self.work.alive = late
+        self.step()
+        self.assertEqual((self.work.starts, self.row(ident)["status"]), ([], "interrupted"))
+
+    def test_a_chair_that_steps_down_while_its_step_is_probed_starts_nothing(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch)
+        probe = self.work.alive
+
+        def stepping_down(key):
+            if self.session.read()["state"] == "RUNNING":
+                self.session.step_down(chair, epoch, "its login expired")
+            return probe(key)
+
+        self.work.alive = stepping_down
+        self.step()
+        self.assertEqual(self.work.starts, [])
+
+    def test_an_ended_session_keeps_stopping_what_a_step_left(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run(chairs=("a",), run_name="r1", task="t1")
+        first = self.session.request_work(chair, epoch, "t1", "review")
+        self.step()
+        self.work.unstoppable = True
+        self.work.finish(self.session, first, state="review", leftover="a helper would not stop")
+        self.step()
+        self.session.cancel()
+        self.assertEqual(self.session.tick(self.agents), "STOPPING")
+        self.work.unstoppable = False
+        self.assertEqual(self.session.tick(self.agents), "CANCELLED")
+
+    def test_session_release_fences_active_work_and_is_crash_idempotent(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run(chairs=("claude",), run_name="r1", task="t1")
+        with self.assertRaisesRegex(SessionError, "End or cancel"):
+            self.session.release("r1")
+        ident = self.session.request_work(chair, epoch, "t1", "review")
+        self.step()
+        self.work.unstoppable = True
+        self.work.finish(self.session, ident, state="review", leftover="helper")
+        self.step()
+        self.session.cancel()
+        self.assertEqual(self.session.tick(self.agents), "STOPPING")
+        with self.assertRaisesRegex(SessionError, "retiring processes"):
+            self.session.release("r1")
+        self.work.unstoppable = False
+        self.assertEqual(self.session.tick(self.agents), "CANCELLED")
+
+        # Simulate crash between saving session.json and clearing chair.json, then retry.
+        with mock.patch.object(council, "release_session_run", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                self.session.release("r1")
+        self.assertIn("r1", self.session.read()["released_runs"])
+        self.assertIsNotNone(council.load_ledger(self.repo / ".council" / "runs" / "r1").get("session"))
+        self.session.release("r1")
+        self.session.release("r1")  # idempotent repeat
+        released = council.load_ledger(self.repo / ".council" / "runs" / "r1")
+        self.assertNotIn("session", released)
+        self.assertEqual(released["chair_events"][-1]["action"], "release")
 
     def test_work_that_had_not_started_is_not_started_for_the_next_chair(self):
         chair, epoch = self.running_chair("a")

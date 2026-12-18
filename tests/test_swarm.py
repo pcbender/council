@@ -155,6 +155,52 @@ class Workflow(unittest.TestCase):
             (wt / "extra").unlink()
             self.assertEqual(call("approve", *fp), 0)
             self.assertEqual(next(swarm.board(council, self.run_dir))["state"], "approved")
+            if ledger:
+                path = self.run_dir / "swarm-hello.json"
+                task = swarm.read_task(council, path)
+                task["history"][-1].pop("epoch")  # approved before approvals recorded their epoch: epoch 1
+                swarm.save(council, path, task)
+                self.assertEqual(next(swarm.board(council, self.run_dir))["state"], "approved")
+                # Work its chair wrote needs an independent pass from this run at this epoch.
+                run_id = council.load_ledger(self.run_dir)["run_id"]
+                proof = {"reviewer": "gemini", "verdict": "pass", "fingerprint": task["fingerprint"],
+                         "generation": task["generation"]}
+                for stamp, code in (({"epoch": 2, "run_id": run_id}, 2), ({"epoch": 1, "run_id": "0" * 32}, 2),
+                                    ({"epoch": 1, "run_id": run_id}, 0), ({}, 0)):
+                    with self.subTest(stamp=stamp):
+                        task = swarm.read_task(council, path)
+                        task.update(state="review", chair_authored=True, independent_review={**proof, **stamp})
+                        swarm.save(council, path, task)
+                        self.assertEqual(call("approve", *fp), code)
             (wt / "src/hello.py").write_text("changed")
             self.assertEqual(next(swarm.board(council, self.run_dir))["state"], "changed")
             self.assertFalse((self.repo / "src/hello.py").exists())
+
+    def test_checkpoint_is_idempotent_on_matching_archive_and_rejects_conflicts(self):
+        task_path = self.run_dir / "swarm-hello.json"
+        wt = self.repo / ".council" / "worktrees" / f"{council.run_slug(self.run_dir)}-swarm-hello"
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        council.git(self.repo, "worktree", "add", "-b", "council/cp", str(wt), "HEAD", check=True)
+        (wt / "src").mkdir(exist_ok=True)
+        (wt / "src/hello.py").write_text("print('hi')\n", encoding="utf-8")
+        council.git(wt, "add", "-A", check=True)
+        fp = council.staged_fingerprint(wt)
+        report = self.run_dir / "swarm-hello.md"
+        report.write_text("Done.\n", encoding="utf-8")
+        task = {
+            "id": "hello", "unit": "swarm-hello", "chair": "claude", "tier": "standard", "round": 1,
+            "generation": 1, "authors": ["codex"], "worker": "codex", "state": "running", "history": [],
+            "brief": "hi", "allowed_paths": ["src/**"],
+            "base": council.git(self.repo, "rev-parse", "HEAD", check=True).strip(),
+            "workspace": str(wt), "branch": "council/cp", "fingerprint": fp, "report": str(report),
+        }
+        rec = {"generation": 1, "member": "codex", "status": "DONE", "worktree": str(wt), "files": ["src/hello.py"]}
+        swarm.checkpoint(council, self.run_dir, task, rec)
+        # Simulating a crash after archive creation before task save: repeating succeeds.
+        swarm.checkpoint(council, self.run_dir, task, rec)
+        archive = self.run_dir / "checkpoints" / "hello" / "1"
+        (archive / "record.json").unlink()
+        swarm.checkpoint(council, self.run_dir, task, rec)
+        (archive / "work.patch").write_text("tampered\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Conflicting checkpoint patch"):
+            swarm.checkpoint(council, self.run_dir, task, rec)

@@ -21,7 +21,7 @@ from council_work import Work
 
 
 OWNER_COMMANDS = ("start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke",
-                  "answer")
+                  "answer", "release")
 STOPPING_MAX_TICKS = 2
 
 
@@ -75,6 +75,8 @@ def add_command(sub) -> None:
     parser.add_argument("--expires-hours", type=float, help="positive hours until the grant expires")
     parser = command("revoke", "revoke a grant", owner=True)
     parser.add_argument("grant")
+    parser = command("release", "release a bound run after the session ended", owner=True)
+    parser.add_argument("run", help="run directory name under .council/runs/")
 
     command("ack", "acknowledge restored context as chair", chair=True)
     command("renew", "renew the chair lease", chair=True)
@@ -463,6 +465,8 @@ def _run(args, config, core, clock):
                             expires=expires))
     elif action == "revoke":
         session.revoke(args.grant)
+    elif action == "release":
+        session.release(args.run)
     elif action == "ack":
         session.acknowledge(args.chairman, args.epoch)
     elif action == "renew":

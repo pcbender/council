@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -113,15 +114,31 @@ def git_bash_cd_path(raw: str) -> str:
     return raw
 
 
+def _component(part: str) -> str:
+    # Windows ignores case and drops trailing dots and spaces: "SESSION.JSON. " names session.json.
+    return part.lower().rstrip(". ") or part.lower()
+
+
 def parts_lower(path: Path) -> list[str]:
-    return [x.lower() for x in path.parts]
+    return [_component(x) for x in path.parts]
 
 
 def is_forgery(path: Path) -> bool:
-    name = path.name.lower()
+    try:
+        resolved = path.resolve()  # a junction or link can hide the folders below
+    except (OSError, RuntimeError, ValueError):
+        resolved = path
+    return _forged(path) or (resolved != path and _forged(resolved))
+
+
+def _forged(path: Path) -> bool:
+    name, parts = _component(path.name), parts_lower(path)
+    in_session = any(a == ".council" and b == "sessions" for a, b in zip(parts, parts[1:]))
     return name.endswith(".verdict.json") or (
         (name in ("gate.json", "approved.json", "chair.json", "chair.lock") or name.endswith(".oplock"))
-        and ".council" in parts_lower(path))
+        and ".council" in parts) or (
+        # A session's record, its locks and the results of its work: only Council writes them.
+        in_session and (name == "session.json" or name.endswith((".lock", ".result.json"))))
 
 
 def is_secret(path: Path) -> bool:
@@ -1073,6 +1090,34 @@ def _same_path(a, b) -> bool:
     return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _valid_session_binding(binding, run_name: str) -> list[str] | None:
+    if not isinstance(binding, dict) or set(binding) != {"id", "folder", "run"}:
+        return None
+    sid, folder, run = binding.get("id"), binding.get("folder"), binding.get("run")
+    if not (isinstance(sid, str) and sid and isinstance(folder, str) and "\\" not in folder
+            and ":" not in folder and "\0" not in folder and run == run_name):
+        return None
+    parts = folder.split("/")
+    if len(parts) != 3 or parts[:2] != [".council", "sessions"]:
+        return None
+    name = parts[2]
+    if not name or name in (".", "..") or name.endswith((".", " ")):
+        return None
+    return parts
+
+
 def chair_stamp_current(approved: dict, top: Path, home: Path) -> bool:
     """A stamp from a chair-ledgered run is valid only for that run and its current epoch, in the
     main checkout `home` or a task worktree the run recorded (`top` is where the commit happens)."""
@@ -1095,6 +1140,31 @@ def chair_stamp_current(approved: dict, top: Path, home: Path) -> bool:
             if not (ledger["policy"].get("chair_review") is True and ledger["chairs"] == [chair]
                     and chair not in ledger["authors"]):
                 return False
+        binding = ledger.get("session")
+        if binding is not None:
+            parts = _valid_session_binding(binding, Path(run).name)
+            if not parts:
+                return False
+            council_dir = home / ".council"
+            sessions_dir = council_dir / "sessions"
+            session_dir = sessions_dir / parts[2]
+            session_file = session_dir / "session.json"
+            if any(_is_link_or_reparse(p) for p in (council_dir, sessions_dir, session_dir, session_file)):
+                return False
+            s = json.loads(session_file.read_text(encoding="utf-8"))
+            lease = s.get("lease")
+            if not (isinstance(s, dict) and s.get("version") == 1 and s.get("id") == binding["id"]
+                    and Path(run).name not in (s.get("released_runs") or ())
+                    and s.get("state") == "RUNNING" and not s.get("paused")
+                    and not (s.get("transition") or {}).get("lost")
+                    and isinstance(lease, dict) and lease.get("chair") == ledger["chair"]
+                    and time.time() - lease["renewed_at"] < s["mandate"]["lease_seconds"]):
+                return False
+            if ("session_id" in approved or "session_epoch" in approved) and (
+                    approved.get("session_id") != s["id"] or approved.get("session_epoch") != s["epoch"]):
+                return False
+        elif "session_id" in approved or "session_epoch" in approved:
+            return False
         return (ledger["epoch"] == epoch and ledger["run_id"] == run_id and ledger["offer"] is None
                 and _same_path(ledger["checkout"], home) and any(_same_path(top, p) for p in owned))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
@@ -1380,7 +1450,7 @@ COUNCIL_INSTALL_ACTIONS = {"install", "update", "uninstall"}
 COUNCIL_CHAIR_ACTIONS = {"handoff", "offer", "accept", "cancel", "takeover"}
 COUNCIL_SESSION_OWNER_ACTIONS = {
     "start", "supervise", "pause", "unpause", "cancel", "prefer", "retry", "grant", "revoke",
-    "answer",
+    "answer", "release",
 }
 
 

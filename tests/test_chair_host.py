@@ -158,6 +158,15 @@ class HostTest(unittest.TestCase):
         self.assertIn("3 turns in a row", self.reasons()[0])
         self.assertIn("nothing is running", self.reasons()[0])
 
+    def test_reconcile_op_is_parsed_and_dispatched(self):
+        with mock.patch.object(self.session, "request_work") as req:
+            code = self.run_host(
+                lambda turn: answer(turn, {"op": "reconcile_op", "task": "t1", "op_id": "op123",
+                                           "note": "checked worktree"}, then="continue"),
+                lambda turn: answer(turn, then="complete"))
+        self.assertEqual(code, 0)
+        req.assert_called_once_with("a", 1, "t1", "reconcile_op", op_id="op123", note="checked worktree")
+
     def test_a_chair_that_cannot_go_on_is_replaced_at_once(self):
         for outcome, note in (("login", "login expired"), ("quota", "quota used up (100%)"), ("slow", "too slow")):
             with self.subTest(outcome):
