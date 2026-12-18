@@ -1,12 +1,14 @@
 # Council strategic roadmap
 
-Status: proposed milestones, amended on 2026-12-03 after the Council review `20261203-factory-vision-review` and the product owner's approval with amendments. Versions below are planning labels, not release commitments or dates. The [vision](vision.md) defines the product; the [factory architecture](factory-architecture.md) defines the proposed boundaries. The [production workspace proposal](production-workspaces.md) details the separation of production from Git. The [0.4-α plan](plans/0.4-alpha-evidence.md) specifies the first implementation slice, and [ADR-001](adr/ADR-001-core-programming-environment.md) covers the technology stack. The [engineering backlog](backlog.md) remains authoritative for engineering items (`B-NN`) and records which of them gate strategic work.
+Status: proposed milestones, amended on 2026-12-03 after the Council review `20261203-factory-vision-review` and the product owner's approval with amendments. Versions below are planning labels, not release commitments or dates. The [vision](vision.md) defines the product; the [archived factory architecture](archive/factory-architecture.md) records the proposed long-term boundaries. The [archived production workspace proposal](archive/production-workspaces.md) details the separation of production from Git. The [archived 0.4-α plan](archive/0.4-alpha-evidence.md) specifies the shipped A-1/A-2 slice, and [ADR-001](adr/ADR-001-core-programming-environment.md) covers the technology stack. The [engineering backlog](backlog.md) remains authoritative for engineering items (`B-NN`) and records which of them gate strategic work.
 
 ## Strategy
 
 **2026-12-16 update.** The owner authorized these documentation changes only. Implementation and policy changes require separate decisions. Release 0.4.0 shipped Swarm capacity routing and metered OpenRouter delegation. The 0.4 measurable-factory exit criteria below remain open. Preserve dispatch, review, quota and recovery machinery. Measure each improvement against a baseline. Learn from observed outcomes before making predictive claims. Dogfood every increment, preserve backward compatibility and fix reliability issues that threaten the next milestone.
 
-Build trustworthy evidence in the checkout-rooted factory first. Telemetry can proceed independently of factory identity and workspace separation. Keep the [profiling trigger](production-workspaces.md#investigation-trigger) for investigating workspace changes.
+**2026-12-18 update.** Release 0.5.0 shipped and Automatic Chairman Succession (Phases 1–2 implemented; Phase 3 items `P3-1`..`P3-4` merged) is the active engineering track ([chairman-succession.md](plans/chairman-succession.md), [phase-3-real-chairs.md](plans/phase-3-real-chairs.md)).
+
+Build trustworthy evidence in the checkout-rooted factory first. Telemetry can proceed independently of factory identity and workspace separation. Keep the [profiling trigger](archive/production-workspaces.md#investigation-trigger) for investigating workspace changes.
 
 A milestone is complete when its exit criteria are demonstrated, not when its features have merely been coded. Do not block useful early experiments on arbitrary version numbers.
 
@@ -23,20 +25,20 @@ A milestone is complete when its exit criteria are demonstrated, not when its fe
 
 ## 0.4-α: evidence you can trust
 
-Approved for preparation by the product owner on 2026-12-03 as two separate, independently reviewed changes. Full specification and acceptance criteria are in the [0.4-α plan](plans/0.4-alpha-evidence.md). **Both merged on 2026-12-03:** A-2 in [PR #30](https://github.com/pcbender/council/pull/30) (follow-ups in backlog B-26) and A-1 in [PR #31](https://github.com/pcbender/council/pull/31) (merged under a user-approved gate override after a chair handoff; follow-up in backlog B-27). "Accepted" for the 0.4 exit criteria still requires demonstrating them on real dogfood work (F-008).
+Approved for preparation by the product owner on 2026-12-03 as two separate, independently reviewed changes. Full specification and acceptance criteria are in the [archived 0.4-α plan](archive/0.4-alpha-evidence.md). **Both merged on 2026-12-03:** A-2 in [PR #30](https://github.com/pcbender/council/pull/30) (follow-ups in backlog B-26) and A-1 in [PR #31](https://github.com/pcbender/council/pull/31) (merged under a user-approved gate override after a chair handoff; follow-up in backlog B-27). "Accepted" for the 0.4 exit criteria still requires demonstrating them on real dogfood work (F-008).
 
 | ID | Work item | Summary | Dependencies |
 | --- | --- | --- | --- |
 | A-2 | Durable per-repository production events | Append schema-versioned dispatch and task-classification events, linked to run, task and operation IDs, to `<main checkout>/.council/events/production-v1.jsonl`. Handles concurrent writes, duplicate events, schema evolution and observable write failures. The global quota ledger is unchanged. | None. Additive; no gate, approval or ownership change. Merged first, because history is still being pruned. |
 | A-1 | Read-only `council report` | Aggregates run artifacts and, when present, the A-2 event log from one consistent snapshot. Reports the outcome levels separately, with `n=` and `unknown=` on every figure and source references for every outcome. | None for run artifacts; reads A-2 events once A-2 merges. |
 
-Neither change modifies gate, review, approval or chair-ownership semantics, and neither needs F-010 first (see [governance](factory-architecture.md#9-governance-continuity-and-self-hosting)).
+Neither change modifies gate, review, approval or chair-ownership semantics, and neither needs F-010 first (see [governance](archive/factory-architecture.md#9-governance-continuity-and-self-hosting)).
 
 ## Increments after 0.4-α
 
 | Order | Increment | Contents | Gate to start |
 | --- | --- | --- | --- |
-| 1 | Evidence integrity and baseline | B-04 process containment; W-001 profiling (Git share of real task time, fixture overhead); W-002 merged with B-12 (fast and full test commands); B-22 eval baseline; label or resolve B-02/B-03 false violations. Items can run in parallel where paths are disjoint. **Next** (gate met 2026-12-03); order in the [backlog](backlog.md#recommended-execution-order). | A-1 merged (the report shows what must be protected) |
+| 1 | Evidence integrity and baseline | B-04 process containment; W-001 profiling (Git share of real task time, fixture overhead); W-002 merged with B-12 (fast and full test commands); B-22 eval baseline; label or resolve B-02/B-03 false violations. Items can run in parallel where paths are disjoint. **Next** (gate met 2026-12-03); order in the [December 3 ranking](archive/backlog-history.md#recommended-execution-order). | A-1 merged (the report shows what must be protected) |
 | 2 | Live lifecycle instrumentation | Slimmed F-005/F-006: attempt IDs; versioned task and gate schemas; trusted test-run evidence bound to the candidate; integration (merge) events; crash recovery between an operation and its evidence write; export and restore of the event log. | Increment 1, F-010 |
 | 3 | Workspace investigation | Apply the W-001 investigation trigger. Decide between in-place worktree and fixture optimization, a W-003 pilot behind an opt-in flag, or deferral, with evidence. | W-001 profile |
 | 4 | Advisory routing and predictions | Record predicted duration and review rounds in task briefs; at the 30-run observation checkpoint, review cohort coverage and decide next measurements; shadow-mode advisory notes in `check` and synthesis, with no automatic overrides. | Increment 2 |
@@ -72,7 +74,7 @@ Implement in small, reviewable changes. Avoid making broad refactors a prerequis
 
 ### Workspace separation track
 
-The goal is to avoid Git worktree and subprocess churn for ordinary production while preserving authoritative source history, isolation and review guarantees. See [production workspace architecture](production-workspaces.md). The track remains a strategic objective; its implementation items start only through the investigation trigger.
+The goal is to avoid Git worktree and subprocess churn for ordinary production while preserving authoritative source history, isolation and review guarantees. See [archived production workspace architecture](archive/production-workspaces.md). The track remains a strategic objective; its implementation items start only through the investigation trigger.
 
 | ID | Work item | Acceptance criteria / dependencies |
 | --- | --- | --- |
@@ -95,7 +97,7 @@ Do not relax gate requirements to collect more telemetry or make the baseline lo
 
 Begin with a curated resource catalog, role-specific evidence and a decision log including dissent. Record advice before outcomes. Compare the capacity rule with a simple statistical alternative on matched tasks under approved time, quota and cash limits. Predeclare worthwhile rework reduction and quality, cost and latency bounds. Use independent scoring and stop on policy violations. Shadow predictions alone cannot establish what an unchosen worker would have done. Apply the same safeguards to adaptive membership.
 
-**Dynamic resource fitting (0.5).** Use the [resource management design](plans/resource-management.md) to compare recommendations with the static tier presets. Record requested and observed models, effort, runtime, funding source and quota pool separately. Qualify each combination by task and role, including Claude through Antigravity as a separate access path. Keep related model families visible to independence checks.
+**Dynamic resource fitting (0.5).** Use the [archived resource management design](archive/resource-management.md) to compare recommendations with the static tier presets. Record requested and observed models, effort, runtime, funding source and quota pool separately. Qualify each combination by task and role, including Claude through Antigravity as a separate access path. Keep related model families visible to independence checks.
 
 First explain eligible choices and exclusions without dispatching. Then run a shadow scheduler against real assignments, accounting for shared quotas, concurrent sessions, reviewer capacity, local hardware and spending limits. Compare accepted outcomes, rework, cost and latency with the static baseline in controlled trials. Require independent evaluation, explicit approval, atomic reservations and a tested return to static presets before enabling automatic selection. Preserve the trusted-release boundary throughout.
 
@@ -129,12 +131,12 @@ Do not optimize a single metric at the expense of correctness or value. Compare 
 
 ## Council deliberation record
 
-**[2026-12-16 strategic review](plans/2026-12-16-strategic-review.md) (run `20261216-0711-vision`).** Claude opposed numbered Intelligence or Network milestones. Gemini favored mapping responsibilities onto the existing ladder and keeping Network beyond 1.0 at earliest. Retain 0.5 advisory work and leave local training and centralized collection unscheduled. Reopen only under the [research criteria](factory-architecture.md#research-questions-without-delivery-milestones). Both reviewers favored a static first view. The tagline expresses the destination.
+**[2026-12-16 strategic review](archive/2026-12-16-strategic-review.md) (run `20261216-0711-vision`).** Claude opposed numbered Intelligence or Network milestones. Gemini favored mapping responsibilities onto the existing ladder and keeping Network beyond 1.0 at earliest. Retain 0.5 advisory work and leave local training and centralized collection unscheduled. Reopen only under the [research criteria](archive/factory-architecture.md#research-questions-without-delivery-milestones). Both reviewers favored a static first view. The tagline expresses the destination.
 
 **2026-12-03, `council approach` (run `20261203-factory-vision-review`).** Chair claude; voting members codex and gemini, each writing an independent assessment before synthesis. Consensus: the direction is sound as a supervised experiment, but the architecture was over-scoped for the evidence that exists. Build trustworthy evidence over the existing factory before the institution. Preserved disagreements: whether the first step records new telemetry (codex favored a read-only report first), whether reliability work must precede the report (gemini), storage form, and early customer-feedback tracing (codex). The product owner approved the direction with eight amendments, reflected in these documents: preserve the long-term vision; separate outcome levels; per-repository authoritative event logs with the global quota ledger preserved; the 10% Git threshold as an investigation trigger; manual owner feedback records; the trusted-release boundary before governance-affecting self-modification; ADR-001; and 30 runs as an observation checkpoint.
 
-**Done since:** the amendments and the [0.4-α plan](plans/0.4-alpha-evidence.md) were reviewed (`20261203-factory-amendments-review`, merged with findings logged as backlog B-25, now resolved), and A-2 and A-1 merged as separate reviewed changes (PRs #30 and #31).
+**Done since:** the amendments and the [archived 0.4-α plan](archive/0.4-alpha-evidence.md) were reviewed (`20261203-factory-amendments-review`, merged with findings logged as backlog B-25, now resolved), and A-2 and A-1 merged as separate reviewed changes (PRs #30 and #31).
 
-**Next:** increment 1, in the order given in the [backlog](backlog.md#recommended-execution-order). Use `council rank backlog docs/roadmap.md` for later read-only re-ranking of the strategic items against the engineering backlog. Record participating reviewers, disagreement, revised priorities and the owner's decision.
+**Next:** see [chairman-succession.md](plans/chairman-succession.md) and [phase-3-real-chairs.md](plans/phase-3-real-chairs.md) for active Phase 3 work, and the [December 3 ranking](archive/backlog-history.md#recommended-execution-order) for increment 1. Use `council rank backlog docs/roadmap.md` for later read-only re-ranking of the strategic items against the engineering backlog. Record participating reviewers, disagreement, revised priorities and the owner's decision.
 
 This proposal itself is the first strategic input to the factory, not evidence that the future capabilities already exist.

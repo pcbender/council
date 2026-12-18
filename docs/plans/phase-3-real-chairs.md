@@ -1,6 +1,6 @@
 # Phase 3: real chairs
 
-**Status:** approved by the owner on 2026-12-17. P3-1 to P3-3 are implemented.
+**Status:** active — approved by the owner on 2026-12-17; P3-1..P3-4 merged to `main` (2026-12-18), P3-5 and P3-6 remaining.
 
 This specifies phase 3 of [chairman succession](chairman-succession.md): Claude, Codex and Gemini chair a session
 without a person at the keyboard, and the session sees their real quota. It is done when one supervised live
@@ -193,14 +193,14 @@ its weekly quota is used up until 2026-12-21 00:00 UTC, so the live tests come a
 
 ## 6. Work items
 
-| # | Item | Needs |
-| --- | --- | --- |
-| P3-1 | Quota readings: connect and package `council_registry`, background probes | |
-| P3-2 | Requests and dispatch in the engine and supervisor, worker checks, completion guards | |
-| P3-3 | Chair host, turn format and outcome table, with a stand-in model | P3-2 |
-| P3-4 | Session-owned runs (`session.json` authority, lazy entry, `session release`); reviewers filled in; `session.json` and stamps protected by the hook | P3-2 |
-| P3-5 | Supervisor commits | P3-4 |
-| P3-6 | `session supervise` with real chairs, recovery tests, then the live handovers | All |
+| # | Item | Needs | Status |
+| --- | --- | --- | --- |
+| P3-1 | Quota readings: connect and package `council_registry`, background probes | | Done |
+| P3-2 | Requests and dispatch in the engine and supervisor, worker checks, completion guards | | Done |
+| P3-3 | Chair host, turn format and outcome table, with a stand-in model | P3-2 | Done |
+| P3-4 | Session-owned runs (`session.json` authority, lazy entry, `session release`); reviewers filled in; `session.json` and stamps protected by the hook | P3-2 | Done |
+| P3-5 | Supervisor commits | P3-4 | Next |
+| P3-6 | `session supervise` with real chairs, recovery tests, then the live handovers | All | Open |
 
 Each item is its own reviewed pull request. P3-2 and P3-4 get the deepest review, because they decide who may act.
 

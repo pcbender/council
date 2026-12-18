@@ -1,6 +1,8 @@
 # Council factory architecture
 
-Status: direction approved in principle on 2026-12-03 with amendments (Council review `20261203-factory-vision-review`). This is a direction and set of design constraints, not a finalized schema. The first implementation slice is specified in the [0.4-α plan](plans/0.4-alpha-evidence.md), and the technology choice in [ADR-001](adr/ADR-001-core-programming-environment.md). See [vision](vision.md) and [roadmap](roadmap.md).
+> **Archived (2026-12-18):** Deferred long-term factory architecture proposal. See [docs/README.md](../README.md) for current active documentation.
+
+Status: direction approved in principle on 2026-12-03 with amendments (Council review `20261203-factory-vision-review`). This is a direction and set of design constraints, not a finalized schema. The first implementation slice is specified in the [0.4-α plan](0.4-alpha-evidence.md), and the technology choice in [ADR-001](../adr/ADR-001-core-programming-environment.md). See [vision](../vision.md) and [roadmap](../roadmap.md).
 
 ## 1. Factory as the primary abstraction
 
@@ -141,11 +143,11 @@ A report reads a point-in-time snapshot and labels it. Concurrent changes must n
 
 This certifies consistency within each run, not a single global instant across runs. Runs are independent records, so the report states this.
 
-The first report (A-1) makes no cross-record claims: each figure derives from one record class, and no figure joins two files. Per-file consistency therefore suffices: each file is read between two stats and reread if it changes, and the event logs are read once up to their last complete line. The per-run double-read certification above is required only for future cross-record claims, and only once writers expose a settled publication boundary. Until then, two identical scans can still certify a writer paused mid-publication ([B-25](backlog.md#b-25-open-review-findings-on-the-04-α-plan) item 1).
+The first report (A-1) makes no cross-record claims: each figure derives from one record class, and no figure joins two files. Per-file consistency therefore suffices: each file is read between two stats and reread if it changes, and the event logs are read once up to their last complete line. The per-run double-read certification above is required only for future cross-record claims, and only once writers expose a settled publication boundary. Until then, two identical scans can still certify a writer paused mid-publication ([B-25](backlog-history.md#b-25-open-review-findings-on-the-04-α-plan) item 1).
 
 ### Outcome evidence
 
-Each [outcome level](vision.md#three-kinds-of-institutional-intelligence) is reported separately, from its own trusted evidence. A report never infers a higher level from a lower one.
+Each [outcome level](../vision.md#three-kinds-of-institutional-intelligence) is reported separately, from its own trusted evidence. A report never infers a higher level from a lower one.
 
 | Level | Trusted evidence today | Status |
 | --- | --- | --- |
@@ -187,7 +189,7 @@ Minimize sensitive data. Record references and structured metrics rather than co
 
 ## 6. Learning and allocation
 
-The [resource management design](plans/resource-management.md) starts with a fixed roster and proposes how to discover model and effort options, reserve concurrent sessions against shared quotas, preserve reviewer independence and control metered spending.
+The [resource management design](resource-management.md) starts with a fixed roster and proposes how to discover model and effort options, reserve concurrent sessions against shared quotas, preserve reviewer independence and control metered spending.
 
 Start with descriptive statistics and advisory recommendations. Track comparable cohorts and sample sizes by task type, language, scope, resource version and workflow. Separate execution failures from implementation failures. Avoid comparing unadjusted success rates where one worker receives systematically easier tasks.
 
@@ -261,6 +263,6 @@ Require owner authorization for sensitive promotion, including allocation and le
 
 Confirm manifest location and factory identity semantics; the workspace and source control manager contracts, source materialization fidelity, isolation and host compatibility; ledger schema, concurrency and failure policy; how to prove test and merge/release outcomes; which cost measurements providers actually expose; privacy and retention policy; baseline and learning evaluation design; and the precise compatibility surface of existing hosts. Use Council approach and Rank to challenge these proposals before coding.
 
-Decided on 2026-12-03: the factory remains checkout-rooted (manifest deferred); production event logs are per repository and append-only, with the global quota ledger unchanged; JSON Lines rather than a primary database; outcome levels are reported separately; feedback starts as manual owner records; and the trusted-release boundary comes before governance-affecting self-modification. The core programming environment is the subject of [ADR-001](adr/ADR-001-core-programming-environment.md): A-1 and A-2 remain in Python, and Python, C#/.NET and Go are evaluated before major architectural expansion.
+Decided on 2026-12-03: the factory remains checkout-rooted (manifest deferred); production event logs are per repository and append-only, with the global quota ledger unchanged; JSON Lines rather than a primary database; outcome levels are reported separately; feedback starts as manual owner records; and the trusted-release boundary comes before governance-affecting self-modification. The core programming environment is the subject of [ADR-001](../adr/ADR-001-core-programming-environment.md): A-1 and A-2 remain in Python, and Python, C#/.NET and Go are evaluated before major architectural expansion.
 
 Do not change existing review or authorization policies merely by adopting this architecture document.

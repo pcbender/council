@@ -28,7 +28,7 @@ Today, `council report` counts records. The [next milestone](docs/roadmap.md) co
 
 For routine edits and quick questions, a single-agent session is usually enough. Bringing in peers adds calls and can take longer.
 
-See the [project backlog](docs/backlog.md) for outstanding issues, feature proposals, and their status.
+See the [system specification](docs/spec.md), [documentation index](docs/README.md), and [project backlog](docs/backlog.md) for shipped contracts, active plans, and outstanding issues.
 
 ## Modes & How to Invoke in Each CLI
 
@@ -352,4 +352,4 @@ Every `task` runs on a dedicated branch `council/<run>-[<step>-]<worker>` inside
 
 ## Background
 
-Council evolved from an earlier multi-agent framework (Cantor). See [docs/history.md](docs/history.md) for the original design notes.
+Council evolved from an earlier multi-agent framework (Cantor). See [docs/archive/history.md](docs/archive/history.md) for the original design notes.

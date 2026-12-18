@@ -1,5 +1,7 @@
 # Git performance settings
 
+> **Archived (2026-12-18):** Local Windows Git performance notes. See [docs/README.md](../README.md) for current active documentation.
+
 Settings that speed up Git in this checkout, especially on Windows, where Council and its tests start many Git subprocesses.
 
 | Setting | Effect |
@@ -16,7 +18,7 @@ git config core.fscache true
 git maintenance start
 ```
 
-These commands set repo-local configuration. The test suite creates its fixture repositories in fresh temporary folders, which don't inherit it (see "Speed up the test suite" in [backlog.md](backlog.md)).
+These commands set repo-local configuration. The test suite creates its fixture repositories in fresh temporary folders, which don't inherit it (see "Speed up the test suite" in [backlog.md](../backlog.md)).
 
 ## Global versions
 

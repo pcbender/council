@@ -6,7 +6,7 @@ Most AI companies are trying to build a better worker. Council is trying to buil
 
 Our motto guides how we pursue this vision. Each increment should solve a real problem and give us evidence to decide what to improve next. What we learn may change our understanding of the ideal itself.
 
-Status: product direction approved in principle by the product owner on 2026-12-03, with amendments, after the Council review `20261203-factory-vision-review`. See [factory architecture](factory-architecture.md), [strategic roadmap](roadmap.md) and [ADR-001](adr/ADR-001-core-programming-environment.md).
+Status: product direction approved in principle by the product owner on 2026-12-03, with amendments, after the Council review `20261203-factory-vision-review`. See [archived factory architecture](archive/factory-architecture.md), [strategic roadmap](roadmap.md) and [ADR-001](adr/ADR-001-core-programming-environment.md).
 
 On 2026-12-16 the owner authorized documentation amendments after independent Claude and Gemini consultation. Implementation decisions remain separate. The vision below describes our long-term goal. See the [README](../README.md) for what ships today. Factory provisioning, Git-free production workspaces, adaptive routing, automated feedback ingestion, forecasting, continuous operation and cross-factory learning remain future objectives to pursue when evidence warrants them. The first user remains a maintainer making better use of existing subscriptions. The first proof of learning is an improvement in a real engineering decision.
 
@@ -73,7 +73,7 @@ Council distinguishes seven outcome levels. Each is a separate claim that needs 
 6. **Release**: the integrated change shipped in a published version.
 7. **Demonstrated customer value**: observed evidence after release shows the intended outcome for users.
 
-The [factory architecture](factory-architecture.md#5-production-evidence-and-traceability) defines the trusted evidence for each level.
+The [archived factory architecture](archive/factory-architecture.md#5-production-evidence-and-traceability) defines the trusted evidence for each level.
 
 ## First user and value hypothesis
 

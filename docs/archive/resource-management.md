@@ -1,5 +1,7 @@
 # Council resource management
 
+> **Archived (2026-12-18):** Deferred v0.5+ dynamic scheduling and resource catalog proposal. See [docs/README.md](../README.md) for current active documentation.
+
 Design proposal · 16 December 2026 · Based on 0.4.0 · No runtime or spending policy changes
 
 **Choose a qualified agent for the task, reserve its capacity, and keep enough independent capacity to verify the result.** A model can be available over several routes. Several agents can share one route. Quota, concurrency, expenditure and review authority are separate constraints.

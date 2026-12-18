@@ -1,14 +1,16 @@
 # Production workspaces and source control separation
 
-Status: proposed architecture and experiment, December 2026. On 2026-12-03 the product owner kept it as a strategic objective, gated on profiling (see [Investigation trigger](#investigation-trigger)). Companion to [factory architecture](factory-architecture.md) and [strategic roadmap](roadmap.md#workspace-separation-track).
+> **Archived (2026-12-18):** Deferred W-003–W-006 workspace separation proposal, gated on W-001 profiling. See [docs/README.md](../README.md) for current active documentation.
+
+Status: proposed architecture and experiment, December 2026. On 2026-12-03 the product owner kept it as a strategic objective, gated on profiling (see [Investigation trigger](#investigation-trigger)). Companion to [factory architecture](factory-architecture.md) and [strategic roadmap](../roadmap.md#workspace-separation-track).
 
 ## Motivation
 
 The factory owns production; Git owns the product's version history.
 
-In v0.3.0, Council creates a linked Git worktree and branch for each worker task, snapshots the main checkout before and after execution, checks staged and unstaged changes, untracked and ignored files, Git configuration, hooks, refs and governance artifacts, and removes worktree registrations at cleanup. See [council.py](../scripts/council.py), especially snapshot(), _cmd_task(), worktree_changes(), staged_fingerprint() and cleanup. These checks serve real integrity and review purposes, but couple routine production to Git's internal state.
+In v0.3.0, Council creates a linked Git worktree and branch for each worker task, snapshots the main checkout before and after execution, checks staged and unstaged changes, untracked and ignored files, Git configuration, hooks, refs and governance artifacts, and removes worktree registrations at cleanup. See [council.py](../../scripts/council.py), especially snapshot(), _cmd_task(), worktree_changes(), staged_fingerprint() and cleanup. These checks serve real integrity and review purposes, but couple routine production to Git's internal state.
 
-The [engineering backlog](backlog.md) reports a roughly nine-minute Windows full suite (281 tests at the time of that observation), attributing much of the overhead to Git subprocesses and worktree setup. [test_task_mode.py](../tests/test_task_mode.py) also initializes and commits a fixture repository in per-test setup. This is a historical report, not a new benchmark. Separate two concerns: Git churn during actual worker operations, and Git fixture churn in Council's own tests. Merely moving directories will not solve the latter.
+The [engineering backlog](../backlog.md) reports a roughly nine-minute Windows full suite (281 tests at the time of that observation), attributing much of the overhead to Git subprocesses and worktree setup. [test_task_mode.py](../../tests/test_task_mode.py) also initializes and commits a fixture repository in per-test setup. This is a historical report, not a new benchmark. Separate two concerns: Git churn during actual worker operations, and Git fixture churn in Council's own tests. Merely moving directories will not solve the latter.
 
 ## Target workflow
 
@@ -122,4 +124,4 @@ Each of these needs a measured or demonstrated case, not a projection. An invest
 
 Adopt the new backend incrementally: baseline and contract tests, compatibility adapter, opt-in local pilot, independent safety review, dogfood comparison, then owner-approved promotion if results justify it. Keep the existing backend and rollback path; never silently switch an active task or loosen its governance to gain performance.
 
-See W-001 through W-006 in the [roadmap](roadmap.md#workspace-separation-track).
+See W-001 through W-006 in the [roadmap](../roadmap.md#workspace-separation-track).

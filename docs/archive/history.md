@@ -1,5 +1,7 @@
 # Design history: from Cantor to Council
 
+> **Archived (2026-12-18):** Historical background notes from Cantor to Council. See [docs/README.md](../README.md) for current active documentation.
+
 Council began as a salvage of Cantor, an earlier framework for coordinating several coding
 agents. This note records why, what was kept, and the facts that shaped the design. Read it
 before making larger changes to the skill.
@@ -59,4 +61,4 @@ and confined to a git worktree when given a task.
 
 ## Current backlog
 
-Host compatibility follow-ups and other outstanding work are tracked in the [project backlog](backlog.md).
+Host compatibility follow-ups and other outstanding work are tracked in the [project backlog](../backlog.md).

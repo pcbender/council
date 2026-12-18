@@ -3,9 +3,11 @@
 - **Status:** Proposed (the evaluation is open; the interim decision is in effect)
 - **Date:** 2026-12-03
 - **Deciders:** product owner, with Council review
-- **Related:** [vision](../vision.md), [factory architecture](../factory-architecture.md), [roadmap](../roadmap.md) (F-011), [0.4-α plan](../plans/0.4-alpha-evidence.md)
+- **Related:** [vision](../vision.md), [factory architecture (archived)](../archive/factory-architecture.md), [roadmap](../roadmap.md) (F-011), [0.4-α plan (archived)](../archive/0.4-alpha-evidence.md)
 
 ## Context
+
+*2026-12-18 note:* the v0.3.0 / Pi snapshot below is historical context from when this ADR was written (v0.5.0+ retired Pi tools and added sessions, Swarm, OpenRouter, and A-1/A-2 in Python); the interim decision below remains in effect.
 
 Council v0.3.0 is about 9,800 lines of Python under `scripts/`: `council.py` (~5.5k), `policy_gate.py`, the quota modules, the Pi chair tools and the installer. The eval harness is another Python package (`evals/`), and the tests use `unittest`. The runtime uses only the standard library, plus optional `pywinpty` on Windows for Antigravity's non-TTY fallback. It is distributed as a skill: the installer copies an allowlisted set of files (`RELEASE_FILES` in `scripts/council_install.py`) into each host's skill directory. Hosts (Claude Code, Codex, Antigravity, Pi) invoke it as `python scripts/council.py ...`.
 

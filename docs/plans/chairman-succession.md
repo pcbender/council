@@ -1,11 +1,10 @@
 # Automatic chairman succession
 
 Status: draft, authority model decided by the owner, 2026-12-16. Implements the owner's specification "Automatic Chairman
-Succession and Resource Management". Extends backlog B-05. Phase 1 is implemented in
-`scripts/council_session.py`. The phase 2 runtime is implemented: `council.py session`, `session supervise` with
-`--detach`, process containment and a process-backed agent adapter. `tests/test_session_recovery.py` kills real chair and
-supervisor processes at each stage and checks that the session recovers. No adapter for a real provider CLI exists yet
-(phase 3).
+Succession and Resource Management". Extends backlog B-05. Phases 1 and 2 are implemented (`scripts/council_session.py`,
+`council.py session`, `session supervise --detach`, process containment, and `tests/test_session_recovery.py`). Phase 3
+items `P3-1` through `P3-4` are merged to `main` (2026-12-18); `P3-5` (supervisor commits) and `P3-6` (`session supervise`
+with real chairs and live handovers) remain — see [the Phase 3 specification](phase-3-real-chairs.md).
 
 **Goal.** A user starts a session and walks away. Council works across successive chairs, hibernates when
 no chair has quota, and resumes by itself until the work is done or a person is really needed.
@@ -93,13 +92,13 @@ a member ranks after measured ones.
 
 ## 4. Phases
 
-| Phase | Content | Done when |
-| --- | --- | --- |
-| 1. **Mock quota exhaustion** | `scripts/council_session.py`: records, lease, tick, selector, hibernation. Scripted mock agents and a fake clock. | Every acceptance criterion passes offline except real process containment. No subscription is used. |
-| 2. Runtime process | Detached supervisor, restart recovery, process-tree containment (B-04), cancel, pause and resume. | Mock agents run as real processes; killing the chair or the supervisor at each stage recovers. |
-| 3. Real chairs ([specification](phase-3-real-chairs.md)) | Adapters for Codex, Claude and Gemini chair turns; live quota registry with consumption rate and confidence. | One supervised live succession per member, with the owner present. |
-| 4. Wake-up and visibility | Reactivation after reboot, `session status`, event log entries, notification on BLOCKED. | A live hibernate and resume across a real quota reset. |
-| 5. Unattended use | Run from an installed release; dynamic thresholds from recorded consumption and handoff cost. | The owner starts a session, leaves, and the work completes. |
+| Phase | Status | Content | Done when |
+| --- | --- | --- | --- |
+| 1. **Mock quota exhaustion** | Done | `scripts/council_session.py`: records, lease, tick, selector, hibernation. Scripted mock agents and a fake clock. | Every acceptance criterion passes offline except real process containment. No subscription is used. |
+| 2. Runtime process | Done | Detached supervisor, restart recovery, process-tree containment (B-04), cancel, pause and resume. | Mock agents run as real processes; killing the chair or the supervisor at each stage recovers. |
+| 3. Real chairs ([specification](phase-3-real-chairs.md)) | In progress (`P3-1`–`P3-4` done; `P3-5`–`P3-6` open) | Adapters for Codex, Claude and Gemini chair turns; live quota registry with consumption rate and confidence. | One supervised live succession per member, with the owner present. |
+| 4. Wake-up and visibility | Open | Reactivation after reboot, `session status`, event log entries, notification on BLOCKED. | A live hibernate and resume across a real quota reset. |
+| 5. Unattended use | Open | Run from an installed release; dynamic thresholds from recorded consumption and handoff cost. | The owner starts a session, leaves, and the work completes. |
 
 Phase 1 acceptance tests, named after the specification: proactive A to B; A to B to C; chair killed without
 warning; incomplete handoff; two claimants, one winner; stale chair reconnects and is refused; shared pool exhausts

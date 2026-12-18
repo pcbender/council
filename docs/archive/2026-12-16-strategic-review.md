@@ -1,8 +1,10 @@
 # Council — The learning software factory
 
+> **Archived (2026-12-18):** Historical strategic review consultation record against v0.4.0. See [docs/README.md](../README.md) for current active documentation.
+
 Strategic review · 16 December 2026 · Codex chair · Claude and Gemini consulted independently
 
-**Historical consultation record** against f757866, release 0.4.0. The current [vision](../vision.md), [architecture](../factory-architecture.md), [roadmap](../roadmap.md) and [backlog](../backlog.md) supersede these proposals where they differ.
+**Historical consultation record** against f757866, release 0.4.0. The current [vision](../vision.md), [architecture](factory-architecture.md), [roadmap](../roadmap.md) and [backlog](../backlog.md) supersede these proposals where they differ.
 
 **Adopt the ambition. Make the first proof a better engineering decision.** Ask the owner to identify a recurring source of rework, change one briefing or assignment practice based on linked evidence, then measure the next comparable cases. If the evidence changes no decision, investigate why before investing in prediction. If a decision changes but outcomes do not improve, report both facts.
 
@@ -21,13 +23,13 @@ Preserve subscription efficiency as the immediate buying reason and the maintain
 | Evidence | [A-2](../../scripts/council_events.py) records dispatch and classification. [A-1](../../scripts/council_report.py) counts records. Neither establishes end-to-end acceptance. | Finish F-004–006. Reconcile Swarm submissions, returns, checkpoints and cost records with attempts. A missing result stays unknown. |
 | Accessibility | Current setup calls for a chair and a voting peer. [Ledger creation](../../scripts/council.py#L3289) requires at least one vote. | Guided one-resource planning and a truthful stopping point are new. Requirements, provisioning and forecasting already have roadmap homes. |
 | Visibility | CLI status and JSON reports exist. | New local presentation layer. Remote control, a server and live streaming each need separate justification. |
-| Learning | [Architecture §§5–8](../factory-architecture.md) already anticipates profiles, evidence quality, forecasting and verified findings. Evaluations exist. | Extend to budgeted experiments, decision histories and prospective comparisons. Local weight updates are a separate research question. |
+| Learning | [Architecture §§5–8](factory-architecture.md) already anticipates profiles, evidence quality, forecasting and verified findings. Evaluations exist. | Extend to budgeted experiments, decision histories and prospective comparisons. Local weight updates are a separate research question. |
 | Collective experience | [Vision](../vision.md) already allows optional sanitized sharing. | A central operator, consent lifecycle, comparable cohorts, abuse controls and a trusted distribution channel would be new responsibilities. |
 | Self-development | Worktrees, [linked installs](../../scripts/council_install.py#L55), release packaging and optional commit enforcement exist. F-010 specifies separation. | Enforce the boundary, isolate experiments, test promotion and rollback. Extend F-008 beyond Council itself. |
 
 ## Proposed architecture amendments
 
-Keep the existing CLI and skills as clients. Add a responsibility table to [the architecture](../factory-architecture.md), with no implied process split, new storage engine or mandatory network connection.
+Keep the existing CLI and skills as clients. Add a responsibility table to [the architecture](factory-architecture.md), with no implied process split, new storage engine or mandatory network connection.
 
 | Domain | Owns | Boundary |
 |---|---|---|
