@@ -2453,6 +2453,7 @@ SESSION_ALLOWED_OPS = {
     "review": {"review", "enter"},
     "approve": {"approve", "enter"},
     "gate": {"gate", "enter"},
+    "commit": {"commit", "enter"},
     "reconcile_op": {"reconcile", "enter"},
 }
 
