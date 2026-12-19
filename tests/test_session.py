@@ -676,8 +676,32 @@ class SessionTest(unittest.TestCase):
         self.work.finish(self.session, again, state="review")
         self.step()
         self.created(again)
+        (self.repo / ".council" / "runs" / self.row(again)["run"] / "swarm-change.json").write_text("{}")
         with self.assertRaisesRegex(SessionError, "already has run"):
             self.ask_work(chair, epoch, "t1")
+
+    def test_a_task_whose_run_never_began_is_dispatched_again(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch, "t1")
+        self.step()
+        self.created(ident)  # the run was opened, then Swarm refused the task
+        self.work.finish(self.session, ident, exit=2, message="refused", leftover=True)
+        self.step()
+        with self.assertRaisesRegex(SessionError, "still being stopped"):
+            self.ask_work(chair, epoch, "t1")
+        with self.session._txn() as s:
+            s["assignments"][ident]["leftover_stopped"] = True
+        again = self.ask_work(chair, epoch, "t1")
+        self.assertNotEqual(self.row(again)["run"], self.row(ident)["run"])
+        self.assertEqual(self.session.read()["tasks"]["t1"]["run"], self.row(again)["run"])
+
+    def test_a_chair_gives_itself_only_fast_work(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        with self.assertRaisesRegex(SessionError, "tier must be fast"):
+            self.session.request_work(chair, epoch, "t1", "dispatch", member=chair, tier="standard", brief="do it")
+        self.assertIsNone(self.session.read()["tasks"]["t1"].get("run"))
+        self.ask_work(chair, epoch, "t1", member=chair)
 
     def test_stale_epoch_requested_assignment_transitions_to_interrupted(self):
         chair, epoch = self.running_chair("a")

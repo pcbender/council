@@ -82,7 +82,8 @@ typed tools.
 ### Sending out work
 1. `dispatch`, `review`, `answer`, `return` and `gate` write a **request** to `session.json` with its own ID, epoch, task,
    member, tier and the hash of its brief. The engine checks that the task is open and no other work holds it. Swarm
-   checks the member, tier and brief when the step runs, and its refusal reaches the chair as the result.
+   checks the member, tier and brief when the step runs, and its refusal reaches the chair as the result. Work a chair
+   gives itself must be `fast`, which the engine checks at once.
 2. The supervisor saves a process key on the request, then starts the matching Council command through
    `council_process.start`. One key never starts two processes.
 3. The outcome is read from the run's own records, never from the exit code alone. The step writes it as its last act,
@@ -123,8 +124,8 @@ history hash or move recovery.
   stopped and no live operations; it records the release in `session.json`, appends a `"release"` chair event, and clears
   `ledger["session"]` idempotently.
 - **Approvals, reviewers and hooks.** Earlier-epoch Swarm approvals and independent-review proofs become reviewable
-  again; older records without an epoch count as epoch 1. A task whose dispatch created no run can be dispatched again,
-  while redispatch after a ledger exists is refused. At `SELECT`, open non-released tasks' ledgers populate
+  again; older records without an epoch count as epoch 1. A task whose dispatch was refused before Swarm recorded its task
+  can be dispatched again, in a new run, because no worker has started; after that, redispatch is refused. At `SELECT`, open non-released tasks' ledgers populate
   `session["reviewers"]`. Brief `## Test command` execution is disabled on session-bound runs until confined test
   execution exists. The approval hook protects `session.json`, its lock files, briefs and `work/*.result.json` (including
   Windows case, trailing-dot/space spellings and junctions), prompts for `session release`, and verifies `session.json`

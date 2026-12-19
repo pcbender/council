@@ -69,8 +69,14 @@ last operation: it stops the session until they answer. Only an entry of `decisi
 the owner; a plain text there is a note by a chair. You keep no memory between turns: the records below are all you
 get, so put in them whatever matters later.
 
-`ops` are carried out in order, at most 20, and stop at the first one that is refused. Every field is text, `needs` is a
-list, and `?` marks an optional field:
+`ops` are carried out in order, at most 20, and stop at the first one that is refused. Each is an object whose `op`
+names it, next to its fields:
+
+{"op": "record", "kind": "decisions", "text": "Keep the old signature."}
+{"op": "resume", "task": "t1"}
+
+These are the values of `op`, each with its fields. Every field is text, `needs` is a list, and `?` marks an optional
+one:
 
 OPERATIONS
 
@@ -78,9 +84,12 @@ How one task goes:
 
 1. `add_task`, then `dispatch` with `member` "any" unless one is needed. `tier` is the difficulty. The brief is all the
    worker sees: state the goal, how to check it, and a `## Allowed paths` section with a bullet list of paths or globs.
+   You may give a small change to yourself by naming your own member, but only at tier `fast`.
 2. `wait`. The result appears in the task's assignment with a `state`.
    - `review`: read the `diff` file. `return` it with concrete defects, or go on.
    - `question`: `answer` it. `queued`: `resume` it later. `failed` or `interrupted`: look at what is there first.
+   - no `state` after a `dispatch`: it was refused before any work began. Correct what `message` or `error` says and
+     `dispatch` the same task again.
 3. Ask for an independent `review`. It needs a member that neither chairs nor did the work.
 4. After a pass, `approve` with the `fingerprint` from the result.
 5. After approval, `gate`. If it passes, `commit`, wait for success, then `finish_task`.
@@ -126,7 +135,8 @@ def _check(value, rule, field: str) -> None:
 
 def _operation(op) -> dict:
     if not isinstance(op, dict) or not isinstance(op.get("op"), str) or op["op"] not in OPS:
-        raise ValueError(f"each operation needs an `op`, one of {', '.join(OPS)}")
+        raise ValueError('each operation is an object with an `op` field, such as {"op": "resume", "task": "t1"}. '
+                         f"`op` is one of {', '.join(OPS)}")
     rules = OPS[op["op"]]
     optional = {name[:-1] for name in rules if name.endswith("?")}
     op = {k: v for k, v in op.items() if not (k in optional and v in ("", [], None))}

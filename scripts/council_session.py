@@ -335,8 +335,14 @@ class Session:
             if kind == "dispatch":
                 if item.get("run") and item["run"] in released:
                     raise SessionError(f"Task {task}'s run {item['run']} was released from this session.")
-                if item.get("run") and (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
+                if details["member"] == chair and details["tier"] != "fast":
+                    raise SessionError(f"You are {chair}. Work you give yourself is for small changes: its tier must "
+                                       "be fast. Give harder work to another member.")
+                # Swarm saves its task before any worker starts, so a run without one never began.
+                if item.get("run") and any(self._run_folder(s, item["run"]).glob("swarm-*.json")):
                     raise SessionError(f"Task {task} already has run {item['run']}; resume or reconcile it instead.")
+                if any(a["task"] == task and self._leftover(a) for a in s["assignments"].values()):
+                    raise SessionError(f"Task {task}'s last dispatch is still being stopped; wait, then try again.")
                 brief = details.pop("brief").encode("utf-8", "surrogatepass")
                 details["brief_sha256"] = hashlib.sha256(brief).hexdigest()
                 path = self.brief_path(ident)
