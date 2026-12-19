@@ -88,8 +88,8 @@ How one task goes:
 2. `wait`. The result appears in the task's assignment with a `state`.
    - `review`: read the `diff` file. `return` it with concrete defects, or go on.
    - `question`: `answer` it. `queued`: `resume` it later. `failed` or `interrupted`: look at what is there first.
-   - no `state` after a `dispatch`: it was refused before any work began. Correct what `message` or `error` says and
-     `dispatch` the same task again.
+   - no `state` after a `dispatch`: if `message` or `error` says it was refused, correct that and `dispatch` the same
+     task again. If work has begun after all, that is refused too: then `resume` it and look at what is there.
 3. Ask for an independent `review`. It needs a member that neither chairs nor did the work.
 4. After a pass, `approve` with the `fingerprint` from the result.
 5. After approval, `gate`. If it passes, `commit`, wait for success, then `finish_task`.

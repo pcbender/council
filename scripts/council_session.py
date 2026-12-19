@@ -654,21 +654,28 @@ class Session:
         return Path(s["checkout"]) / ".council" / "runs" / run
 
     def _repeated_failure(self, s: dict, task: str, kind: str, details: dict) -> str:
-        """Why the task's last steps failed, if they were all this one, recently, with the same outcome. Otherwise a
-        chair could repeat a hopeless step for as long as its quota lasts."""
+        """Why this chair's last steps for the task failed, if they were all this one, recently, with the same outcome.
+        Otherwise a chair could repeat a hopeless step for as long as its quota lasts."""
         def failure(row):
             result = row["result"] or {}
             return str(result.get("error") or result.get("exit") and (result.get("message") or "it failed") or "")
 
         last = [a for a in s["assignments"].values() if a["task"] == task][-REPEATS:]
-        same = [failure(a) for a in last if (a["kind"], a["details"]) == (kind, details)
+        same = [failure(a) for a in last if (a["kind"], a["details"], a["epoch"]) == (kind, details, s["epoch"])
                 and self.clock() - a["since"] <= s["mandate"]["recheck_seconds"]]
-        return _plain(same[0]) if len(same) == REPEATS and len(set(same)) == 1 else ""
+        alike = {re.sub(r"[0-9a-f]{8,}|[0-9.]+", "#", text) for text in same}  # IDs and times differ each time
+        return _plain(same[-1]) if len(same) == REPEATS and len(alike) == 1 else ""
 
     def _begun(self, s: dict, run: str) -> bool:
         """Swarm saves its task before any worker starts, so a run without one never began. Its task can be dispatched
         again in a new run, which waits like any write step until nothing is left of the first."""
-        return any(self._run_folder(s, run).glob("swarm-*.json"))
+        try:
+            (self._run_folder(s, run) / "swarm-change.json").stat()  # council_work.TASK
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass  # only its certain absence allows a second dispatch
+        return True
 
     @staticmethod
     def _leftover(row: dict) -> bool:

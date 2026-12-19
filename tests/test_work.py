@@ -32,6 +32,9 @@ class WorkTest(unittest.TestCase):
             s["lease"] = {"chair": "claude", "key": "k", "started": True, "acknowledged": True,
                           "since": time.time(), "renewed_at": time.time()}
         self.session.add_task("claude", 1, "Add hello!", "Add hello")  # not a valid Swarm task id
+        repeats = patch("council_session.REPEATS", 1000)  # these tests repeat a failing step on purpose
+        repeats.start()
+        self.addCleanup(repeats.stop)
 
     def ask(self, kind, chair=None, epoch=None, **details):
         s = self.session.read()

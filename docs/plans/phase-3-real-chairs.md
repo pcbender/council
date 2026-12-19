@@ -126,9 +126,10 @@ history hash or move recovery.
 - **Approvals, reviewers and hooks.** Earlier-epoch Swarm approvals and independent-review proofs become reviewable
   again; older records without an epoch count as epoch 1. A task whose dispatch was refused before Swarm recorded its task
   can be dispatched again, in a new run, because no worker has started; after that, redispatch is refused. A step that
-  failed twice in a row in the same way is refused for a while, so that no chair repeats it endlessly. At `SELECT`, the
-  ledgers of open, non-released tasks whose run began populate `session["reviewers"]`. Brief `## Test command`
-  execution is disabled on session-bound runs until confined test execution exists. The approval hook protects `session.json`, its lock files, briefs and `work/*.result.json` (including
+  failed twice in a row in the same way is refused to that chair for a while, so that it is not repeated endlessly. At
+  `SELECT`, the ledgers of open, non-released tasks whose run began populate `session["reviewers"]`. Brief `## Test
+  command` execution is disabled on session-bound runs until confined test execution exists. The approval hook protects
+  `session.json`, its lock files, briefs and `work/*.result.json` (including
   Windows case, trailing-dot/space spellings and junctions), prompts for `session release`, and verifies `session.json`
   in `chair_stamp_current`.
 

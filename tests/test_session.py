@@ -726,10 +726,43 @@ class SessionTest(unittest.TestCase):
         fail("busy", **same)
         fail("no worker", **same)
         fail("no worker", **same)
+        with self.assertRaisesRegex(SessionError, "no worker"):
+            self.session.request_work(chair, epoch, "t1", "return", **same)
+        with self.session._txn() as s:  # the same chair, chosen again later, may try once more
+            s["epoch"] = s["lease"]["epoch"] = epoch + 1
+        again = self.session.request_work(chair, epoch + 1, "t1", "return", **same)
+        with self.session._txn() as s:
+            del s["assignments"][again]
+            s["epoch"] = s["lease"]["epoch"] = epoch
         self.world.now += 901  # what stood in the way may be gone by now
         with self.session._txn() as s:
             s["lease"]["renewed_at"] = self.world.now
         self.session.request_work(chair, epoch, "t1", "return", **same)
+
+    def test_the_same_failure_with_other_ids_and_times_counts_as_the_same(self):
+        chair, epoch = self.running_chair("a")
+        for run, seconds in (("8f41ad7d-3f79aa6c", "1.5"), ("8f41ad7d-0cbe1d22", "12")):
+            ident = self.ask_work(chair, epoch, "t1")
+            self.step()
+            self.work.finish(self.session, ident, error=f"cannot create runs/{run} after {seconds}s")
+            self.step()
+        with self.assertRaisesRegex(SessionError, "just failed 2 times"):
+            self.ask_work(chair, epoch, "t1")
+
+    def test_a_run_that_cannot_be_read_counts_as_begun(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        stat = Path.stat
+
+        def refuse(path, **kwargs):
+            if path.name == "swarm-change.json":
+                raise PermissionError(13, "denied")
+            return stat(path, **kwargs)
+
+        with mock.patch.object(Path, "stat", refuse), \
+                mock.patch("os.scandir", side_effect=PermissionError(13, "denied")), \
+                self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
 
     def test_a_chair_gives_itself_only_fast_work(self):
         chair, epoch = self.running_chair("a")
