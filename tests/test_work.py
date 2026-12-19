@@ -219,7 +219,8 @@ class WorkTest(unittest.TestCase):
             s["assignments"][first]["launched"] = True
         self.session._run_work(self.session.read())
         row = self.session.read()["assignments"][first]
-        self.assertEqual((row["status"], row["result"]), ("interrupted", {"error": "it ended without a result"}))
+        self.assertEqual((row["status"], row["result"]),
+                         ("interrupted", {"error": "it ended without a result", "lost": True}))
 
         self.session.reconcile("claude", 1, first, "The branch has no commit of it")
         second = self.ask("commit", message="ship")
