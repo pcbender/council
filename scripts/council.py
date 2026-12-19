@@ -70,6 +70,7 @@ import council_openrouter
 import council_budget
 import council_report
 import council_session_cli
+import council_pids
 import council_swarm
 from council_quota import assess_quota, quota_lines
 from council_quota_probes import PROBE_TIMEOUT, AuthEvidence, _kill_tree, auth_evidence, probe_quota
@@ -1043,6 +1044,7 @@ def _run_plain(argv, stdin_text, cwd, timeout, finished=None, *, env=None):
                 argv, cwd=cwd, env=scrubbed_env() if env is None else env, stdin=stdin, stdout=stdout, stderr=stderr,
                 start_new_session=os.name != "nt") as proc:
             try:
+                resources.enter_context(council_pids.provider(proc.pid, argv[0], cwd))
                 arm()
                 try:
                     code = _wait_for_exit(proc, timeout, reader, finished)
@@ -1184,17 +1186,18 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
                 output.put(None)
 
         try:
-            threading.Thread(target=read_output, daemon=True).start()
-            while True:
-                try:
-                    item = output.get(timeout=_time_left(deadline, argv, timeout))
-                except queue.Empty:
-                    raise subprocess.TimeoutExpired(argv, timeout) from None
-                if item is None:
-                    break
-                if isinstance(item, Exception):
-                    raise item
-                chunks.append(item)
+            with council_pids.provider(getattr(proc, "pid", None), argv[0], cwd):
+                threading.Thread(target=read_output, daemon=True).start()
+                while True:
+                    try:
+                        item = output.get(timeout=_time_left(deadline, argv, timeout))
+                    except queue.Empty:
+                        raise subprocess.TimeoutExpired(argv, timeout) from None
+                    if item is None:
+                        break
+                    if isinstance(item, Exception):
+                        raise item
+                    chunks.append(item)
         except BaseException as exc:
             _kill_tree(proc)
             with contextlib.suppress(Exception):
@@ -1205,7 +1208,7 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
         return ANSI.sub("", "".join(chunks)).replace("\r", ""), code
     import pty
     import select
-    with _member_cancel_signals() as arm:
+    with _member_cancel_signals() as arm, contextlib.ExitStack() as resources:
         pid, fd = pty.fork()
         if pid == 0:
             try:
@@ -1214,6 +1217,7 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
             finally:
                 os._exit(127)
         try:
+            resources.enter_context(council_pids.provider(pid, argv[0], cwd))
             arm()
             while True:
                 ready, _, _ = select.select([fd], [], [], min(0.25, _time_left(deadline, argv, timeout)))
@@ -1300,6 +1304,9 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
     stopped = False  # finished its turn, then had to be stopped
     try:
         with contextlib.ExitStack() as execution:
+            if cfg.get("chair_turn"):
+                execution.enter_context(council_pids.dispatch(
+                    workspace, None, "chair", name, session=out_dir.parents[1]))
             # Codex writes its last message before Council can classify the exit.
             # Keep that file out of the run directory until it is safe to publish.
             provider_file = out_file
@@ -3883,6 +3890,7 @@ def _cmd_handoff(args, config) -> int:
             print(wait)
     print(f"handoff: {brief}")
     if launch:
+        council_pids.chair(run_dir, target, pid=pid, executable=executable)
         print(f"{target} is open in a new window (pid {pid}); it becomes chair when it accepts the offer.")
     else:
         print(f"Open {target} interactively in {ledger['checkout']} with this first prompt:\n  {prompt}")
@@ -3999,6 +4007,7 @@ def _cmd_chair(args, config) -> int:
                 ledger["candidates"] = successor_candidates(ledger, config)
             checkpoint(run_dir, ledger, args.phase, args.next_action)
             save_ledger(run_dir, ledger)
+        council_pids.chair(run_dir, chair)
         print(f"ledger created: chair={chair} epoch=1 votes={votes}"
               f"{' chair-review=on' if chair_review else ''}\nEvery council command on this run now "
               f"needs --chairman {chair} --epoch 1\nNext: {chair_command(run_dir, 'status', '')}")
@@ -4155,6 +4164,8 @@ def _cmd_chair(args, config) -> int:
         else:
             for command in _next_commands(run_dir, ledger, ledger["candidates"]):
                 print(f"next: {command}")
+    if action in ("accept", "checkpoint") or (action == "takeover" and detect_chairman() == target):
+        council_pids.chair(run_dir, ledger["chair"])
     return 0
 
 
@@ -4888,8 +4899,10 @@ def _cmd_run(args, config, kind: str, events, scope):
         else:
             timeout = args.timeout
     attempt_id = _production_attempt_id(op)
-    result = run_member(args.member, prompt_file, member_workspace, out_dir, cfg, timeout,
-                        model=model, effort=effort, **({"unit": input_stem} if op else {}))
+    with council_pids.dispatch(workspace, out_dir, "reviewer" if review else "consult",
+                               args.member, op, getattr(args, "task_id", None)):
+        result = run_member(args.member, prompt_file, member_workspace, out_dir, cfg, timeout,
+                            model=model, effort=effort, **({"unit": input_stem} if op else {}))
     events.finished(attempt_id, result, workspace=workspace, ledger=ledger, op=op, run_dir=out_dir,
                     member=args.member, kind=kind, tier=tier, model=model, unit=args.member)
     record_usage(args.member, kind, result, tier=tier, model=result.model_used,
@@ -5602,11 +5615,12 @@ def _cmd_task(args, config, events, scope):
     input_stem = f"op-{op['id']}" if op else unit
     input_suffixes = ["task-prompt.md", "raw.md"] if provider_task else []
     attempt_id = _production_attempt_id(op)
-    with worker_temp(wt) as temp_state:
+    with worker_temp(wt) as temp_state, council_pids.dispatch(wt, run_dir, "worker", args.member, op, task_id):
         if not provider_task:
             check_resumed_launch()
             kwargs = {"allow_test_cmd": False} if (ledger_dir and admission.get("session")) else {}
-            result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model, **kwargs)
+            with council_pids.provider(os.getpid(), sys.executable, wt):
+                result = run_ollama_task(brief_text, wt, allowed, cfg, timeout=timeout, desired_model=model, **kwargs)
         else:
             prompt = (f"You are a council member doing a task. Your role: {cfg.get('role', '')}\n\n"
                       + brief_text + "\n" + WRITE_INSTRUCTIONS.format(
@@ -6095,6 +6109,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_chair_commands(sub)
     council_session_cli.add_command(sub)
+    council_pids.add_command(sub)
     council_swarm.add_command(sub, TIERS, WRITE_MEMBERS)
     council_report.add_command(sub)
     resources = sub.add_parser("resources", help="inspect configured resources without dispatching work")
@@ -6130,6 +6145,8 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args()
+    if args.cmd == "agents":
+        return council_pids.run(args, sys.modules[__name__])
     if args.cmd in ("install", "update", "uninstall", "build-release"):
         return council_install.run(args, SKILL_ROOT, _file_lock, _write_utf8_atomic, DEFAULT_CONFIG)
     if args.cmd == "report":  # read-only; needs no member configuration

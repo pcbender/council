@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import json
 import math
+import os
 import re
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from council_quota import FIVE_HOUR_MINUTES, assess_quota, quota_lines
 from council_budget import Budget
+import council_pids
 
 
 def add_command(sub, tiers, workers):
@@ -350,13 +352,14 @@ An acceptance binds you to the stated allowed paths. Ask about scope changes.
     prompt += json.dumps({k: task.get(k) for k in ("id", "generation", "workspace", "base",
                         "allowed_paths", "checkpoint", "last_plan")}) + "\n" + brief
     timeout = 120
-    with tempfile.TemporaryDirectory(prefix="council-offer-") as directory:
+    with tempfile.TemporaryDirectory(prefix="council-offer-") as directory, \
+            council_pids.dispatch(folder, folder, "worker", member, task_id=task["id"]):
         scratch = Path(directory)
         file = scratch / "offer.md"
         file.write_text(prompt, encoding="utf-8")
         if member == "ollama":
             url = cfg.get("base_url") or "http://127.0.0.1:11434"
-            with core._ollama_gpu_lock(timeout=timeout):
+            with core._ollama_gpu_lock(timeout=timeout), council_pids.provider(os.getpid(), sys.executable, scratch):
                 data = core._ollama_http(url, "/api/chat", payload=dict(
                     model=model, stream=False, format="json", messages=[dict(role="user", content=prompt)]
                 ), timeout=timeout)
@@ -529,6 +532,7 @@ def review(core, config, args, folder, task, path, ledger, requested=None, *, ti
             *([f"--effort={effort}"] if effort is not None else []),
             *(["--ignore-quota"] if ignore_quota else []),
             *(["--epoch", str(args.epoch)] if ledger else [])])
+        options.task_id = task["id"]
         if core.cmd_run(options, config, kind="review"):
             raise ValueError("Review failed. Retry swarm review.")
         current(core, folder, args, ledger, check_session=False)
