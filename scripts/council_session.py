@@ -39,6 +39,7 @@ MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "
 WORK = {"dispatch": ("member", "tier", "brief"), "answer": ("text",), "resume": (), "review": (), "gate": (),
         "approve": ("fingerprint",), "return": ("fingerprint", "text"), "reconcile_op": ("op_id", "note"),
         "commit": ("message",)}
+REPEATS = 3  # failures of one step in a row, without progress, before a chair must do something else
 WRITE_WORK = frozenset({"dispatch", "answer", "resume", "return", "commit"})
 STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
 FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
@@ -335,7 +336,10 @@ class Session:
             if kind == "dispatch":
                 if item.get("run") and item["run"] in released:
                     raise SessionError(f"Task {task}'s run {item['run']} was released from this session.")
-                if item.get("run") and (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
+                if details["member"] == chair and details["tier"] != "fast":
+                    raise SessionError(f"You are {chair}. Work you give yourself is for small changes: its tier must "
+                                       "be fast. Give harder work to another member.")
+                if item.get("run") and self._begun(s, item["run"]):
                     raise SessionError(f"Task {task} already has run {item['run']}; resume or reconcile it instead.")
                 brief = details.pop("brief").encode("utf-8", "surrogatepass")
                 details["brief_sha256"] = hashlib.sha256(brief).hexdigest()
@@ -349,6 +353,9 @@ class Session:
                 raise SessionError(f"Task {task}'s run {item['run']} was released from this session.")
             elif not (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
                 raise SessionError(f"Task {task}'s dispatch did not create its run; dispatch it again.")
+            if failure := self._repeated_failure(s, task, kind, details):
+                raise SessionError(f"This step just failed {REPEATS} times, the last time with: {failure} Do something "
+                                   "else, or ask the owner.")
             for row in s["assignments"].values():
                 if row["task"] == task and row["status"] == "reported":
                     row["status"] = "closed"
@@ -646,6 +653,37 @@ class Session:
     def _run_folder(self, s: dict, run: str) -> Path:
         return Path(s["checkout"]) / ".council" / "runs" / run
 
+    def _repeated_failure(self, s: dict, task: str, kind: str, details: dict) -> str:
+        """Why this chair's last steps for the task failed, if they were all this one, recently, and left the staged
+        work as it was. Otherwise a chair could repeat a hopeless step for as long as its quota lasts. A step whose
+        result was lost may have made progress, so it does not count."""
+        last = [a for a in s["assignments"].values() if a["task"] == task][-REPEATS:]
+        step = (kind, details, s["epoch"])
+        results = [a["result"] or {} for a in last if (a["kind"], a["details"], a["epoch"]) == step
+                   and self.clock() - a["since"] <= s["mandate"]["recheck_seconds"]]
+        if (len(results) < REPEATS or not all(r.get("error") or r.get("exit") for r in results)
+                or any(r.get("lost") for r in results)
+                or any(r.get("fingerprint") != results[0].get("fingerprint") for r in results)):
+            return ""
+        return _plain(results[-1].get("error") or results[-1].get("message") or "no reason given")
+
+    def _begun(self, s: dict, run: str) -> bool:
+        """Swarm saves its task and the ledger journals the operation before any worker starts, so a run with neither
+        never began. Its task can be dispatched again in a new run, which waits like any write step until nothing is
+        left of the first."""
+        results = [a["result"] or {} for a in s["assignments"].values() if a["run"] == run]
+        if any(r.get("state") or r.get("pending_reconcile") for r in results):
+            return True
+        folder = self._run_folder(s, run)
+        try:
+            names = [name.lower() for name in os.listdir(folder)]
+            return (any(name.startswith("swarm-") and name.endswith(".json") for name in names)
+                    or bool(json.loads((folder / self.core.LEDGER_NAME).read_text(encoding="utf-8"))["ops"]))
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, LookupError, TypeError):
+            return True  # only the certain absence of work allows a second dispatch
+
     @staticmethod
     def _leftover(row: dict) -> bool:
         """A finished step whose leftover process could not be stopped yet."""
@@ -673,7 +711,8 @@ class Session:
         released = set(s.get("released_runs") or ())
         needed, critical = set(), set()
         for item in s["tasks"].values():
-            if item["status"] == "done" or not item.get("run") or item["run"] in released:
+            if (item["status"] == "done" or not item.get("run") or item["run"] in released
+                    or not self._begun(s, item["run"])):
                 continue
             try:
                 ledger = self.core.load_ledger(self._run_folder(s, item["run"]))
@@ -724,7 +763,8 @@ class Session:
         if row["status"] != "running" or s["paused"]:
             return None  # the owner ended or paused the session meanwhile
         key, lost = row["key"], {"status": "interrupted", "result": {
-            "error": "it ended without a result" if row["launched"] else "not started before the chair changed"}}
+            "error": "it ended without a result" if row["launched"] else "not started before the chair changed",
+            "lost": True}}
         try:
             living = self.work.alive(key)  # asked first: once it is gone, a missing result stays missing
             if result := self.work.outcome(ident):

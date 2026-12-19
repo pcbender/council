@@ -302,7 +302,8 @@ def _step(core, session, ident: str) -> dict:
             raise ValueError(f"Operation {details['op_id']} does not need reconciliation.")
     elif kind != "dispatch":
         if not (run / f"swarm-{TASK}.json").is_file():
-            raise ValueError(f"Run {row['run']} has no Swarm task yet.")
+            raise ValueError(f"Run {row['run']} has no Swarm task: its dispatch was refused before any work began. "
+                             "Dispatch the task again.")
     if ledger["chair"] != row["chair"]:
         ledger = core.session_enter(run, row["chair"], ident)
     owner = ["--dir", str(run), "--chairman", row["chair"], "--epoch", str(ledger["epoch"])]

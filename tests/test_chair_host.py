@@ -264,6 +264,16 @@ class HostTest(unittest.TestCase):
                 self.assertNotEqual(lease["chair"], s["transition"]["from"])
         self.assertEqual(self.world.most_chairs, 1)
 
+    def test_the_instructions_and_the_refusal_show_the_shape_of_an_operation(self):
+        import re
+        shown = re.findall(r'\{"op": [^}]+\}', council_chair.RULES)
+        self.assertTrue(shown)
+        for example in shown:
+            council_chair._operation(json.loads(example))  # what the rules show is valid
+        for wrong in ({"resume": "t1"}, {"kind": "resume", "task": "t1"}):  # as live models wrote it
+            with self.assertRaisesRegex(ValueError, '"op": "resume"'):
+                council_chair._operation(wrong)
+
     def test_operations_wait_out_a_pause(self):
         pauses = []
 

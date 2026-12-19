@@ -366,7 +366,17 @@ class SessionTest(unittest.TestCase):
         folder = self.repo / ".council" / "runs" / run_name
         folder.mkdir(parents=True, exist_ok=True)
         council.save_ledger(folder, ledger)
+        (folder / "swarm-change.json").write_text("{}", encoding="utf-8")  # its task began
         return ledger
+
+    def test_a_run_that_never_began_needs_no_reviewers(self):
+        self.running_chair("a")
+        self.with_run(chairs=("a",), authors=("b",))
+        ledger = {"chairs": ["a"], "authors": ["b"], "policy": {"votes": 1}}
+        with mock.patch.object(council, "load_ledger", return_value=ledger):
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), ["c"])
+            (self.repo / ".council" / "runs" / "r1" / "swarm-change.json").unlink()
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), [])
 
     def test_selection_spares_a_member_a_change_still_needs_as_its_reviewer(self):
         self.running_chair("a")
@@ -676,8 +686,163 @@ class SessionTest(unittest.TestCase):
         self.work.finish(self.session, again, state="review")
         self.step()
         self.created(again)
+        (self.repo / ".council" / "runs" / self.row(again)["run"] / "swarm-change.json").write_text("{}")
         with self.assertRaisesRegex(SessionError, "already has run"):
             self.ask_work(chair, epoch, "t1")
+
+    def test_a_task_whose_run_never_began_is_dispatched_again(self):
+        chair, epoch = self.running_chair("a")
+        ident = self.ask_work(chair, epoch, "t1")
+        self.step()
+        self.created(ident)  # the run was opened, then Swarm refused the task
+        self.work.finish(self.session, ident, exit=2, message="refused", leftover=True)
+        self.step()
+        again = self.ask_work(chair, epoch, "t1")  # accepted at once, so the chair can wait for it
+        with mock.patch.object(self.work, "stop", return_value=False):
+            self.step()
+        self.assertEqual(self.row(again)["status"], "requested")  # what the first left behind still runs
+        self.step()
+        self.step()
+        self.assertEqual(self.row(again)["status"], "running")
+        self.assertNotEqual(self.row(again)["run"], self.row(ident)["run"])
+        self.assertEqual(self.session.read()["tasks"]["t1"]["run"], self.row(again)["run"])
+
+    def test_a_step_that_keeps_failing_is_not_repeated_without_end(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+
+        def attempt(result, text="again"):
+            ident = self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text=text)
+            self.step()
+            self.work.finish(self.session, ident, **result)
+            self.step()
+
+        def refused():
+            before = self.session.read()["assignments"]
+            with self.assertRaisesRegex(SessionError, "failed 3 times.*reason 3"):
+                self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text="again")
+            self.assertEqual(self.session.read()["assignments"], before)
+
+        for n in (1, 2, 3):  # the texts differ, for example in a temporary path
+            attempt(dict(error=f"reason {n}"))
+        refused()
+        attempt(dict(error="reason"), text="something else")  # another step is another attempt
+        for n in (1, 2):
+            attempt(dict(exit=2, message=f"reason {n}", fingerprint="f1"))
+        attempt(dict(exit=2, message="stopped early", fingerprint="f2"))  # the staged work advanced
+        for n in (1, 2, 3):
+            attempt(dict(exit=2, message=f"reason {n}", fingerprint="f3"))
+        refused()
+        with self.session._txn() as s:  # the same chair, chosen again later, may try once more
+            s["epoch"] = s["lease"]["epoch"] = epoch + 1
+        again = self.session.request_work(chair, epoch + 1, "t1", "return", fingerprint="f", text="again")
+        with self.session._txn() as s:
+            del s["assignments"][again]
+            s["epoch"] = s["lease"]["epoch"] = epoch
+        self.world.now += 901  # what stood in the way may be gone by now
+        with self.session._txn() as s:
+            s["lease"]["renewed_at"] = self.world.now
+        self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text="again")
+
+    def test_a_lost_result_does_not_count_as_a_failure_without_progress(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        for result in (dict(error="busy"), dict(error="no worker"), {}):  # the last one crashed, perhaps after a save
+            ident = self.session.request_work(chair, epoch, "t1", "resume")
+            self.step()
+            self.work.finish(self.session, ident, **result)
+            self.step()
+        self.assertEqual(self.session.read()["assignments"][ident]["status"], "interrupted")
+        self.session.reconcile(chair, epoch, ident, "it had saved a checkpoint")
+        self.session.request_work(chair, epoch, "t1", "resume")
+
+    def test_a_start_that_was_not_recorded_does_not_count_as_a_failure_without_progress(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        for _ in range(2):
+            ident = self.session.request_work(chair, epoch, "t1", "resume")
+            self.step()
+            self.work.finish(self.session, ident, error="busy")
+            self.step()
+        ident = self.session.request_work(chair, epoch, "t1", "resume")
+        self.step()
+        self.work.finish(self.session, ident)
+        with self.session._txn() as s:  # the supervisor died before it recorded the start
+            s["assignments"][ident]["launched"] = False
+
+        def pause(_):  # the owner pauses between the two looks at the session
+            with self.session._txn() as s:
+                s["paused"] = True
+
+        with mock.patch.object(self.work, "outcome", pause):
+            self.step()
+        with self.session._txn() as s:
+            s["paused"] = False
+        self.assertEqual(self.session.read()["assignments"][ident]["status"], "interrupted")
+        self.session.reconcile(chair, epoch, ident, "it had saved a checkpoint")
+        self.session.request_work(chair, epoch, "t1", "resume")
+
+    def test_a_journaled_operation_counts_as_begun(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        run = self.repo / ".council" / "runs" / "r1"
+        (run / "swarm-change.json").unlink()
+        ledger = json.loads((run / "chair.json").read_text(encoding="utf-8"))
+        for text in (json.dumps({**ledger, "ops": [{"kind": "task"}]}), "{"):  # or a ledger nobody can read
+            (run / "chair.json").write_text(text, encoding="utf-8")
+            with self.subTest(text[:1] + text[-1:]), self.assertRaisesRegex(SessionError, "already has run"):
+                self.ask_work(chair, epoch, "t1")
+
+    def test_recorded_work_counts_as_begun_whatever_is_left_of_its_files(self):
+        chair, epoch = self.running_chair("a")
+        records = {"t1": dict(exit=0, state="review"),
+                   "t2": dict(error="it broke", state=None, pending_reconcile=[{"kind": "task"}])}
+        for task, result in records.items():
+            with self.subTest(task):
+                self.with_run(run_name=f"run-{task}", task=task)
+                ident = self.session.request_work(chair, epoch, task, "resume")
+                self.step()
+                self.work.finish(self.session, ident, **result)
+                self.step()
+                folder = self.repo / ".council" / "runs" / f"run-{task}"
+                folder.rename(folder.with_name(f"moved-{task}"))
+                with self.assertRaisesRegex(SessionError, "already has run"):
+                    self.ask_work(chair, epoch, task)
+
+    def test_surviving_records_of_a_worker_count_as_begun(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        run = self.repo / ".council" / "runs" / "r1"
+        (run / "swarm-change.json").rename(run / "swarm-change.task.json")  # Swarm's own record was moved away
+        with self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
+        (run / "swarm-change.task.json").rename(run / "SWARM-CHANGE.JSON")  # Windows finds it under either name
+        with self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
+
+    def test_a_run_that_cannot_be_read_counts_as_begun(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        stat = Path.stat
+
+        def refuse(path, **kwargs):
+            if path.name == "swarm-change.json":
+                raise PermissionError(13, "denied")
+            return stat(path, **kwargs)
+
+        with mock.patch.object(Path, "stat", refuse), \
+                mock.patch("os.scandir", side_effect=PermissionError(13, "denied")), \
+                mock.patch("os.listdir", side_effect=PermissionError(13, "denied")), \
+                self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
+
+    def test_a_chair_gives_itself_only_fast_work(self):
+        chair, epoch = self.running_chair("a")
+        self.session.add_task(chair, epoch, "t1", "t1")
+        with self.assertRaisesRegex(SessionError, "tier must be fast"):
+            self.session.request_work(chair, epoch, "t1", "dispatch", member=chair, tier="standard", brief="do it")
+        self.assertIsNone(self.session.read()["tasks"]["t1"].get("run"))
+        self.ask_work(chair, epoch, "t1", member=chair)
 
     def test_stale_epoch_requested_assignment_transitions_to_interrupted(self):
         chair, epoch = self.running_chair("a")
