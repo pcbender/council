@@ -87,6 +87,7 @@ class DistributionTest(unittest.TestCase):
             "scripts/council_session_cli.py",
             "scripts/council_supervisor.py",
             "scripts/council_process.py",
+            "scripts/council_pids.py",
             "scripts/council_agents.py",
             "scripts/council_registry.py",
             "scripts/council_quota_monitor.py",

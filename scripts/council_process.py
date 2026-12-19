@@ -259,6 +259,7 @@ if _WINDOWS:
         return fn
 
     _open_process = _api("OpenProcess", HANDLE, DWORD, BOOL, DWORD)
+    _terminate_process = _api("TerminateProcess", BOOL, HANDLE, DWORD)
     _times = _api("GetProcessTimes", BOOL, HANDLE, LPVOID, LPVOID, LPVOID, LPVOID)
     _wait = _api("WaitForSingleObject", DWORD, HANDLE, DWORD)
     _close = _api("CloseHandle", BOOL, HANDLE)
@@ -287,19 +288,31 @@ if _WINDOWS:
             raise ct.WinError(ct.get_last_error())
         return result
 
-    def _created(pid):
+    def _handle_creation(handle):
+        times = [ct.c_ulonglong() for _ in range(4)]
+        _check(_times(handle, *(ct.byref(t) for t in times)))
+        result = _wait(handle, 0)
+        if result == 0xffffffff:
+            raise ct.WinError(ct.get_last_error())
+        return times[0].value if result == 258 else None  # WAIT_TIMEOUT
+
+    def terminate_if_created(pid, birth):
+        """Check and terminate through the same handle, even if the PID is recycled."""
+        handle = _check(_open_process(0x101001, False, pid))  # also PROCESS_TERMINATE
+        try:
+            if birth is not None and _handle_creation(handle) == birth:
+                _check(_terminate_process(handle, 1))
+        finally:
+            _close(handle)
+
+    def created(pid):
         handle = _open_process(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         # Our own host is accessible. Access denied means the PID was reused.
         if not handle and ct.get_last_error() in (5, 87):
             return None
         _check(handle)
         try:
-            times = [ct.c_ulonglong() for _ in range(4)]
-            _check(_times(handle, *(ct.byref(t) for t in times)))
-            result = _wait(handle, 0)
-            if result == 0xffffffff:
-                raise ct.WinError(ct.get_last_error())
-            return times[0].value if result == 258 else None  # WAIT_TIMEOUT
+            return _handle_creation(handle)
         finally:
             _close(handle)
 
@@ -447,7 +460,7 @@ else:
     def _boot_id():
         return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
-    def _created(pid):
+    def created(pid):
         if _LINUX:
             row = _stat(pid)
             if row and row[4] not in (b"Z", b"X"):
@@ -556,6 +569,9 @@ else:
                 return
             exited = exited or _note_exit(directory, child)
             time.sleep(_POLL)
+
+
+_created = created  # compatibility with existing session clients
 
 
 if __name__ == "__main__":

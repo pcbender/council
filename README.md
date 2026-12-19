@@ -309,6 +309,15 @@ On Windows this opens the successor in a new, interactive terminal window in the
 - The new session does not inherit the old agent's identity, Git overrides, or API keys that would bill Claude, Codex or Gemini.
 - On macOS and Linux, or with `--no-launch`, it prints the first prompt for you to paste into the successor.
 
+### Find and stop local agents
+
+Run `python scripts/council.py agents` (or `agents --json`) in the checkout to see live agents. After a handoff, look for the old chair by member and host. For example, a `claude` chair might be running in `agy`.
+
+- `agents stop <id>...` stops named agents. A chair also requires `--user-confirmed`. Council refuses to stop an ancestor marked `this session`.
+- `agents stop --all` stops workers, reviewers and consults. Add `--dir <run>` to limit it to one run. For supervised sessions, follow the printed `session cancel` command.
+
+The local registry requires an ignored `.council/` directory. If a worker's launcher has also exited, inspect the worktree before running the suggested `chair reconcile` command.
+
 ### Retired Pi chairs
 
 Only Claude, Codex and Gemini can take the chair. Legacy Pi runs remain readable. To recover one, use the normal confirmed takeover from a neutral terminal with Pi as the outgoing chair and an eligible subscription member as successor.

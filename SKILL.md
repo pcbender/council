@@ -188,6 +188,8 @@ A run survives the current chair running low on quota or its session ending. Run
 
 When you are the successor, follow the `handoff-e<N>.md` you were given before anything else.
 
+After accepting a handoff, run `python "SKILL_DIR/scripts/council.py" agents` to check for the old chair's window. Check both the member and the host CLI. Only with the user's confirmation, run `... agents stop <old-id> --user-confirmed`. Never target `this session`. For supervised chairs, use the printed session command only if the user wants to cancel the session.
+
 **Transfer** (the **user** owns the confirmation: ask before any transfer step; `--user-confirmed` records their yes, and a chair never passes it on its own).
 1. `... chair status --dir <dir>`: ranked successors, why the run must wait, and the next command.
 2. **Single step (recommended, especially when the old session is gone):** the **human** runs, from a neutral terminal in the **same checkout**:
