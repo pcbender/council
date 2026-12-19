@@ -290,6 +290,32 @@ class Cycle(unittest.TestCase):
                 self.assertFalse((self.run_dir/"swarm-demo.json").exists())
         self.offer.assert_not_called()
 
+    def test_review_settings_and_automatic_chair_review(self):
+        def run(name, prompt, wt, *args, **kwargs):
+            if kwargs.get("write"):
+                (wt / "x.txt").write_text("done")
+            return council.RunResult(name, True, text='{"verdict":"pass"}', model_used=kwargs["model"])
+
+        self.configure([ACCEPT], run)
+        with patch.object(council, "cmd_run", wraps=council.cmd_run) as dispatch, \
+                patch.object(swarm, "capacity", wraps=swarm.capacity) as capacity:
+            self.assertEqual(self.call("dispatch", "--member", "codex", "--tier", "fast", "--effort", "low",
+                                       "--brief", self.run_dir / "task.md"), 0)
+            auto = dispatch.call_args.args[0]
+            self.assertEqual((auto.member, auto.tier, auto.model, auto.effort), ("claude", "standard", None, None))
+            self.assertEqual(self.task()["independent_review"]["model"],
+                             council.resolve_tier(self.config["members"]["claude"], "standard")[0])
+            for flag in ("--model", "--effort"):
+                self.assertEqual(self.call("review", flag, "custom"), 2)
+            self.assertEqual(dispatch.call_count, 1)
+            self.assertEqual(self.call("review", "--member", "gemini", "--tier", "deep",
+                                       "--model", "gemini-custom", "--effort", "max"), 0)
+            self.assertEqual(capacity.call_args.args[3], "deep")
+            manual = dispatch.call_args.args[0]
+            self.assertEqual((manual.member, manual.tier, manual.model, manual.effort),
+                             ("gemini", "deep", "gemini-custom", "max"))
+            self.assertEqual(self.task()["independent_review"]["model"], "gemini-custom")
+
     def test_chair_requires_independent_pass(self):
         verdict = ["revise","pass"]
         def run(name, prompt, wt, *args, **kwargs):

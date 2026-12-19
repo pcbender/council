@@ -342,6 +342,22 @@ def resolve_tier(cfg: dict, tier: str | None = None, model: str | None = None,
     return resolved_model, resolved_effort
 
 
+def resolve_dispatch(member: str, cfg: dict, options: dict) -> tuple[str | None, str | None]:
+    """Pin cloud defaults in the same options used to replay a blocked dispatch."""
+    cloud = member in CLOUD_MEMBERS
+    implicit = cloud and not options.get("tier") and "model" not in options and not cfg.get("model")
+    if implicit:
+        options["tier"] = "standard"
+    model, effort = resolve_tier(cfg, options.get("tier"), options.get("model"), options.get("effort"))
+    if cloud and (not isinstance(model, str) or not model.strip()):
+        raise ChairError(f"No model configured for {member}. Pass --model or configure a tier model.")
+    if implicit:
+        options["model"] = model
+        if effort is not None:
+            options["effort"] = effort
+    return model, effort
+
+
 # ---------------------------------------------------------------------------
 # Global usage & quota ledger (~/.council/state.json)
 # ---------------------------------------------------------------------------
@@ -2825,6 +2841,24 @@ def barred_reviewers(ledger: dict) -> set[str]:
     return {*ledger["chairs"], *ledger["authors"]} - {chair_reviewer(ledger)}
 
 
+def model_family(model: str) -> str | None:
+    name = model.strip().lower()
+    if name.startswith(("claude", "opus", "sonnet", "haiku", "fable")):
+        return "claude"
+    if name.startswith("gemini"):
+        return "gemini"
+    if name.startswith(("gpt", "codex")):
+        return "codex"
+    return None
+
+
+def check_review_model(member: str, model: str, barred: set) -> None:
+    family = model_family(model)
+    if family and family != member and family in barred:
+        raise ChairError(f"Review refused: {model} belongs to the barred {family} family. "
+                         f"Choose --model from {member}'s own family or use another eligible reviewer.")
+
+
 def run_ledger(run_dir: Path, args, repo: Path | None = None) -> Path | None:
     """Resolve the ledger for a mutating command and reject ambiguous requests."""
     found = ledger_for(run_dir)
@@ -2842,7 +2876,7 @@ def run_ledger(run_dir: Path, args, repo: Path | None = None) -> Path | None:
 
 @contextlib.contextmanager
 def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path, brief: Path,
-                    brief_sha: str, **details):
+                    brief_sha: str, *, review_model: str | None = None, **details):
     """Journal an operation before it dispatches and hold its liveness lock until it ends.
     `brief_sha` hashes the exact bytes the dispatch sends, read once by the caller."""
     op_id = uuid.uuid4().hex[:12]
@@ -2887,6 +2921,9 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
                         raise ChairError(f"{member} already has a consult or review running in this run.")
                     if kind == "review" and member in barred_reviewers(ledger):
                         raise ChairError(f"{member} has chaired or authored work in this run and cannot review it.")
+                    if review_model:
+                        # A concurrent task may have added an author during preflight.
+                        check_review_model(member, review_model, barred_reviewers(ledger))
                 op.update(epoch=ledger["epoch"], run_id=ledger["run_id"], phase=ledger["progress"].get("phase"))
                 if getattr(args, "block", None):
                     claim_block(run_dir, ledger, op, args.block)
@@ -4222,7 +4259,7 @@ class AuthPreflightError(ChairError):
 def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0,
                      *, quota: bool = True, auth: bool = True) -> None:
     targets = {name: model} if name in config["members"] else {}
-    targets.update({peer: resolve_tier(config["members"][peer])[0] for peer in reviewers})
+    targets.update({peer: resolve_dispatch(peer, config["members"][peer], {})[0] for peer in reviewers})
     if not targets:
         return
     deadline = time.monotonic() + PROBE_TIMEOUT
@@ -4636,11 +4673,12 @@ def _cmd_run(args, config, kind: str, events, scope):
             return 2
         backlog_details = {"backlog": str(backlog), "backlog_sha": _sha(backlog_bytes)}
 
-    tier = getattr(args, "tier", None)
-    model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
-                                 effort=getattr(args, "effort", None))
-    brief_bytes, brief_sha = _read_brief(brief)
     options = dispatch_options(args, kind, workspace)
+    model, effort = resolve_dispatch(args.member, cfg, options)
+    tier = options.get("tier")
+    if review:
+        check_review_model(args.member, model, barred_reviewers(ledger) if ledger else {chairman})
+    brief_bytes, brief_sha = _read_brief(brief)
     quota, auth = _dispatch_preflight_options(args)
     if quota or auth:
         try:
@@ -4662,7 +4700,7 @@ def _cmd_run(args, config, kind: str, events, scope):
     if ledger_dir:
         op = scope.enter_context(chair_operation(
             ledger_dir, args, kind, args.member, pinned, brief, brief_sha, options=options,
-            **({"fingerprint": input_fingerprint} if review else {}), **backlog_details))
+            **({"fingerprint": input_fingerprint, "review_model": model} if review else {}), **backlog_details))
     input_stem = f"op-{op['id']}" if op else args.member
     input_suffixes = ["prompt.md", "raw.md"]
     role = "Backlog prioritization reviewer." if backlog_details else cfg.get("role", "")
@@ -4731,6 +4769,7 @@ def _cmd_run(args, config, kind: str, events, scope):
             result.notes.append(block_hint(ledger_dir, ledger, block))
     answer_path.write_text(result.text or "(no answer)\n" + "\n".join(result.notes), encoding="utf-8")
     meta = {k: v for k, v in result.__dict__.items() if k != "text"}
+    meta["tier"] = tier
     meta.update(backlog_details)
     meta["stderr"] = meta["stderr"][-2000:]
     if review:
@@ -4738,6 +4777,7 @@ def _cmd_run(args, config, kind: str, events, scope):
             "member": args.member, "verdict": "unavailable", "confidence": 0.0,
             "summary": "; ".join(result.notes) or "Member failed.", "findings": []}
         verdict["fingerprint"] = input_fingerprint
+        verdict["model"] = result.model_used or model
         if op:
             verdict.update(run_id=op["run_id"], epoch=op["epoch"])
         if diff_fingerprint(workspace) != input_fingerprint:
@@ -4754,7 +4794,7 @@ def _cmd_run(args, config, kind: str, events, scope):
     status = "ok" if result.ok else result.failure_status
     line = f"{args.member}: {status} in {result.seconds}s -> {answer_path}"
     if review:
-        line += f" | verdict={meta['verdict']}"
+        line += f" | verdict={meta['verdict']} model={verdict['model']}"
     if result.notes:
         line += " | " + " ".join(result.notes)
     print(line)
@@ -5311,9 +5351,8 @@ def _cmd_task(args, config, events, scope):
             print(f"Note: with {args.member} as an author only {len(left)} eligible reviewer(s) remain "
                   f"({', '.join(left) or 'none'}) for the run's {admission['policy']['votes']} required "
                   "vote(s); the gate will pause unless the user accepts a different standard.", file=sys.stderr)
-    tier = getattr(args, "tier", None)
-    model, effort = resolve_tier(cfg, tier=tier, model=getattr(args, "model", None),
-                                 effort=getattr(args, "effort", None))
+    model, effort = resolve_dispatch(args.member, cfg, options)
+    tier = options.get("tier")
     exists = wt.exists() or bool(git(repo, "branch", "--list", branch).strip())
     resuming = getattr(args, "resume", False)
     if resuming:

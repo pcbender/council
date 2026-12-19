@@ -95,7 +95,7 @@ For account totals, run GasGauge locally on port 4477. Swarm reads aggregate sev
 | Ollama | Qwen 3.5 9B | Qwen 2.5 Coder 14B | Qwen 3 Coder 30B |
 | OpenRouter | DeepSeek V4 Flash | Qwen 3 Coder Next | DeepSeek V4 Pro |
 
-These presets are a baseline for evaluation. Check `resources --discover` for local availability clues. Catalog entries alone establish neither qualification nor permission to spend. A tier model takes precedence over an agent-level model. To follow the agent default, set the tier's `model` to `null` in personal configuration.
+These presets are a baseline for evaluation. Check `resources --discover` for local availability clues. Catalog entries alone establish neither qualification nor permission to spend. A tier model takes precedence over a member's configured model. Without `--tier` or `--model`, cloud calls to `ask`, `consult`, `review` and `task` use the configured model or the `standard` preset. An explicit `--effort` overrides the preset.
 
 The chair chooses the settings for each task. `--tier` covers most work. To override its preset, pin a member and add `--model`, `--effort` or both:
 
@@ -112,8 +112,10 @@ The worker receives a read-only offer before coding. An acceptance records its u
 ```sh
 python scripts/council.py swarm answer --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --answer "Use UTF-8" --brief revised.md
 python scripts/council.py swarm resume --chairman codex --epoch 1 --dir .council/runs/export --task-id csv
-python scripts/council.py swarm review --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --member claude
+python scripts/council.py swarm review --chairman codex --epoch 1 --dir .council/runs/export --task-id csv --tier deep --member claude --model opus --effort high
 ```
+
+`swarm review` chooses a reviewer by capacity for the requested tier (default `standard`). Both `--model` and `--effort` require `--member`. Automatic reviews of chair work always use `standard`. Each verdict shows the model. Council refuses a review if the model belongs to another barred member, such as Claude reviewing Claude's work through agy.
 
 Use the current `--epoch N` on mutations for ledgered runs. Each assignment gets a new generation and exclusive task and worker locks. The branch and worktree stay with the task. Each completed attempt saves its report, staged patch and task record under `checkpoints/<id>/<generation>/`. If a worker exits unsuccessfully, Swarm verifies the branch, scope and staged fingerprint before handing the same worktree to another eligible worker. Violations and changed checkpoints stop the handoff. If no one accepts, the task stays queued for `swarm resume`.
 

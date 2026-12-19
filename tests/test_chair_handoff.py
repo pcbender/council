@@ -520,6 +520,49 @@ class ChairHandoffTest(unittest.TestCase):
         with self.auth_providers({"codex": "ok"}):
             self.refused("brief", *self.resume(block["id"]))
 
+    def test_review_refuses_chair_family_before_preflight(self):
+        model = "claude-opus-5-5-high"
+        review = ("review", "--member", "gemini", "--brief", self.run_dir / "brief.md",
+                  "--chairman", "claude", "--model", model)
+        with patch.object(council, "_quota_preflight") as preflight:
+            self.refused(model, *review)
+            self.init("--votes", "1")
+            self.refused("barred claude", *review, "--epoch", 1)
+            preflight.assert_not_called()
+            council.run_member.assert_not_called()
+        self.ok(*self.run_cmd("consult", "gemini"), "--model", model)
+
+    def test_review_allows_other_family_until_it_authors(self):
+        self.ok(*self.chair("init", "--chairman", "codex", "--votes", "1"))
+        model = "claude-opus-5-5-high"
+        review = self.run_cmd("review", "gemini", chair="codex")
+        self.ok(*review, "--model", model)
+        self.assertEqual(council.run_member.call_args.kwargs["model"], model)
+        council.run_member.reset_mock()
+
+        def add_author(*args, **kwargs):
+            with council.session_ledger_txn(self.run_dir) as ledger:
+                ledger["authors"].append("claude")
+                council.save_ledger(self.run_dir, ledger)
+
+        with patch.object(council, "_quota_preflight", side_effect=add_author):
+            self.refused("barred claude", *review, "--model", model)
+        self.refused("barred claude", *review, "--model", model)
+        council.load_config()["members"]["gemini"]["model"] = "OpUs-5"
+        self.refused("OpUs-5", *review)
+        council.run_member.assert_not_called()
+
+    def test_implicit_standard_survives_blocked_task_replay(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.task("codex"), "--effort", "high")
+        block, = self.blocks()
+        argv = council.dispatch_argv(self.ledger(), block)
+        preset = council.load_config()["members"]["codex"]["tiers"]["standard"]
+        self.assertIn("--tier=standard", argv)
+        self.assertIn("--model=" + preset["model"], argv)
+        self.assertIn("--effort=high", argv)
+
     def test_runtime_auth_review_records_a_block(self):
         self.stage_change()
         self.init("--votes", "1")

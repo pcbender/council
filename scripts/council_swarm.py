@@ -33,23 +33,22 @@ def add_command(sub, tiers, workers):
         if action != "status":
             p.add_argument("--task-id", required=True)
             p.add_argument("--epoch", type=int)
-        if action in ("status", "dispatch"):
+        if action in ("status", "dispatch", "review"):
             p.add_argument("--tier", choices=tiers, default="standard")
         if action == "status":
             p.add_argument("--json", action="store_true")
             p.add_argument("--task-id")
-        elif action == "dispatch":
-            p.add_argument("--brief", required=True)
-            p.add_argument("--member", choices=workers, help="Pin an eligible worker")
-            p.add_argument("--model", help="Model for this task (requires --member)")
-            p.add_argument("--effort", help="Reasoning effort for this task (requires a cloud --member)")
+        elif action in ("dispatch", "review"):
+            if action == "dispatch":
+                p.add_argument("--brief", required=True)
+            p.add_argument("--member", choices=workers, help="Pin an eligible worker or reviewer")
+            p.add_argument("--model", help="Model override (requires --member)")
+            p.add_argument("--effort", help="Reasoning effort (requires a cloud --member)")
         elif action == "answer":
             p.add_argument("--answer", required=True)
             p.add_argument("--brief", help="Orchestrator-approved replacement brief for a scope change")
         elif action == "resume":
             p.add_argument("--workers-stopped", action="store_true")
-        elif action == "review":
-            p.add_argument("--member", choices=workers)
         else:
             p.add_argument("--fingerprint", required=True, help="Reviewed staged fingerprint")
             if action == "return":
@@ -340,7 +339,7 @@ def decision(text):
 def offer(core, cfg, folder, task, brief):
     """A fresh scratch directory keeps the write workspace out of the negotiation."""
     member = task["worker"]
-    model, effort = core.resolve_tier(cfg, task["tier"], **task_settings(task, member))
+    model, effort = core.resolve_dispatch(member, cfg, dict(tier=task["tier"], **task_settings(task, member)))
     prompt = """Evaluate this assignment before coding. Do not edit files or use tools.
 Reply with just one JSON object. Choose one:
 {"decision":"ACCEPT","understanding":"...","plan":"files and steps","verification":"tests"}
@@ -507,14 +506,15 @@ def heartbeat(core, path, task):
         thread.join()
 
 
-def review(core, config, args, folder, task, path, ledger, requested=None):
+def review(core, config, args, folder, task, path, ledger, requested=None, *, tier="standard", model=None, effort=None):
     submission(core, folder, task)
     wt = verify_checkpoint(core, folder, task)
     excluded = set(task["authors"]) | {args.chairman}
     if ledger:
         excluded.update(core.barred_reviewers(ledger))
     ignore_quota = getattr(args, "ignore_quota", False)
-    workers = capacity(core, config, args.chairman, "standard", ignore_quota=ignore_quota)
+    workers = capacity(core, config, args.chairman, tier, ignore_quota=ignore_quota,
+                       task=dict(settings=dict(member=requested, model=model)))
     candidates = [w for w in workers if w["name"] in core.CLOUD_MEMBERS and w["name"] not in excluded]
     if ledger and ledger["policy"]["reviewers"] and not requested:
         candidates = [w for w in candidates if w["name"] in ledger["policy"]["reviewers"]]
@@ -524,7 +524,9 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
         core._write_utf8_atomic(brief, "Check acceptance criteria and blocking defects.\n" + task["brief"])
         options = core.build_parser().parse_args([
             "review", "--member", name, "--workspace", str(wt), "--brief", str(brief),
-            "--chairman", args.chairman,
+            "--chairman", args.chairman, "--tier", tier,
+            *([f"--model={model}"] if model is not None else []),
+            *([f"--effort={effort}"] if effort is not None else []),
             *(["--ignore-quota"] if ignore_quota else []),
             *(["--epoch", str(args.epoch)] if ledger else [])])
         if core.cmd_run(options, config, kind="review"):
@@ -535,13 +537,13 @@ def review(core, config, args, folder, task, path, ledger, requested=None):
         if (verdict.get("member") != name or verdict.get("fingerprint") != core.diff_fingerprint(wt)
                 or (ledger and (verdict.get("epoch"), verdict.get("run_id")) != (args.epoch, ledger["run_id"]))):
             raise ValueError("Review did not match the submission.")
-        task["independent_review"] = dict(reviewer=name, verdict=verdict["verdict"],
+        task["independent_review"] = dict(reviewer=name, verdict=verdict["verdict"], model=verdict.get("model"),
                                           fingerprint=task["fingerprint"], generation=task["generation"],
                                           summary=verdict.get("summary"), findings=verdict.get("findings"),
                                           **({"epoch": ledger["epoch"], "run_id": ledger["run_id"]} if ledger else {}))
         task["history"].append(dict(action="review", **task["independent_review"]))
         save(core, path, task)
-        print(f"Independent review by {name}: {verdict['verdict']}")
+        print(f"Independent review by {name}: {verdict['verdict']} model={verdict.get('model') or 'unknown'}")
         return 0 if verdict["verdict"] == "pass" else 1
 
 
@@ -740,7 +742,10 @@ def execute(core, args, config, folder, ledger, scope):
     elif args.action == "review":
         if not task or task["state"] != "review" or (not ledger and task["chair"] != args.chairman):
             raise ValueError("No reviewable submission for this chair.")
-        return review(core, config, args, folder, task, path, ledger, args.member)
+        if problem := settings_error(args):
+            raise ValueError(problem)
+        return review(core, config, args, folder, task, path, ledger, args.member,
+                      tier=args.tier, model=args.model, effort=args.effort)
     else:
         if args.action == "approve" and ledger:
             core.authorize(scope.enter_context(core.session_ledger_txn(folder)), args, op_kind="approve")

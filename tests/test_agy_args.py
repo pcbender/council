@@ -1,6 +1,7 @@
 """agy read mode: a linked worktree also gets the main checkout as a read-only dir."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -179,6 +180,27 @@ class AgyReadDirsTest(unittest.TestCase):
         argv, _ = self.adapter.build(self.prompt, self.wt, self.prompt.parent / "out.md", write=True)
         dirs = [argv[i + 1] for i, a in enumerate(argv) if a == "--add-dir"]
         self.assertEqual(dirs, [str(self.wt)])
+
+    def test_bare_review_pins_standard_in_argv_quota_event_and_verdict(self):
+        args = council.build_parser().parse_args(["review", "--member", "gemini", "--brief", str(self.prompt),
+                                                   "--workspace", str(self.repo)])
+        preset = council.DEFAULT_CONFIG["members"]["gemini"]["tiers"]["standard"]
+        done = subprocess.CompletedProcess([], 0, '{"verdict":"pass"}', "")
+        with patch.object(council.GeminiAgyAdapter, "executable", return_value="agy"), \
+                patch.object(council, "_quota_preflight") as preflight, \
+                patch.object(council, "_run_plain", return_value=done) as launch, \
+                patch.object(council, "_state_file", return_value=self.prompt.parent / "state.json"), \
+                patch.object(council.council_events, "emit_all") as emit, patch("builtins.print") as output:
+            self.assertEqual(council.dispatch(args, council.DEFAULT_CONFIG), 0)
+        argv = launch.call_args.args[0]
+        self.assertEqual(argv[argv.index("--model") + 1], preset["model"])
+        self.assertEqual(argv[argv.index("--effort") + 1], preset["effort"])
+        self.assertEqual(preflight.call_args.args[3], preset["model"])
+        event, = emit.call_args.args[1]
+        self.assertEqual((event["tier"], event["model_used"]), ("standard", preset["model"]))
+        verdict = json.loads((self.prompt.parent / "gemini.verdict.json").read_text())
+        self.assertEqual(verdict["model"], preset["model"])
+        self.assertIn(preset["model"], output.call_args.args[0])
 
     def test_tier_model_and_effort_flags_across_adapters(self):
         out = self.prompt.parent / "out.md"
