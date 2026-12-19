@@ -13,7 +13,7 @@ Only active, unshipped implementation work belongs in `docs/plans/`:
 | Document | Scope | Current status |
 | --- | --- | --- |
 | [chairman-succession.md](plans/chairman-succession.md) | Automatic chairman succession across quotas and failures | Phases 1–2 done; Phase 3 in progress; Phases 4–5 open |
-| [phase-3-real-chairs.md](plans/phase-3-real-chairs.md) | Real provider chair hosts (`P3-1`..`P3-6`) | `P3-1`..`P3-4` merged to `main`; `P3-5`..`P3-6` remaining |
+| [phase-3-real-chairs.md](plans/phase-3-real-chairs.md) | Real provider chair hosts (`P3-1`..`P3-6`) | `P3-1`..`P3-5` and the code of `P3-6` merged to `main`; live handovers remaining |
 
 ## Strategy, decisions, and backlog
 

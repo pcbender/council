@@ -1,6 +1,6 @@
 # Council System Specification
 
-> **Status:** Authoritative specification of implemented behavior on `main` (v0.5.0 + Phase 3 items `P3-1`–`P3-4`, as of 2026-12-18).
+> **Status:** Authoritative specification of implemented behavior on `main` (v0.5.0 + Phase 3 items `P3-1`–`P3-4`, as of 2026-12-18). `P3-5` and the code of `P3-6` are also on `main`, but not yet described in full here.
 > Unshipped work lives in [docs/plans/](plans/chairman-succession.md); strategic milestones live in [roadmap.md](roadmap.md); open issues live in [backlog.md](backlog.md).
 
 Council coordinates multiple AI coding CLIs from one interactive session (`codex`, `claude`, `gemini` via `agy`) alongside local (`ollama`) and metered (`openrouter`) workers, enforcing worktree isolation, diff-bound cross-provider review, monotonic chair authority, and owner-gated integration.
@@ -245,9 +245,9 @@ When `.council/enforce-commit-gate` exists in the repo, `git commit` requires ex
 
 | Area | Current boundary / gap | Tracking |
 | --- | --- | --- |
-| Phase 3 remaining items | `P3-5` (supervisor commits) and `P3-6` (`session supervise` with real chairs + live handovers) not yet implemented | [phase-3-real-chairs.md](plans/phase-3-real-chairs.md) |
+| Phase 3 remaining items | The live handovers of `P3-6` (`session supervise` with real chairs) have not been run; its code and offline recovery tests are done | [phase-3-real-chairs.md](plans/phase-3-real-chairs.md) |
 | Phases 4–5 of succession | OS reboot wake-up, `BLOCKED` notifications, dynamic thresholds, and unattended runs under `F-010` not yet implemented | [chairman-succession.md](plans/chairman-succession.md), [roadmap.md](roadmap.md) |
 | Process-tree containment in `task` | Standalone `council.py` task runners still wait on the direct child PID rather than a whole job/process group (`council_process.py` handles session chairs) | [backlog.md](backlog.md) (`B-04`) |
 | POSIX process backend | `council_process.py` POSIX subreaper/setsid backend is implemented but unverified on a live POSIX system | [council_process.py](../scripts/council_process.py) |
-| Windows `_file_lock` contention | Non-blocking `msvcrt.LK_NBLCK` fixed `0.05s` retry can starve past 10s under heavy concurrent `os.fsync()` load (observed on `test_events`) | [backlog.md](backlog.md) (`B-40`) |
+| Published commit after an epoch change | A supervisor commit whose result was lost cannot be recovered once the session epoch advances, because its gate belongs to the old epoch | [backlog.md](backlog.md) (`B-41`) |
 | Policy-gate folder targets | Copy/move commands naming a destination directory inspect only the folder name, not the resulting file path | [backlog.md](backlog.md) (`B-38`) |

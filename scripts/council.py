@@ -36,6 +36,7 @@ import json
 import math
 import os
 import queue
+import random
 import re
 import shlex
 import shutil
@@ -358,8 +359,17 @@ def _safe_float(val, default: float = 0.0) -> float:
         return default
 
 
+LOCK_MIN_DELAY = 0.001  # seconds; never a busy loop
+LOCK_MAX_DELAY = 0.025  # kept low so that a long waiter still looks often enough to get its turn
+
+
 @contextlib.contextmanager
 def _file_lock(lock_path: Path, timeout: float = 10.0, *, required: bool = False, create: bool = True):
+    """Hold an OS lock on `lock_path`, waiting at most `timeout` seconds; 0 makes a single attempt.
+
+    The lock is polled, so a writer that releases it and takes it again at once leaves only a short gap. Random delays
+    keep a waiter from missing every gap, and the monotonic clock keeps the wait bounded when the wall clock changes.
+    """
     try:
         if create:
             lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -369,7 +379,8 @@ def _file_lock(lock_path: Path, timeout: float = 10.0, *, required: bool = False
             raise
         yield
         return
-    start = time.time()
+    deadline = time.monotonic() + timeout
+    longest = 2 * LOCK_MIN_DELAY
     locked = False
     try:
         while True:
@@ -384,9 +395,11 @@ def _file_lock(lock_path: Path, timeout: float = 10.0, *, required: bool = False
                 locked = True
                 break
             except OSError:
-                if time.time() - start > timeout:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError(f"Timed out waiting for lock {lock_path}")
-                time.sleep(0.05)
+                time.sleep(min(remaining, random.uniform(LOCK_MIN_DELAY, longest)))
+                longest = min(2 * longest, LOCK_MAX_DELAY)
         yield
     finally:
         if locked:
