@@ -787,9 +787,15 @@ class Session:
             lost["result"]["error"] = f"it could not be started or checked ({type(exc).__name__})"
         # Only proof that nothing runs under the key lets the chair try again; it can never start later either.
         try:
-            return lost if self.work.stop(key) else None
+            if not self.work.stop(key):
+                return None
         except Exception:
             return None
+        try:
+            result = self.work.recover(ident)  # whoever is chair by now: it was allowed when it was done
+        except Exception:  # it cannot tell yet
+            return {"doubts": row["doubts"] + 1} if row["doubts"] + 1 < STRIKES else lost
+        return {"status": "reported", "launched": True, "result": result} if result else lost
 
     def _observe(self, agents: dict, only: str | None = None) -> dict[str, dict]:
         targets = {only: agents[only]} if only is not None and only in agents else ({} if only is not None else agents)
