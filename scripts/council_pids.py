@@ -15,6 +15,7 @@ import time
 import uuid
 
 import council_process as process
+from council_session import _patiently
 from council_session_cli import _session_command, _shown
 
 
@@ -40,9 +41,16 @@ def _folder(workspace):
     return folder if ignored.stdout.decode().splitlines() == probes else None
 
 
-def _warning(exc):
+def _warning(exc, what="agent registry unavailable"):
     with contextlib.suppress(OSError, ValueError):
-        print(f"warning: agent registry unavailable ({type(exc).__name__})", file=sys.stderr)
+        print(f"warning: {_shown(what)} ({type(exc).__name__})", file=sys.stderr)
+
+
+_DAMAGED = (OSError, ValueError, KeyError, TypeError, AttributeError)
+
+
+def _load(path):
+    return json.loads(_patiently(path.read_bytes))
 
 
 def _id(pid, created):
@@ -65,16 +73,16 @@ def _record(folder, pid, created, host, **details):
     if details["role"] == "chair":
         # Checkpoints update the run and member without restarting the clock
         # or turning a supervised chair into an ordinary window.
-        with contextlib.suppress(FileNotFoundError):
-            old = json.loads(path.read_bytes())
-            row["started_at"] = old["started_at"]
+        with contextlib.suppress(*_DAMAGED):  # a missing or damaged record is simply written anew
+            old = _load(path)
+            row["started_at"] = float(old["started_at"])
             if old.get("session"):
                 row["session"] = old["session"]
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / f"{uuid.uuid4().hex}.tmp"
     try:
         tmp.write_text(json.dumps(row), encoding="ascii")
-        os.replace(tmp, path)
+        _patiently(lambda: os.replace(tmp, path))
     finally:
         tmp.unlink(missing_ok=True)
     return path
@@ -227,34 +235,59 @@ def chair(run, member, *, pid=None, executable=None):
 def _sessions(root):
     for file in (root / "sessions").glob("*/session.json"):
         directory = file.parent
-        state = json.loads(file.read_bytes())
-        chairs = {process.token(p["key"]): p["agent"] for p in state.get("processes", []) if not p.get("work")}
-        work = {process.token(p["key"]) for p in state.get("assignments", {}).values() if "key" in p}
+        chairs, work = {}, set()
+        try:
+            state = _load(file)
+            chairs = {process.token(p["key"]): p["agent"] for p in state.get("processes", []) if not p.get("work")}
+            work = {process.token(p["key"]) for p in state.get("assignments", {}).values() if "key" in p}
+        except _DAMAGED as exc:  # without its roles, every live host still counts as part of the session
+            _warning(exc, f"cannot read {file}")
         # Detached supervisors use a fresh key on every launch. Assignment
         # hosts share this directory, but their providers are tracked separately.
         for claim in (directory / "processes").glob("*/host.json"):
             token = claim.parent.name
-            if token in work or not process.running(claim.parent.parent, token):
-                continue
-            host = json.loads(claim.read_bytes())
-            pid, birth = host["pid"], host["created"]
-            if process.created(pid) == birth:
-                yield dict(id=_id(pid, birth), pid=pid, created=birth, session=str(directory),
+            try:
+                if token in work or not process.running(claim.parent.parent, token):
+                    continue
+                host = _load(claim)
+                pid, birth = host["pid"], host["created"]
+                if process.created(pid) != birth:
+                    continue
+                row = dict(id=_id(pid, birth), pid=pid, created=birth, session=str(directory),
                            role="chair" if token in chairs else "supervisor",
                            member=chairs.get(token, "supervisor"), host="council_process",
                            run=None, task_id=None, started_at=claim.stat().st_mtime)
+            except FileNotFoundError:
+                continue
+            except _DAMAGED as exc:
+                _warning(exc, f"cannot read {claim}")
+                continue
+            yield row
+
+
+def _checked(row, ident):
+    """The record, if it has everything that listing and stopping rely on."""
+    texts = [row[key] for key in ("role", "member", "host")]
+    texts += [row[key] for key in ("run", "op", "task_id", "session") if row.get(key) is not None]
+    if (row["id"] != ident or type(row["pid"]) is not int or type(row["launcher_pid"]) is not int
+            or type(row["started_at"]) not in (int, float) or not all(isinstance(text, str) for text in texts)):
+        raise ValueError("damaged agent record")
+    return {"run": None, "op": None, "task_id": None, "launcher_created": None, **row}
 
 
 def _live(folder):
     for path in folder.glob("*.json"):
         try:
-            row = json.loads(path.read_bytes())
-            if process.created(row["pid"]) != row["created"] or row["created"] is None:
+            row = _checked(_load(path), path.stem)
+            if row["created"] is None or process.created(row["pid"]) != row["created"]:
                 path.unlink(missing_ok=True)
-            else:
-                yield row
+                continue
         except FileNotFoundError:  # dispatch cleanup or another reader won
             continue
+        except _DAMAGED as exc:
+            _warning(exc, f"skipped {path}")
+            continue
+        yield row
 
 
 def _inventory(folder, table):
@@ -276,9 +309,6 @@ def _inventory(folder, table):
 
 
 def _tree(pid, birth):
-    # Toolhelp reports parent PIDs even after their reuse. Exclude processes
-    # younger than the snapshot and check birth again on each kill handle.
-    cutoff = time.time_ns() // 100 + 116444736000000000  # Windows FILETIME
     table = _table()
     tree = {pid: birth}
     queue = [pid]
@@ -286,14 +316,14 @@ def _tree(pid, birth):
         for child, (ppid, _) in table.items():
             if ppid == parent and child not in tree:
                 stamp = process.created(child)
-                if stamp is None or (os.name == "nt" and stamp > cutoff):
+                if stamp is None:
                     continue
                 if _birth(stamp) >= _birth(tree[parent]):
                     tree[child] = stamp
                     queue.append(child)
-    if os.name != "nt" and len(tree) > 1:
-        # POSIX parent links can change during a scan. Verify them after
-        # taking the birth stamps so a new occupant cannot inherit a link.
+    if len(tree) > 1:
+        # A PID can be reused during the scan, and POSIX parent links can change. Verify the links after
+        # taking the birth stamps so a new occupant cannot inherit one. Each kill checks the birth again.
         current = _table()
         for child in queue[1:]:
             parent = table[child][0]
@@ -303,12 +333,14 @@ def _tree(pid, birth):
 
 
 def _stop(row, protected):
+    """`protected` maps PIDs that must survive to their IDs."""
     pid, birth = row["pid"], row["created"]
     tree = _tree(pid, birth)
     if process.created(pid) != birth:
         return "already gone"
-    if os.getpid() in tree or (tree.keys() - {pid}) & protected:
-        return "refused: tree includes a protected process"
+    inside = sorted(protected[p] for p in (tree.keys() - {pid}) & protected.keys())
+    if os.getpid() in tree or inside:
+        return " ".join(["refused: tree includes a protected process", *inside])
     # Plain and PTY providers own a group. A chair or an in-process loop
     # may share one with unrelated commands, even our caller.
     if os.name != "nt" and row["role"] != "chair" and row["launcher_pid"] != pid:
@@ -368,7 +400,10 @@ def _run(args, core):
         ids = [key for key, r in rows.items()
                if r["role"] in ("worker", "reviewer", "consult") and not r.get("session")
                and (not args.dir or (r["run"] and Path(r["run"]) == Path(args.dir).resolve()))]
-    protected = {r["pid"] for r in rows.values() if r["role"] == "chair" or r.get("session") or r["this_session"]}
+    # A CLI's launcher script and the CLI itself can both be recorded as the chair. Naming both, confirmed, stops them.
+    named = set(ids) if args.user_confirmed and not args.all else set()
+    protected = {r["pid"]: key for key, r in rows.items() if r.get("session") or r["this_session"]
+                 or (r["role"] == "chair" and key not in named)}
     failed = False
     for ident in ids:
         row = rows.get(ident)

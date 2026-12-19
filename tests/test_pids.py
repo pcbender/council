@@ -246,8 +246,90 @@ sys.exit(int(stop.returncode != 1))
         row = json.loads(self.record(child).read_bytes())
         row["created"] = "replaced"
         with patch.object(pids, "_tree", return_value={child.pid: row["created"]}):
-            self.assertEqual(pids._stop(row, set()), "already gone")
+            self.assertEqual(pids._stop(row, {}), "already gone")
         self.assertIsNone(child.poll())
+
+    def test_tree_checks_parents_again_instead_of_the_clock(self):
+        births = {10: 100, 11: 120, 12: 10 ** 30}
+        before = {10: (1, "codex"), 11: (10, "git"), 12: (10, "git")}
+        after = {**before, 11: (99, "unrelated")}  # 11 exited and its PID was reused
+        with patch.object(pids, "_table", side_effect=[before, after]), \
+                patch.object(process, "created", side_effect=births.get):
+            self.assertEqual(pids._tree(10, 100), {10: 100, 12: 10 ** 30})
+
+    def test_damaged_records_do_not_hide_the_others(self):
+        child = self.child()
+        path = self.record(child)
+        row = json.loads(path.read_bytes())
+        damaged = {"a": b"{", "b": b"[]", "c": json.dumps(dict(row, id="c", pid="7")).encode(),
+                   "d": json.dumps({k: v for k, v in row.items() if k != "role"} | {"id": "d"}).encode(),
+                   "e": json.dumps(dict(row, id="e", run=7)).encode()}
+        for name, text in damaged.items():
+            (self.folder / f"{name}.json").write_bytes(text)
+        listed, = json.loads(self.cli("--json"))
+        self.assertEqual(listed["id"], path.stem)
+        self.assertIn("stopped", self.cli("stop", "--all", "--dir", str(self.run_dir)))
+        child.wait(timeout=5)
+
+    def test_a_damaged_chair_record_is_replaced(self):
+        child = self.child()
+        path = self.record(child, "chair")
+        for text in (b"{", b"[]", b"{}"):
+            path.write_bytes(text)
+            self.assertEqual(self.record(child, "chair"), path)
+            self.assertEqual(json.loads(path.read_bytes())["role"], "chair")
+
+    def test_a_record_in_use_is_read_again(self):
+        path = self.record(self.child())
+        read, busy = Path.read_bytes, []
+
+        def refuse_at_first(file):
+            if len(busy) < 3:
+                busy.append(file)
+                raise PermissionError(13, "in use")
+            return read(file)
+
+        with patch.object(Path, "read_bytes", refuse_at_first):
+            row, = pids._live(self.folder)
+        self.assertEqual((row["id"], len(busy)), (path.stem, 3))
+
+    def test_hosts_of_an_unreadable_session_stay_protected(self):
+        host, worker = self.child(), self.child()
+        session = self.root / ".council/sessions/test"
+        claim = session / "processes" / process.token("test:1") / "host.json"
+        claim.parent.mkdir(parents=True)
+        claim.write_text(json.dumps(dict(pid=host.pid, created=process.created(host.pid))))
+        self.record(worker)
+        for text in ("{", "[]", '{"processes": [{}]}'):
+            (session / "session.json").write_text(text)
+            rows = {r["pid"]: r for r in json.loads(self.cli("--json"))}
+            self.assertEqual(rows[host.pid]["session"], str(session))
+            self.assertIn("session cancel", self.cli("stop", rows[host.pid]["id"], "--user-confirmed", expected=1))
+        self.cli("stop", "--all")
+        worker.wait(timeout=5)
+        self.assertIsNone(host.poll())
+
+    def test_a_confirmed_chair_stops_with_its_named_wrapper(self):
+        wrapper = self.child("import subprocess, sys; from pathlib import Path\n"
+                             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])\n"
+                             "Path('tmp').write_text(str(child.pid)); Path('tmp').rename('child')\n"
+                             "child.wait()")
+        deadline = time.monotonic() + 8
+        while not (self.root / "child").exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        inner = int((self.root / "child").read_text())
+        birth = process.created(inner)
+        outer_id = self.record(wrapper, "chair").stem
+        inner_id = pids._record(self.folder, inner, birth, "codex", role="chair", member="codex",
+                                workspace=str(self.root), run=str(self.run_dir), op=None, task_id=None).stem
+        refused = self.cli("stop", outer_id, "--user-confirmed", expected=1)
+        self.assertIn(inner_id, refused)  # says which chair is in the way
+        self.assertIsNone(wrapper.poll())
+        self.assertEqual(process.created(inner), birth)
+        self.assertIn("refused", self.cli("stop", outer_id, inner_id, expected=1))
+        self.cli("stop", outer_id, inner_id, "--user-confirmed")
+        wrapper.wait(timeout=5)
+        self.assertNotEqual(process.created(inner), birth)
 
     def test_unignored_or_missing_checkout_and_registry_failure(self):
         with tempfile.TemporaryDirectory() as outside, patch.dict(

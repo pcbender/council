@@ -133,9 +133,9 @@ A ledgered run enforces a single active chair and monotonically increasing `epoc
 
 ### Local agents (`council_pids.py`)
 
-`agents [--json]` lists live processes across linked worktrees. Each local agent has an atomic JSON record under the main checkout's ignored `.council/agents/`. Records contain process and launcher identities, role, member, CLI host, run, operation, task, workspace and start time. Reads discard stale PID and creation-time pairs. Session hosts come from their existing process records.
+`agents [--json]` lists live processes across linked worktrees. Each local agent has an atomic JSON record under the main checkout's ignored `.council/agents/`. Records contain process and launcher identities, role, member, CLI host, run, operation, task, workspace and start time. Reads discard stale PID and creation-time pairs and skip damaged records with a warning. If a `session.json` cannot be read, the live hosts of that session stay protected. Session hosts come from their existing process records.
 
-`agents stop <id>...` rechecks each identity before stopping its process tree. Ancestors and session-managed chairs and supervisors are protected. Named chairs require `--user-confirmed`. `agents stop --all [--dir <run>]` selects only workers, reviewers and consults. A provider stop leaves its launcher to report failure. Ollama runs inside its launcher. Inspect interrupted work and use `chair reconcile` when the launcher is gone.
+`agents stop <id>...` rechecks each identity before stopping its process tree. Ancestors and session-managed chairs and supervisors are protected. Named chairs require `--user-confirmed`. A chair inside the process tree of another, such as a CLI behind its launcher script, must be named too. `agents stop --all [--dir <run>]` selects only workers, reviewers and consults. A provider stop leaves its launcher to report failure. Ollama runs inside its launcher. Inspect interrupted work and use `chair reconcile` when the launcher is gone.
 
 ### Session-Owned Runs (`P3-4`)
 
