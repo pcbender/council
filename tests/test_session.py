@@ -707,46 +707,49 @@ class SessionTest(unittest.TestCase):
         self.assertNotEqual(self.row(again)["run"], self.row(ident)["run"])
         self.assertEqual(self.session.read()["tasks"]["t1"]["run"], self.row(again)["run"])
 
-    def test_a_step_that_keeps_failing_the_same_way_is_not_repeated(self):
+    def test_a_step_that_keeps_failing_is_not_repeated_without_end(self):
         chair, epoch = self.running_chair("a")
         self.with_run()
-        def fail(error, kind="return", **details):
-            ident = self.session.request_work(chair, epoch, "t1", kind, **details)
+
+        def attempt(result, text="again"):
+            ident = self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text=text)
             self.step()
-            self.work.finish(self.session, ident, error=error)
+            self.work.finish(self.session, ident, **result)
             self.step()
-        same = dict(fingerprint="f", text="again")
-        fail("nobody can review it", **same)
-        fail("nobody can review it", **same)
-        with self.assertRaisesRegex(SessionError, "nobody can review it"):
-            self.session.request_work(chair, epoch, "t1", "return", **same)
-        self.assertEqual(self.session.read()["assignments"][list(self.session.read()["assignments"])[-1]]["status"],
-                         "reported")  # the refusal changed nothing
-        fail("nobody can review it", fingerprint="f", text="something else")  # another step is another attempt
-        fail("busy", **same)
-        fail("no worker", **same)
-        fail("no worker", **same)
-        with self.assertRaisesRegex(SessionError, "no worker"):
-            self.session.request_work(chair, epoch, "t1", "return", **same)
+
+        def refused():
+            before = self.session.read()["assignments"]
+            with self.assertRaisesRegex(SessionError, "failed 3 times.*reason 3"):
+                self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text="again")
+            self.assertEqual(self.session.read()["assignments"], before)
+
+        for n in (1, 2, 3):  # the texts differ, for example in a temporary path
+            attempt(dict(error=f"reason {n}"))
+        refused()
+        attempt(dict(error="reason"), text="something else")  # another step is another attempt
+        for n in (1, 2):
+            attempt(dict(exit=2, message=f"reason {n}", fingerprint="f1"))
+        attempt(dict(exit=2, message="stopped early", fingerprint="f2"))  # the staged work advanced
+        for n in (1, 2, 3):
+            attempt(dict(exit=2, message=f"reason {n}", fingerprint="f3"))
+        refused()
         with self.session._txn() as s:  # the same chair, chosen again later, may try once more
             s["epoch"] = s["lease"]["epoch"] = epoch + 1
-        again = self.session.request_work(chair, epoch + 1, "t1", "return", **same)
+        again = self.session.request_work(chair, epoch + 1, "t1", "return", fingerprint="f", text="again")
         with self.session._txn() as s:
             del s["assignments"][again]
             s["epoch"] = s["lease"]["epoch"] = epoch
         self.world.now += 901  # what stood in the way may be gone by now
         with self.session._txn() as s:
             s["lease"]["renewed_at"] = self.world.now
-        self.session.request_work(chair, epoch, "t1", "return", **same)
+        self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text="again")
 
-    def test_the_same_failure_with_other_ids_and_times_counts_as_the_same(self):
+    def test_surviving_records_of_a_worker_count_as_begun(self):
         chair, epoch = self.running_chair("a")
-        for run, seconds in (("8f41ad7d-3f79aa6c", "1.5"), ("8f41ad7d-0cbe1d22", "12")):
-            ident = self.ask_work(chair, epoch, "t1")
-            self.step()
-            self.work.finish(self.session, ident, error=f"cannot create runs/{run} after {seconds}s")
-            self.step()
-        with self.assertRaisesRegex(SessionError, "just failed 2 times"):
+        self.with_run()
+        run = self.repo / ".council" / "runs" / "r1"
+        (run / "swarm-change.json").rename(run / "swarm-change.task.json")  # Swarm's own record was moved away
+        with self.assertRaisesRegex(SessionError, "already has run"):
             self.ask_work(chair, epoch, "t1")
 
     def test_a_run_that_cannot_be_read_counts_as_begun(self):
@@ -761,6 +764,7 @@ class SessionTest(unittest.TestCase):
 
         with mock.patch.object(Path, "stat", refuse), \
                 mock.patch("os.scandir", side_effect=PermissionError(13, "denied")), \
+                mock.patch("os.listdir", side_effect=PermissionError(13, "denied")), \
                 self.assertRaisesRegex(SessionError, "already has run"):
             self.ask_work(chair, epoch, "t1")
 

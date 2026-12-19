@@ -39,7 +39,7 @@ MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "
 WORK = {"dispatch": ("member", "tier", "brief"), "answer": ("text",), "resume": (), "review": (), "gate": (),
         "approve": ("fingerprint",), "return": ("fingerprint", "text"), "reconcile_op": ("op_id", "note"),
         "commit": ("message",)}
-REPEATS = 2  # failures of one step in a row, with the same outcome, before a chair must do something else
+REPEATS = 3  # failures of one step in a row, without progress, before a chair must do something else
 WRITE_WORK = frozenset({"dispatch", "answer", "resume", "return", "commit"})
 STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
 FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
@@ -354,7 +354,7 @@ class Session:
             elif not (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
                 raise SessionError(f"Task {task}'s dispatch did not create its run; dispatch it again.")
             if failure := self._repeated_failure(s, task, kind, details):
-                raise SessionError(f"This step just failed {REPEATS} times in the same way: {failure} Do something "
+                raise SessionError(f"This step just failed {REPEATS} times, the last time with: {failure} Do something "
                                    "else, or ask the owner.")
             for row in s["assignments"].values():
                 if row["task"] == task and row["status"] == "reported":
@@ -654,28 +654,27 @@ class Session:
         return Path(s["checkout"]) / ".council" / "runs" / run
 
     def _repeated_failure(self, s: dict, task: str, kind: str, details: dict) -> str:
-        """Why this chair's last steps for the task failed, if they were all this one, recently, with the same outcome.
-        Otherwise a chair could repeat a hopeless step for as long as its quota lasts."""
-        def failure(row):
-            result = row["result"] or {}
-            return str(result.get("error") or result.get("exit") and (result.get("message") or "it failed") or "")
-
+        """Why this chair's last steps for the task failed, if they were all this one, recently, and left the staged
+        work as it was. Otherwise a chair could repeat a hopeless step for as long as its quota lasts."""
         last = [a for a in s["assignments"].values() if a["task"] == task][-REPEATS:]
-        same = [failure(a) for a in last if (a["kind"], a["details"], a["epoch"]) == (kind, details, s["epoch"])
-                and self.clock() - a["since"] <= s["mandate"]["recheck_seconds"]]
-        alike = {re.sub(r"[0-9a-f]{8,}|[0-9.]+", "#", text) for text in same}  # IDs and times differ each time
-        return _plain(same[-1]) if len(same) == REPEATS and len(alike) == 1 else ""
+        step = (kind, details, s["epoch"])
+        results = [a["result"] or {} for a in last if (a["kind"], a["details"], a["epoch"]) == step
+                   and self.clock() - a["since"] <= s["mandate"]["recheck_seconds"]]
+        if (len(results) < REPEATS or not all(r.get("error") or r.get("exit") for r in results)
+                or any(r.get("fingerprint") != results[0].get("fingerprint") for r in results)):
+            return ""
+        return _plain(results[-1].get("error") or results[-1].get("message") or "no reason given")
 
     def _begun(self, s: dict, run: str) -> bool:
-        """Swarm saves its task before any worker starts, so a run without one never began. Its task can be dispatched
-        again in a new run, which waits like any write step until nothing is left of the first."""
+        """Swarm saves its task before any worker starts, so a run without Swarm records never began. Its task can be
+        dispatched again in a new run, which waits like any write step until nothing is left of the first."""
         try:
-            (self._run_folder(s, run) / "swarm-change.json").stat()  # council_work.TASK
+            names = os.listdir(self._run_folder(s, run))
         except FileNotFoundError:
             return False
         except OSError:
-            pass  # only its certain absence allows a second dispatch
-        return True
+            return True  # only the certain absence of work allows a second dispatch
+        return any(name.startswith("swarm-") and name.endswith(".json") for name in names)
 
     @staticmethod
     def _leftover(row: dict) -> bool:
