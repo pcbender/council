@@ -343,20 +343,23 @@ def resolve_tier(cfg: dict, tier: str | None = None, model: str | None = None,
     return resolved_model, resolved_effort
 
 
-def resolve_dispatch(member: str, cfg: dict, options: dict) -> tuple[str | None, str | None]:
-    """Pin cloud defaults in the same options used to replay a blocked dispatch."""
+def resolve_dispatch(member: str, cfg: dict, options: dict, *,
+                     replay: bool = False) -> tuple[str | None, str | None, str | None]:
+    """The tier, model and effort to run. Cloud defaults are also pinned in `options`, which a blocked step
+    stores, so that its replay runs the same model. A replay leaves `options` alone: they must match the step."""
     cloud = member in CLOUD_MEMBERS
-    implicit = cloud and not options.get("tier") and "model" not in options and not cfg.get("model")
+    tier = options.get("tier")
+    implicit = cloud and not tier and "model" not in options and not cfg.get("model")
     if implicit:
-        options["tier"] = "standard"
-    model, effort = resolve_tier(cfg, options.get("tier"), options.get("model"), options.get("effort"))
+        tier = "standard"
+    model, effort = resolve_tier(cfg, tier, options.get("model"), options.get("effort"))
     if cloud and (not isinstance(model, str) or not model.strip()):
         raise ChairError(f"No model configured for {member}. Pass --model or configure a tier model.")
-    if implicit:
-        options["model"] = model
+    if implicit and not replay:
+        options.update(tier=tier, model=model)
         if effort is not None:
             options["effort"] = effort
-    return model, effort
+    return tier, model, effort
 
 
 # ---------------------------------------------------------------------------
@@ -2996,6 +2999,8 @@ def model_family(model: str) -> str | None:
 
 
 def check_review_model(member: str, model: str, barred: set) -> None:
+    """Refuse a review that would run on the model family of a chair or author, whoever's CLI hosts it.
+    A permitted headless chair review passes, because there the family is the member itself."""
     family = model_family(model)
     if family and family != member and family in barred:
         raise ChairError(f"Review refused: {model} belongs to the barred {family} family. "
@@ -3066,7 +3071,7 @@ def chair_operation(run_dir: Path, args, kind: str, member: str, workspace: Path
                         raise ChairError(f"{member} has chaired or authored work in this run and cannot review it.")
                     if review_model:
                         # A concurrent task may have added an author during preflight.
-                        check_review_model(member, review_model, barred_reviewers(ledger))
+                        check_review_model(member, review_model, {*ledger["chairs"], *ledger["authors"]})
                 op.update(epoch=ledger["epoch"], run_id=ledger["run_id"], phase=ledger["progress"].get("phase"))
                 if getattr(args, "block", None):
                     claim_block(run_dir, ledger, op, args.block)
@@ -4402,7 +4407,9 @@ class AuthPreflightError(ChairError):
 def _quota_preflight(scope, config: dict, name: str, model: str | None, reviewers=(), required=(), votes=0,
                      *, quota: bool = True, auth: bool = True) -> None:
     targets = {name: model} if name in config["members"] else {}
-    targets.update({peer: resolve_dispatch(peer, config["members"][peer], {})[0] for peer in reviewers})
+    for peer in reviewers:  # only probed here: one without a default model must not stop another member's work
+        cfg = config["members"][peer]
+        targets[peer] = resolve_tier(cfg, None if cfg.get("model") else "standard")[0]
     if not targets:
         return
     deadline = time.monotonic() + PROBE_TIMEOUT
@@ -4817,10 +4824,10 @@ def _cmd_run(args, config, kind: str, events, scope):
         backlog_details = {"backlog": str(backlog), "backlog_sha": _sha(backlog_bytes)}
 
     options = dispatch_options(args, kind, workspace)
-    model, effort = resolve_dispatch(args.member, cfg, options)
-    tier = options.get("tier")
+    tier, model, effort = resolve_dispatch(args.member, cfg, options, replay=bool(getattr(args, "block", None)))
     if review:
-        check_review_model(args.member, model, barred_reviewers(ledger) if ledger else {chairman})
+        check_review_model(args.member, model, {*ledger["chairs"], *ledger["authors"]} if ledger
+                           else {chairman, *_infer_task_authors(out_dir, workspace)})
     brief_bytes, brief_sha = _read_brief(brief)
     quota, auth = _dispatch_preflight_options(args)
     if quota or auth:
@@ -5494,8 +5501,7 @@ def _cmd_task(args, config, events, scope):
             print(f"Note: with {args.member} as an author only {len(left)} eligible reviewer(s) remain "
                   f"({', '.join(left) or 'none'}) for the run's {admission['policy']['votes']} required "
                   "vote(s); the gate will pause unless the user accepts a different standard.", file=sys.stderr)
-    model, effort = resolve_dispatch(args.member, cfg, options)
-    tier = options.get("tier")
+    tier, model, effort = resolve_dispatch(args.member, cfg, options, replay=bool(getattr(args, "block", None)))
     exists = wt.exists() or bool(git(repo, "branch", "--list", branch).strip())
     resuming = getattr(args, "resume", False)
     if resuming:

@@ -95,7 +95,7 @@ Members run read-only in parallel with identical repository context. `review` in
 - **Verdict**: `pass`, `revise`, or `reject`
 - **Findings**: `blocker`, `major`, `minor`, or `nit`
 
-Only `review` rejects a model from another family in `barred_reviewers(ledger)` (the known chair without a ledger). Prefixes ignore case. Claude includes `claude`, `opus`, `sonnet`, `haiku` and `fable`, Codex includes `gpt` and `codex`, and Gemini uses `gemini`. Other names have no family. Verdicts and Swarm's `independent_review` record `model`. Older verdicts remain valid.
+Only `review` rejects a model from the family of another member that chaired or authored the run (without a ledger: the known chair and the authors in the run's task records). Prefixes ignore case. Claude includes `claude`, `opus`, `sonnet`, `haiku` and `fable`, Codex includes `gpt` and `codex`, and Gemini uses `gemini`. Other names have no family. Verdicts and Swarm's `independent_review` record `model`. Older verdicts remain valid.
 
 ### Write Mode (`task`, `swarm`)
 

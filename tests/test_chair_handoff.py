@@ -563,6 +563,50 @@ class ChairHandoffTest(unittest.TestCase):
         self.assertIn("--model=" + preset["model"], argv)
         self.assertIn("--effort=high", argv)
 
+    def test_replay_of_a_step_stored_without_a_model(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        with council.session_ledger_txn(self.run_dir) as ledger:  # as recorded before models were pinned
+            block = ledger["blocks"][0]
+            block["options"] = {"workspace": block["options"]["workspace"]}
+            council.save_ledger(self.run_dir, ledger)
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block["id"]))
+            self.ok(*self.printed(block["id"]))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+        preset = council.load_config()["members"]["codex"]["tiers"]["standard"]
+        self.assertEqual(preset["model"], council.run_member.call_args.kwargs["model"])
+
+    def test_replay_of_a_pinned_step_runs_the_pinned_model(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(self.blocks()[0]["id"]))
+            self.ok(*self.printed(self.blocks()[0]["id"]))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_a_peer_without_a_default_model_does_not_stop_other_work(self):
+        self.init("--votes", "1")
+        council.load_config()["members"]["gemini"]["tiers"]["standard"]["model"] = None
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.task("codex"))
+            self.refused("No model configured for gemini", *self.run_cmd("consult", "gemini"))
+
+    def test_review_without_a_ledger_refuses_the_authors_family(self):
+        record = {"member": "claude", "authors": ["claude"], "worktree": str(self.repo)}
+        (self.run_dir / "swarm-demo.task.json").write_text(json.dumps(record), encoding="utf-8")
+        review = ("review", "--member", "gemini", "--brief", self.run_dir / "brief.md", "--chairman", "codex")
+        self.refused("barred claude", *review, "--model", "claude-opus-5-5-high")
+        council.run_member.assert_not_called()
+        self.ok(*review)
+
+    def test_chair_review_does_not_lend_the_chair_family_to_others(self):
+        self.init("--votes", "1", "--chair-review")
+        self.assertNotIn("claude", council.barred_reviewers(self.ledger()))
+        self.refused("barred claude", *self.run_cmd("review", "gemini"), "--model", "claude-opus-5-5-high")
+
     def test_runtime_auth_review_records_a_block(self):
         self.stage_change()
         self.init("--votes", "1")

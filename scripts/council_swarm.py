@@ -339,7 +339,7 @@ def decision(text):
 def offer(core, cfg, folder, task, brief):
     """A fresh scratch directory keeps the write workspace out of the negotiation."""
     member = task["worker"]
-    model, effort = core.resolve_dispatch(member, cfg, dict(tier=task["tier"], **task_settings(task, member)))
+    _, model, effort = core.resolve_dispatch(member, cfg, dict(tier=task["tier"], **task_settings(task, member)))
     prompt = """Evaluate this assignment before coding. Do not edit files or use tools.
 Reply with just one JSON object. Choose one:
 {"decision":"ACCEPT","understanding":"...","plan":"files and steps","verification":"tests"}

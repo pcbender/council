@@ -339,7 +339,8 @@ class MemberAuthTest(unittest.TestCase):
             output = io.StringIO()
             with patch.dict(council.ADAPTERS, {"codex": Mock(return_value=adapter)}), \
                     patch.object(council, "_run_plain") as plain, contextlib.redirect_stdout(output):
-                code = council.cmd_run(args, {"members": {"codex": {"enabled": True}}, "timeout_seconds": 10}, "ask")
+                code = council.cmd_run(args, {"members": {"codex": {"enabled": True, "model": "gpt-test"}},
+                                              "timeout_seconds": 10}, "ask")
             self.assertEqual(code, 1)
             self.assertIn("codex: AUTH", output.getvalue())
             self.assertTrue(json.loads((Path(tmp) / "codex.meta.json").read_text())["auth_problem"])
@@ -355,7 +356,7 @@ class MemberAuthTest(unittest.TestCase):
                   (1, "This content was flagged for possible cybersecurity risk in a previous run.", "FAILED"),
                   (1, "Copied from the brief:\nThe token expired.", "FAILED"),
                   (0, f"{refusal} " + ", ".join(auth_words), "ok")]
-        config = {"members": {"codex": {"enabled": True}}, "timeout_seconds": 10}
+        config = {"members": {"codex": {"enabled": True, "model": "gpt-test"}}, "timeout_seconds": 10}
         for exit_code, stderr, status in cases:
             with self.subTest(exit_code=exit_code, status=status, stderr=stderr), \
                     tempfile.TemporaryDirectory() as tmp:
