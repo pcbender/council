@@ -48,11 +48,17 @@ def status_path(folder: Path | str) -> Path:
 
 def read_status(folder: Path | str) -> dict | None:
     """Return the parsed supervisor status file, or None if missing or unreadable."""
-    try:
-        data = json.loads(status_path(folder).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    for attempt in range(10):
+        try:
+            data = json.loads(status_path(folder).read_text(encoding="utf-8"))
+        except PermissionError:  # Windows: the supervisor is replacing the file
+            if attempt < 9:
+                time.sleep(0.05)
+        except (OSError, UnicodeError, ValueError):
+            return None
+        else:
+            return data if isinstance(data, dict) else None
+    return None
 
 
 @contextlib.contextmanager
@@ -153,9 +159,10 @@ def _write_status(session, status) -> bool:
                     time.sleep(0.05)
     except Exception:
         pass
-    if temp is not None:
-        with contextlib.suppress(OSError):
-            temp.unlink()
+    finally:  # also when a retry is interrupted; after a successful replace there is nothing left to remove
+        if temp is not None:
+            with contextlib.suppress(OSError):
+                temp.unlink()
     return False
 
 
