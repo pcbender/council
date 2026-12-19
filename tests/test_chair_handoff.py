@@ -520,6 +520,93 @@ class ChairHandoffTest(unittest.TestCase):
         with self.auth_providers({"codex": "ok"}):
             self.refused("brief", *self.resume(block["id"]))
 
+    def test_review_refuses_chair_family_before_preflight(self):
+        model = "claude-opus-5-5-high"
+        review = ("review", "--member", "gemini", "--brief", self.run_dir / "brief.md",
+                  "--chairman", "claude", "--model", model)
+        with patch.object(council, "_quota_preflight") as preflight:
+            self.refused(model, *review)
+            self.init("--votes", "1")
+            self.refused("barred claude", *review, "--epoch", 1)
+            preflight.assert_not_called()
+            council.run_member.assert_not_called()
+        self.ok(*self.run_cmd("consult", "gemini"), "--model", model)
+
+    def test_review_allows_other_family_until_it_authors(self):
+        self.ok(*self.chair("init", "--chairman", "codex", "--votes", "1"))
+        model = "claude-opus-5-5-high"
+        review = self.run_cmd("review", "gemini", chair="codex")
+        self.ok(*review, "--model", model)
+        self.assertEqual(council.run_member.call_args.kwargs["model"], model)
+        council.run_member.reset_mock()
+
+        def add_author(*args, **kwargs):
+            with council.session_ledger_txn(self.run_dir) as ledger:
+                ledger["authors"].append("claude")
+                council.save_ledger(self.run_dir, ledger)
+
+        with patch.object(council, "_quota_preflight", side_effect=add_author):
+            self.refused("barred claude", *review, "--model", model)
+        self.refused("barred claude", *review, "--model", model)
+        council.load_config()["members"]["gemini"]["model"] = "OpUs-5"
+        self.refused("OpUs-5", *review)
+        council.run_member.assert_not_called()
+
+    def test_implicit_standard_survives_blocked_task_replay(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.task("codex"), "--effort", "high")
+        block, = self.blocks()
+        argv = council.dispatch_argv(self.ledger(), block)
+        preset = council.load_config()["members"]["codex"]["tiers"]["standard"]
+        self.assertIn("--tier=standard", argv)
+        self.assertIn("--model=" + preset["model"], argv)
+        self.assertIn("--effort=high", argv)
+
+    def test_replay_of_a_step_stored_without_a_model(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        with council.session_ledger_txn(self.run_dir) as ledger:  # as recorded before models were pinned
+            block = ledger["blocks"][0]
+            block["options"] = {"workspace": block["options"]["workspace"]}
+            council.save_ledger(self.run_dir, ledger)
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(block["id"]))
+            self.ok(*self.printed(block["id"]))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+        preset = council.load_config()["members"]["codex"]["tiers"]["standard"]
+        self.assertEqual(preset["model"], council.run_member.call_args.kwargs["model"])
+
+    def test_replay_of_a_pinned_step_runs_the_pinned_model(self):
+        self.init("--votes", "1")
+        with self.auth_providers({"codex": "expired"}):
+            self.refused("AUTH: codex", *self.run_cmd("consult", "codex"))
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.resume(self.blocks()[0]["id"]))
+            self.ok(*self.printed(self.blocks()[0]["id"]))
+        self.assertEqual("resolved", self.blocks()[0]["status"])
+
+    def test_a_peer_without_a_default_model_does_not_stop_other_work(self):
+        self.init("--votes", "1")
+        council.load_config()["members"]["gemini"]["tiers"]["standard"]["model"] = None
+        with self.auth_providers({"codex": "ok"}):
+            self.ok(*self.task("codex"))
+            self.refused("No model configured for gemini", *self.run_cmd("consult", "gemini"))
+
+    def test_review_without_a_ledger_refuses_the_authors_family(self):
+        record = {"member": "claude", "authors": ["claude"], "worktree": str(self.repo)}
+        (self.run_dir / "swarm-demo.task.json").write_text(json.dumps(record), encoding="utf-8")
+        review = ("review", "--member", "gemini", "--brief", self.run_dir / "brief.md", "--chairman", "codex")
+        self.refused("barred claude", *review, "--model", "claude-opus-5-5-high")
+        council.run_member.assert_not_called()
+        self.ok(*review)
+
+    def test_chair_review_does_not_lend_the_chair_family_to_others(self):
+        self.init("--votes", "1", "--chair-review")
+        self.assertNotIn("claude", council.barred_reviewers(self.ledger()))
+        self.refused("barred claude", *self.run_cmd("review", "gemini"), "--model", "claude-opus-5-5-high")
+
     def test_runtime_auth_review_records_a_block(self):
         self.stage_change()
         self.init("--votes", "1")

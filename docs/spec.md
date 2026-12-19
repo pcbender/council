@@ -67,6 +67,8 @@ Repository-local configuration files are **not** loaded automatically. Shipped d
 | `openrouter` | `deepseek/deepseek-v4-flash` | `qwen/qwen3-coder-next` | `deepseek/deepseek-v4-pro` |
 | `ollama` | `qwen3.5:9b` | `qwen2.5-coder:14b` | `qwen3-coder:30b` |
 
+Without `--tier` or `--model`, cloud `ask`, `consult`, `review` and `task` use the configured member model or the `standard` preset. Explicit `--effort` wins. An unresolved cloud model stops dispatch.
+
 ---
 
 ## 3. CLI Surface
@@ -93,6 +95,8 @@ Members run read-only in parallel with identical repository context. `review` in
 - **Verdict**: `pass`, `revise`, or `reject`
 - **Findings**: `blocker`, `major`, `minor`, or `nit`
 
+Only `review` rejects a model from the family of another member that chaired or authored the run (without a ledger: the known chair and the authors in the run's task records). Prefixes ignore case. Claude includes `claude`, `opus`, `sonnet`, `haiku` and `fable`, Codex includes `gpt` and `codex`, and Gemini uses `gemini`. Other names have no family. Verdicts and Swarm's `independent_review` record `model`. Older verdicts remain valid.
+
 ### Write Mode (`task`, `swarm`)
 
 Each task step runs in a dedicated Git worktree and branch:
@@ -106,7 +110,7 @@ Each task step runs in a dedicated Git worktree and branch:
 Swarm routes briefs by quota headroom while holding back sufficient capacity for independent review:
 - **Quorum**: `swarm init` (and `swarm init --session <sid>`) creates a 1-vote chair ledger (`chair init --votes 1`), separate from integration approval.
 - **Lifecycle**: `dispatch` -> `DONE` / `QUESTION` / `FAILED` / `VIOLATION` -> chair inspects `diff` -> `approve` or `return` -> `review` -> `gate`.
-- **Chair authorship**: fast tasks assigned to the chair require an independent passing swarm review (`approved_before` + epoch-scoped `independent_review` proof).
+- `swarm review` selects by capacity for `--tier` (default `standard`). Both `--model` and `--effort` require `--member`. Chair-authored tasks trigger a separate `standard` review and require an independent pass for the current epoch.
 - **Checkpoints**: crash-idempotent `checkpoint()` marks superseded artifacts with `.superseded-` and records ledger state cleanly.
 
 ### Delegates (`ollama`, `openrouter`)
