@@ -744,11 +744,37 @@ class SessionTest(unittest.TestCase):
             s["lease"]["renewed_at"] = self.world.now
         self.session.request_work(chair, epoch, "t1", "return", fingerprint="f", text="again")
 
+    def test_a_lost_result_does_not_count_as_a_failure_without_progress(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        for result in (dict(error="busy"), dict(error="no worker"), {}):  # the last one crashed, perhaps after a save
+            ident = self.session.request_work(chair, epoch, "t1", "resume")
+            self.step()
+            self.work.finish(self.session, ident, **result)
+            self.step()
+        self.assertEqual(self.session.read()["assignments"][ident]["status"], "interrupted")
+        self.session.reconcile(chair, epoch, ident, "it had saved a checkpoint")
+        self.session.request_work(chair, epoch, "t1", "resume")
+
+    def test_recorded_work_counts_as_begun_whatever_is_left_of_its_files(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        ident = self.session.request_work(chair, epoch, "t1", "resume")
+        self.step()
+        self.work.finish(self.session, ident, exit=0, state="review")
+        self.step()
+        (self.repo / ".council" / "runs" / "r1" / "swarm-change.json").unlink()
+        with self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
+
     def test_surviving_records_of_a_worker_count_as_begun(self):
         chair, epoch = self.running_chair("a")
         self.with_run()
         run = self.repo / ".council" / "runs" / "r1"
         (run / "swarm-change.json").rename(run / "swarm-change.task.json")  # Swarm's own record was moved away
+        with self.assertRaisesRegex(SessionError, "already has run"):
+            self.ask_work(chair, epoch, "t1")
+        (run / "swarm-change.task.json").rename(run / "SWARM-CHANGE.JSON")  # Windows finds it under either name
         with self.assertRaisesRegex(SessionError, "already has run"):
             self.ask_work(chair, epoch, "t1")
 

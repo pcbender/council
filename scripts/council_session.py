@@ -655,12 +655,14 @@ class Session:
 
     def _repeated_failure(self, s: dict, task: str, kind: str, details: dict) -> str:
         """Why this chair's last steps for the task failed, if they were all this one, recently, and left the staged
-        work as it was. Otherwise a chair could repeat a hopeless step for as long as its quota lasts."""
+        work as it was. Otherwise a chair could repeat a hopeless step for as long as its quota lasts. A step that was
+        started but lost its result may have made progress, so it does not count."""
         last = [a for a in s["assignments"].values() if a["task"] == task][-REPEATS:]
         step = (kind, details, s["epoch"])
         results = [a["result"] or {} for a in last if (a["kind"], a["details"], a["epoch"]) == step
                    and self.clock() - a["since"] <= s["mandate"]["recheck_seconds"]]
         if (len(results) < REPEATS or not all(r.get("error") or r.get("exit") for r in results)
+                or any(r.get("lost") for r in results)
                 or any(r.get("fingerprint") != results[0].get("fingerprint") for r in results)):
             return ""
         return _plain(results[-1].get("error") or results[-1].get("message") or "no reason given")
@@ -668,13 +670,15 @@ class Session:
     def _begun(self, s: dict, run: str) -> bool:
         """Swarm saves its task before any worker starts, so a run without Swarm records never began. Its task can be
         dispatched again in a new run, which waits like any write step until nothing is left of the first."""
+        if any(a["run"] == run and (a["result"] or {}).get("state") for a in s["assignments"].values()):
+            return True
         try:
             names = os.listdir(self._run_folder(s, run))
         except FileNotFoundError:
             return False
         except OSError:
             return True  # only the certain absence of work allows a second dispatch
-        return any(name.startswith("swarm-") and name.endswith(".json") for name in names)
+        return any(name.lower().startswith("swarm-") and name.lower().endswith(".json") for name in names)
 
     @staticmethod
     def _leftover(row: dict) -> bool:
@@ -755,7 +759,8 @@ class Session:
         if row["status"] != "running" or s["paused"]:
             return None  # the owner ended or paused the session meanwhile
         key, lost = row["key"], {"status": "interrupted", "result": {
-            "error": "it ended without a result" if row["launched"] else "not started before the chair changed"}}
+            "error": "it ended without a result" if row["launched"] else "not started before the chair changed",
+            "lost": row["launched"]}}
         try:
             living = self.work.alive(key)  # asked first: once it is gone, a missing result stays missing
             if result := self.work.outcome(ident):
