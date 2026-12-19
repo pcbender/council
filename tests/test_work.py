@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import test_task_mode as fixtures
 from test_task_mode import council
 from test_swarm import ACCEPT, worker
+import council_chair
 import council_process
 import council_swarm as swarm
 import council_work
@@ -55,8 +57,11 @@ class WorkTest(unittest.TestCase):
             s["lease"] = {"chair": chair, "key": f"k-{epoch}", "started": True, "acknowledged": True,
                           "since": time.time(), "renewed_at": time.time()}
 
+    def run_folder(self):
+        return self.repo / ".council" / "runs" / self.session.read()["tasks"]["Add hello!"]["run"]
+
     def run_ledger(self):
-        return council.load_ledger(self.repo / ".council" / "runs" / self.session.read()["tasks"]["Add hello!"]["run"])
+        return council.load_ledger(self.run_folder())
 
     @contextlib.contextmanager
     def workers(self, *enabled):
@@ -189,34 +194,152 @@ class WorkTest(unittest.TestCase):
                 self.assertEqual(council_work._step(council, self.session, second), published)
         self.assertEqual(council.git(wt, "rev-list", f"{base}..HEAD").splitlines(), [published["commit"]])
 
-    def test_commit_killed_before_it_publishes_is_made_once_by_the_next_assignment(self):
+    def killed_commit(self, *, published, message="ship"):
+        """A commit step whose process died just before or just after it published, and so left no result."""
         class Killed(BaseException):
             """Not an Exception, so that `main` writes no result, as when its process dies."""
 
-        wt, _, base = self.commit_fixture()
-        branch = f"council/{wt.name}"
-        first = self.ask("commit", message="ship")
-        fingerprint_git = council._fingerprint_git
+        ident = self.ask("commit", message=message)
+        fingerprint_git, write = council._fingerprint_git, council._write_utf8_atomic
 
         def die_at_publication(repo, *args):
-            if args[0] == "update-ref":
+            if args[0] == "update-ref" and not published:
                 raise Killed
             return fingerprint_git(repo, *args)
 
-        with patch.object(council, "_fingerprint_git", side_effect=die_at_publication), self.assertRaises(Killed):
-            council_work.main(str(self.session.folder), first)
-        self.assertEqual(council.git(wt, "rev-parse", branch, check=True).strip(), base)
+        def die_at_the_result(target, text, **kwargs):
+            if target == council_work._result_path(self.session.folder, ident):
+                raise Killed
+            return write(target, text, **kwargs)
+
+        with patch.object(council, "_fingerprint_git", side_effect=die_at_publication), \
+                patch.object(council, "_write_utf8_atomic", side_effect=die_at_the_result), self.assertRaises(Killed):
+            council_work.main(str(self.session.folder), ident)
 
         # What its process host leaves: a spent key whose command ended. The engine had seen it start.
         self.session.work = work = council_work.Work(self.session)
-        key = self.session.read()["assignments"][first]["key"]
+        key = self.session.read()["assignments"][ident]["key"]
         entry = work.processes / council_process.token(key)
         entry.mkdir(parents=True)
         (entry / "host.json").write_text(json.dumps({"pid": 1, "created": 0}), encoding="utf-8")
         for flag in ("started", "exited", "done"):
             (entry / flag).touch()
         with self.session._txn() as s:
-            s["assignments"][first]["launched"] = True
+            s["assignments"][ident]["launched"] = True
+        return ident
+
+    def tick_work(self, ident):
+        self.session._run_work(self.session.read())
+        return self.session.read()["assignments"][ident]
+
+    def assert_interrupted(self, row):
+        self.assertEqual((row["status"], row["result"]),
+                         ("interrupted", {"error": "it ended without a result", "lost": True}))
+
+    def test_a_published_commit_whose_result_was_lost_is_recorded_whoever_is_chair_by_then(self):
+        for chair in ("claude", "gemini"):  # the same chair after a restart, or its successor
+            with self.subTest(chair):
+                wt, _, base = self.commit_fixture()
+                ident = self.killed_commit(published=True)
+                head = council._fingerprint_head(wt)
+                self.assertNotEqual(head, base)
+                self.hand_over(chair, 2)
+                row = self.tick_work(ident)
+                self.assertEqual((row["status"], row["epoch"]), ("reported", 1))
+                self.assertEqual({k: row["result"].get(k) for k in ("exit", "commit", "branch", "gate")},
+                                 {"exit": 0, "commit": head, "branch": f"council/{wt.name}", "gate": "PASS"})
+                self.assertEqual(row["result"]["gate_fingerprint"],
+                                 json.loads((self.run_folder() / "gate.json").read_text())["staged_fingerprint"])
+                host = council_chair.Host.__new__(council_chair.Host)
+                host.session, host.chair, host.epoch = self.session, chair, 2
+                host._operate({"op": "request_action", "task": "Add hello!", "action": "merge", "limit": "main"})
+                self.assertEqual([(a["status"], a["commit"]) for a in self.session.read()["actions"]],
+                                 [("queued", head)])
+                self.assertEqual(council.git(wt, "rev-list", f"{base}..HEAD").split(), [head])
+            self.tearDown()
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_commit_that_was_never_published_stays_interrupted_after_a_handover(self):
+        wt, _, base = self.commit_fixture()
+        ident = self.killed_commit(published=False)
+        self.hand_over("gemini", 2)
+        self.assert_interrupted(self.tick_work(ident))
+        self.assertEqual(council._fingerprint_head(wt), base)
+
+    def test_a_lost_commit_is_found_below_later_commits_but_not_on_a_rewritten_or_deleted_branch(self):
+        for change, status in (("later", "reported"), ("rewritten", "interrupted"), ("deleted", "interrupted")):
+            with self.subTest(change):
+                wt, _, base = self.commit_fixture()
+                ident = self.killed_commit(published=True)
+                if change == "later":
+                    fixtures.sh(wt, "git", "commit", "-q", "--allow-empty", "-m", "later")
+                elif change == "rewritten":
+                    fixtures.sh(wt, "git", "reset", "-q", "--soft", base)
+                else:
+                    fixtures.sh(wt, "git", "checkout", "-q", "--detach")
+                    fixtures.sh(wt, "git", "branch", "-qD", f"council/{wt.name}")
+                self.assertEqual(self.tick_work(ident)["status"], status)
+            self.tearDown()
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_lost_commit_is_looked_for_only_once_nothing_of_the_step_runs(self):
+        self.commit_fixture()
+        ident = self.killed_commit(published=True)
+        with patch.object(self.session.work, "stop", return_value=False), \
+                patch.object(council, "_fingerprint_git", side_effect=AssertionError("too early")):
+            row = self.tick_work(ident)
+        self.assertEqual((row["status"], row["doubts"], row["result"]), ("running", 0, None))
+        self.assertEqual(self.tick_work(ident)["status"], "reported")
+
+    def test_an_unreadable_repository_is_asked_again_before_a_commit_counts_as_lost(self):
+        self.commit_fixture()
+        broken = subprocess.CalledProcessError(128, "git", "", "cannot read")
+        ident = self.killed_commit(published=True)
+        with patch.object(council, "_fingerprint_git", side_effect=broken):
+            self.assertEqual([(r["status"], r["doubts"]) for r in (self.tick_work(ident), self.tick_work(ident))],
+                             [("running", 1), ("running", 2)])
+            with self.session._txn() as s:
+                kept = dict(s["assignments"][ident])
+            self.assert_interrupted(self.tick_work(ident))
+        with self.session._txn() as s:  # Git answers at the last attempt instead
+            s["assignments"][ident] = kept
+        self.assertEqual(self.tick_work(ident)["status"], "reported")
+
+    def test_a_damaged_publication_record_never_stands_for_a_commit(self):
+        wt, _, _ = self.commit_fixture()
+        ident = self.killed_commit(published=True)
+        record = council_work._published_path(self.session.folder, ident)
+        good = json.loads(record.read_text(encoding="utf-8"))
+        with self.session._txn() as s:
+            kept = dict(s["assignments"][ident])
+        for text in ("", "[]", *(json.dumps({**good, **bad}) for bad in (
+                {"commit": "HEAD"}, {"commit": None}, {"branch": "main"}, {"branch": None}))):
+            with self.subTest(text[:60]):
+                record.write_text(text, encoding="utf-8")
+                with self.session._txn() as s:
+                    s["assignments"][ident] = dict(kept)
+                self.assert_interrupted(self.tick_work(ident))
+
+    def test_a_retry_that_found_the_commit_and_lost_its_own_result_is_recorded_too(self):
+        wt, _, base = self.commit_fixture()
+        first = self.killed_commit(published=True)
+        with patch.object(self.session.work, "recover", return_value=None):
+            self.assert_interrupted(self.tick_work(first))
+        self.session.reconcile("claude", 1, first, "try again")
+        second = self.killed_commit(published=True, message="again")
+        self.hand_over("gemini", 2)
+        row = self.tick_work(second)
+        self.assertEqual((row["status"], row["result"].get("commit")), ("reported", council._fingerprint_head(wt)))
+        self.assertEqual(len(council.git(wt, "rev-list", f"{base}..HEAD").split()), 1)
+
+    def test_commit_killed_before_it_publishes_is_made_once_by_the_next_assignment(self):
+        wt, _, base = self.commit_fixture()
+        branch = f"council/{wt.name}"
+        first = self.killed_commit(published=False)
+        work = self.session.work
+        self.assertEqual(council.git(wt, "rev-parse", branch, check=True).strip(), base)
         self.session._run_work(self.session.read())
         row = self.session.read()["assignments"][first]
         self.assertEqual((row["status"], row["result"]),

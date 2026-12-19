@@ -138,6 +138,11 @@ The supervisor commits. It requires the current session and run epochs, a passin
 (`staged_fingerprint`), and a feature branch. It then records the full commit ID. After a crash it looks in Git before
 doing anything. Pushes, merges and releases are still only recorded as requests.
 
+Just before it publishes, the step notes the exact commit in the session folder. If it dies before its result is
+written, the supervisor first makes sure that nothing of the step still runs. It then looks for that commit on the
+task's branch. If it is there, the original step is recorded as done, even when the epoch has changed since. Otherwise
+the step is interrupted. No chair claims the commit and nothing is published, so the rule on who may commit is the same.
+
 ### Telling outcomes apart
 
 | Outcome | Evidence | What follows |

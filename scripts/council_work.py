@@ -2,7 +2,8 @@
 
 The supervisor owns a `Work`. For each request it starts this file as a contained process, which runs the matching
 Council command and writes its result as its last act. So a result exists only for a step that ran to its end, and a
-process that is gone without one is held for the chair to inspect. Existing Swarm rules decide what is allowed.
+process that is gone without one is held for the chair to inspect. The exception is a commit that it did publish: its
+result is recorded from the note made just before. Existing Swarm rules decide what is allowed.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ CHAIR_ENV = ("COUNCIL_CHAIRMAN", "COUNCIL_SESSION_DIR", "COUNCIL_SESSION_KEY", "
 
 class Work:
     def __init__(self, session):
+        self.core = session.core
         self.folder = Path(session.folder).resolve()
         self.checkout = Path(session.read()["checkout"])
         self.processes = self.folder / "processes"
@@ -50,6 +52,29 @@ class Work:
             return None
         return _storable(result) if isinstance(result, dict) and result else None
 
+    def recover(self, ident: str) -> dict | None:
+        """The result of a commit step that published its commit and then died. Ask only once nothing of it runs.
+
+        The step noted the exact commit after its last checks, so this grants nothing: it only finds out whether that
+        commit reached the branch. An error means that Git cannot tell."""
+        try:
+            result = json.loads(_published_path(self.folder, ident).read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            return None
+        commit, branch = (result.get("commit"), result.get("branch")) if isinstance(result, dict) else (None, None)
+        if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", commit)
+                or not isinstance(branch, str) or not branch.startswith("council/")):
+            return None
+        ref = f"refs/heads/{branch}"
+        try:
+            self.core._fingerprint_git(self.checkout, "show-ref", "--verify", "--quiet", ref)
+            self.core._fingerprint_git(self.checkout, "merge-base", "--is-ancestor", commit, ref)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:  # no such branch, or the commit is not on it
+                return None
+            raise
+        return _storable(result)
+
 
 def _storable(value):
     """Workers and reviewers supply some of this. What the session cannot store exactly would stop every later save."""
@@ -64,6 +89,10 @@ def _storable(value):
 
 def _result_path(folder: Path, ident: str) -> Path:
     return folder / "work" / f"{ident}.result.json"
+
+
+def _published_path(folder: Path, ident: str) -> Path:
+    return folder / "work" / f"{ident}.published.result.json"  # the policy gate protects every `.result.json`
 
 
 def _council(core, checkout: Path, *args: str, work_id: str | None = None) -> tuple[int, str]:
@@ -212,6 +241,16 @@ def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
             if (work["kind"] == "commit" and work["task"] == row["task"] and work["run"] == row["run"]
                     and work["status"] in ("interrupted", "reported", "closed")):
                 candidates.add(prior)
+
+        def note(commit):
+            """What `Work.recover` needs if this process dies before its result is written."""
+            result = {"exit": 0, "commit": commit, "branch": branch, "gate": "PASS", "gate_fingerprint": fingerprint}
+            path = _published_path(session.folder, ident)
+            core._write_utf8_atomic(path, json.dumps(result, indent=1))
+            with open(path, "r+b") as fh:
+                os.fsync(fh.fileno())  # the branch may survive a power failure, so this must too
+            return result
+
         revisions = f"{base}..refs/heads/{branch}"
         for matches, commit, parent, tree in _assignment_commits(core, wt, revisions, candidates):
             try:
@@ -220,6 +259,7 @@ def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
                 if ident in matches:
                     raise
                 continue  # an earlier assignment may belong to a different gated change
+            result = note(commit)
             break
         else:
             if core.staged_fingerprint(wt) != fingerprint:
@@ -247,11 +287,11 @@ def _commit(core, session, run: Path, ledger: dict, ident: str) -> dict:
             created_info = next(_assignment_commits(core, wt, f"{commit}^!", {ident}), None)
             if created_info != ({ident}, commit, parent, tree):
                 raise ValueError("The new commit's trailer, parent or tree differs from the verified change.")
+            result = note(commit)
             _commit_branch(core, wt, branch)  # it may have been switched during commit preparation
             admit()  # recheck after the last potentially slow Git read, just before publication
             core._fingerprint_git(wt, "update-ref", "--no-deref", f"refs/heads/{branch}", commit, parent)
-        return {"exit": 0, "commit": commit, "branch": branch, "gate": "PASS",
-                "gate_fingerprint": fingerprint}
+        return result
 
 
 def _step(core, session, ident: str) -> dict:

@@ -106,6 +106,9 @@ class MockWork:
     def outcome(self, ident):
         return self.results.get(ident)
 
+    def recover(self, ident):
+        return None
+
     def finish(self, session, ident, **result):
         self.world.running.pop(session.read()["assignments"][ident]["key"])
         if result:
