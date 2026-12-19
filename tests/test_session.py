@@ -756,6 +756,43 @@ class SessionTest(unittest.TestCase):
         self.session.reconcile(chair, epoch, ident, "it had saved a checkpoint")
         self.session.request_work(chair, epoch, "t1", "resume")
 
+    def test_a_start_that_was_not_recorded_does_not_count_as_a_failure_without_progress(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        for _ in range(2):
+            ident = self.session.request_work(chair, epoch, "t1", "resume")
+            self.step()
+            self.work.finish(self.session, ident, error="busy")
+            self.step()
+        ident = self.session.request_work(chair, epoch, "t1", "resume")
+        self.step()
+        self.work.finish(self.session, ident)
+        with self.session._txn() as s:  # the supervisor died before it recorded the start
+            s["assignments"][ident]["launched"] = False
+
+        def pause(_):  # the owner pauses between the two looks at the session
+            with self.session._txn() as s:
+                s["paused"] = True
+
+        with mock.patch.object(self.work, "outcome", pause):
+            self.step()
+        with self.session._txn() as s:
+            s["paused"] = False
+        self.assertEqual(self.session.read()["assignments"][ident]["status"], "interrupted")
+        self.session.reconcile(chair, epoch, ident, "it had saved a checkpoint")
+        self.session.request_work(chair, epoch, "t1", "resume")
+
+    def test_a_journaled_operation_counts_as_begun(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        run = self.repo / ".council" / "runs" / "r1"
+        (run / "swarm-change.json").unlink()
+        ledger = json.loads((run / "chair.json").read_text(encoding="utf-8"))
+        for text in (json.dumps({**ledger, "ops": [{"kind": "task"}]}), "{"):  # or a ledger nobody can read
+            (run / "chair.json").write_text(text, encoding="utf-8")
+            with self.subTest(text[:1] + text[-1:]), self.assertRaisesRegex(SessionError, "already has run"):
+                self.ask_work(chair, epoch, "t1")
+
     def test_recorded_work_counts_as_begun_whatever_is_left_of_its_files(self):
         chair, epoch = self.running_chair("a")
         self.with_run()

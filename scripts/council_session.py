@@ -655,8 +655,8 @@ class Session:
 
     def _repeated_failure(self, s: dict, task: str, kind: str, details: dict) -> str:
         """Why this chair's last steps for the task failed, if they were all this one, recently, and left the staged
-        work as it was. Otherwise a chair could repeat a hopeless step for as long as its quota lasts. A step that was
-        started but lost its result may have made progress, so it does not count."""
+        work as it was. Otherwise a chair could repeat a hopeless step for as long as its quota lasts. A step whose
+        result was lost may have made progress, so it does not count."""
         last = [a for a in s["assignments"].values() if a["task"] == task][-REPEATS:]
         step = (kind, details, s["epoch"])
         results = [a["result"] or {} for a in last if (a["kind"], a["details"], a["epoch"]) == step
@@ -668,17 +668,20 @@ class Session:
         return _plain(results[-1].get("error") or results[-1].get("message") or "no reason given")
 
     def _begun(self, s: dict, run: str) -> bool:
-        """Swarm saves its task before any worker starts, so a run without Swarm records never began. Its task can be
-        dispatched again in a new run, which waits like any write step until nothing is left of the first."""
+        """Swarm saves its task and the ledger journals the operation before any worker starts, so a run with neither
+        never began. Its task can be dispatched again in a new run, which waits like any write step until nothing is
+        left of the first."""
         if any(a["run"] == run and (a["result"] or {}).get("state") for a in s["assignments"].values()):
             return True
+        folder = self._run_folder(s, run)
         try:
-            names = os.listdir(self._run_folder(s, run))
+            names = [name.lower() for name in os.listdir(folder)]
+            return (any(name.startswith("swarm-") and name.endswith(".json") for name in names)
+                    or bool(json.loads((folder / self.core.LEDGER_NAME).read_text(encoding="utf-8"))["ops"]))
         except FileNotFoundError:
             return False
-        except OSError:
+        except (OSError, ValueError, LookupError, TypeError):
             return True  # only the certain absence of work allows a second dispatch
-        return any(name.lower().startswith("swarm-") and name.lower().endswith(".json") for name in names)
 
     @staticmethod
     def _leftover(row: dict) -> bool:
@@ -760,7 +763,7 @@ class Session:
             return None  # the owner ended or paused the session meanwhile
         key, lost = row["key"], {"status": "interrupted", "result": {
             "error": "it ended without a result" if row["launched"] else "not started before the chair changed",
-            "lost": row["launched"]}}
+            "lost": True}}
         try:
             living = self.work.alive(key)  # asked first: once it is gone, a missing result stays missing
             if result := self.work.outcome(ident):
