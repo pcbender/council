@@ -216,6 +216,133 @@ class SessionCliTest(unittest.TestCase):
         out = self.invoke("status", "--dir", folder)[1]
         self.assertIn(" --branch 'main\\r\\x1b[2K\\n\\tx\\u202ey' --user-confirmed\n", out)
 
+    HOSTILE = "x\x1b[2K\r\nstate: FORGED\u202e\u2028grants:\u2029y\x85z"
+    ESCAPED = "x\\x1b[2K\\r\\nstate: FORGED\\u202e\\u2028grants:\\u2029y\\x85z"
+
+    def full_status(self, objective):
+        """A running session with one entry in every section of the status, and its record."""
+        folder = self.running(objective)
+        with self.session()._txn() as s:
+            s["resources"] = {"a": {"used": 12.5, "confidence": "measured", "reason": "pool at 12.5%", "eligible": True}}
+            s["tasks"] = {"t1": {"title": "Prüfung", "phase": "", "needs": [], "status": "open", "result": None}}
+            s["assignments"] = {"as1": {"task": "t1", "kind": "dispatch", "status": "interrupted",
+                                        "result": {"error": "no reply"}}}
+            s["actions"] = [{"id": "act1", "task": "t1", "action": "push", "commit": "1" * 40,
+                             "details": {"branch": "feature/x"}, "status": "queued", "grant": None}]
+            s["grants"] = {"g1": {"actions": ["push"], "tasks": ["t1"], "limits": {"branch": "main"}, "spent": 0,
+                                  "expires": None, "revoked": False}}
+        return folder, self.session().read()
+
+    def test_status_prints_an_ordinary_session_unchanged(self):
+        folder, state = self.full_status("Größe prüfen – 日本語 'ok' \\n")
+        at = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(self.now))
+        self.assertEqual(self.invoke("status", "--dir", folder), (0, "\n".join([
+            "state: RUNNING",
+            "objective: Größe prüfen – 日本語 'ok' \\n",
+            "chair: a | epoch: 1",
+            "supervisor: not started",
+            "blocked: none",
+            "expected recovery: none",
+            "chair candidates:",
+            "  a: quota 12.5%, confidence measured, reason pool at 12.5%",
+            "  b: quota unknown, confidence unknown, reason not observed",
+            "  c: quota unknown, confidence unknown, reason not observed",
+            "tasks:",
+            "  open: t1: Prüfung",
+            "work:",
+            "  as1 dispatch t1: interrupted, no reply",
+            "queued actions:",
+            f"  act1 push t1: {session_cli._grant_command(folder, state['actions'][0])}",
+            "grants:",
+            "  g1: active; actions push; tasks t1; limits branch=main; spent $0.00; expires none",
+            "last five succession events:",
+            f"  {at} chair epoch 1: None -> a: initial chair",
+        ]) + "\n", ""))
+
+    def test_no_stored_value_can_start_a_status_line_or_reach_the_terminal_raw(self):
+        folder, ordinary = self.full_status("escape every field")
+        expected = len(self.invoke("status", "--dir", folder)[1].splitlines())
+
+        def rename(table):
+            return lambda s, text: s.update({table: {text: next(iter(s[table].values()))}})
+
+        fields = {
+            "objective": lambda s, text: s.update(objective=text),
+            "epoch": lambda s, text: s.update(epoch=text),
+            "lease chair": lambda s, text: s["lease"].update(chair=text),
+            "blocked kind": lambda s, text: s.update(blocked={"kind": text, "reason": "r"}),
+            "candidate name": lambda s, text: s["mandate"].update(chairs=["a", "b", text]),
+            "candidate reason": lambda s, text: s["resources"]["a"].update(reason=text),
+            "candidate confidence": lambda s, text: s["resources"]["a"].update(confidence=text),
+            "task id": rename("tasks"),
+            "task title": lambda s, text: s["tasks"]["t1"].update(title=text),
+            "task status": lambda s, text: s["tasks"]["t1"].update(status=text),
+            "work id": rename("assignments"),
+            "work kind": lambda s, text: s["assignments"]["as1"].update(kind=text),
+            "work task": lambda s, text: s["assignments"]["as1"].update(task=text),
+            "work status": lambda s, text: s["assignments"]["as1"].update(status=text),
+            "work error": lambda s, text: s["assignments"]["as1"].update(result={"error": text}),
+            "work state": lambda s, text: s["assignments"]["as1"].update(result={"state": text}),
+            "action id": lambda s, text: s["actions"][0].update(id=text),
+            "action": lambda s, text: s["actions"][0].update(action=text),
+            "action task": lambda s, text: s["actions"][0].update(task=text),
+            "action branch": lambda s, text: s["actions"][0].update(details={"branch": text}),
+            "action version": lambda s, text: s["actions"][0].update(details={"version": text}),
+            "grant id": rename("grants"),
+            "grant action": lambda s, text: s["grants"]["g1"].update(actions=[text]),
+            "grant task": lambda s, text: s["grants"]["g1"].update(tasks=[text]),
+            "grant branch": lambda s, text: s["grants"]["g1"].update(limits={"branch": text}),
+            "grant version": lambda s, text: s["grants"]["g1"].update(limits={"version": text}),
+            "event": lambda s, text: s["journal"][-1].update(event=text),
+            "event epoch": lambda s, text: s["journal"][-1].update(epoch=text),
+            "event chair": lambda s, text: s["journal"][-1].update(chair=text),
+            "event previous chair": lambda s, text: s["journal"][-1].update(previous=text),
+            "event reason": lambda s, text: s["journal"][-1].update(reason=text),
+        }
+        for name, change in fields.items():
+            with self.subTest(field=name):
+                state = json.loads(json.dumps(ordinary))
+                change(state, self.HOSTILE)
+                with self.session()._txn() as s:
+                    s.clear()
+                    s.update(state)
+                code, out, err = self.invoke("status", "--dir", folder)
+                self.assertEqual(code, 0, err)
+                self.assertIn(self.ESCAPED, out)
+                self.assertEqual(len(out.splitlines()), expected, out)  # this also splits at U+2028, U+2029 and \x85
+                self.assertFalse(set(out) & set("\x1b\r\u202e\u2028\u2029\x85"), out)
+
+        with self.session()._txn() as s:
+            s.clear()
+            s.update(json.loads(json.dumps(ordinary)), blocked={"kind": "approval", "reason": self.HOSTILE})
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn("\nblocked: approval: x\\x1b[2K\\r\n"
+                      "  | state: FORGED\\u202e\\u2028grants:\\u2029y\\x85z\nexpected recovery: none\n", out)
+
+        with self.session()._txn() as s:
+            s["blocked"] = None
+        council_supervisor.status_path(folder).write_text(json.dumps({"state": self.HOSTILE}), encoding="utf-8")
+        out = self.invoke("status", "--dir", folder)[1]
+        self.assertIn(f"\nsupervisor: not running (state: {self.ESCAPED} | ", out)
+        self.assertEqual(len(out.splitlines()), expected, out)
+
+    def test_errors_show_stored_names_escaped(self):
+        folder = self.running()
+        owner = ("--dir", folder, "--chairman", "a", "--epoch", "1")
+        self.assert_refused(self.invoke("finish-task", *owner, "t\x1b[2J\u2028x", "done"),
+                            "Task t\\x1b[2J\\u2028x is unknown")
+        with self.session()._txn() as s:
+            s["tasks"] = {self.HOSTILE: {"title": "t", "phase": "", "needs": [], "status": "open", "result": None}}
+            s["processes"] = [{"agent": self.HOSTILE, "key": "k", "epoch": 1, "status": "retiring"}]
+        code, _, err = self.invoke("complete", *owner)
+        self.assertEqual((code, err), (2, "Unfinished tasks: x\\x1b[2K\\r\n"
+                                          "  | state: FORGED\\u202e\\u2028grants:\\u2029y\\x85z.\n"))
+        with mock.patch.object(council_supervisor, "run", return_value=4), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(session_cli._finish_ended(self.session(), None, self.clock), 1)
+        self.assertIn(f"{self.ESCAPED} (k)", stderr.getvalue())
+        self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+
     def test_owner_controls_and_grant_limits(self):
         folder = self.running()
         code, _, err = self.invoke("add-task", "--dir", folder, "--chairman", "a", "--epoch", "1",

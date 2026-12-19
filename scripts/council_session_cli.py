@@ -220,40 +220,51 @@ def _supervisor_line(session) -> str:
 
 
 def _shown(text, indent: str = "") -> str:
-    """Text a model may have written, made safe for a terminal: every control or format character is shown as an
-    escape, and further lines are indented so that they cannot pass for lines of the status itself."""
+    """Text a model may have written, made safe for a terminal: every control, format or line separator character is
+    shown as an escape. With `indent`, line breaks are kept instead, and the further lines are indented so that they
+    cannot pass for lines of the status itself."""
+    def plain(char):
+        category = unicodedata.category(char)
+        return not category.startswith("C") and category not in ("Zl", "Zp")
+
     lines = str(text).split("\n") if indent else [str(text)]
-    return f"\n{indent}".join("".join(c if not unicodedata.category(c).startswith("C") else repr(c)[1:-1] for c in line)
-                               for line in lines)
+    return f"\n{indent}".join("".join(c if plain(c) else repr(c)[1:-1] for c in line) for line in lines)
+
+
+def _line(text) -> None:
+    """Print exactly one line of the status, whatever the stored values in it hold."""
+    print(_shown(text))
 
 
 def _display(session, state):
+    """Print the status. Every line goes through `_line`, so that no stored value can start a line of its own; only
+    the blocked reason may span lines, which `_shown` indents."""
     lease = state.get("lease") or {}
-    print(f"state: {state['state']}")
-    print(f"objective: {state['objective']}")
-    print(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
-    print(f"supervisor: {_supervisor_line(session)}")
+    _line(f"state: {state['state']}")
+    _line(f"objective: {state['objective']}")
+    _line(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
+    _line(f"supervisor: {_supervisor_line(session)}")
     blocked = state.get("blocked")
     if blocked:
         print(f"blocked: {_shown(blocked.get('kind', 'blocked'))}: {_shown(blocked.get('reason', ''), '  | ')}")
     else:
-        print("blocked: none")
+        _line("blocked: none")
     if blocked and blocked.get("kind") == "question":
-        print(f"to answer: {_session_command('answer', session.folder)} --text '<your answer>' --user-confirmed")
+        _line(f"to answer: {_session_command('answer', session.folder)} --text '<your answer>' --user-confirmed")
     recovery = state.get("recovers_at")
-    print(f"expected recovery: {_local_time(recovery) if recovery is not None else 'none'}")
+    _line(f"expected recovery: {_local_time(recovery) if recovery is not None else 'none'}")
 
     resources = state.get("resources") or {}
-    print("chair candidates:")
+    _line("chair candidates:")
     for name in state["mandate"]["chairs"]:
         row = resources.get(name) or {"used": None, "confidence": "unknown", "reason": "not observed",
                                       "eligible": False}
         reason = row.get("reason") or ("eligible" if row.get("eligible") else "unknown")
-        print(f"  {name}: quota {_quota(row.get('used'))}, confidence {row.get('confidence') or 'unknown'}, "
+        _line(f"  {name}: quota {_quota(row.get('used'))}, confidence {row.get('confidence') or 'unknown'}, "
               f"reason {reason}")
 
     tasks = state.get("tasks") or {}
-    print("tasks:")
+    _line("tasks:")
     by_status = {}
     for ident, item in tasks.items():
         by_status.setdefault(item.get("status", "unknown"), []).append((ident, item))
@@ -261,29 +272,29 @@ def _display(session, state):
         labels = []
         for ident, item in by_status[status]:
             labels.append(f"{ident}: {item.get('title', '')}")
-        print(f"  {status}: {'; '.join(labels)}")
+        _line(f"  {status}: {'; '.join(labels)}")
     if not tasks:
-        print("  none")
+        _line("  none")
 
     work = [(ident, row) for ident, row in (state.get("assignments") or {}).items() if row.get("status") != "closed"]
-    print("work:")
+    _line("work:")
     for ident, row in work:
         result = row.get("result") or {}
         outcome = result.get("error") or result.get("state") or ""
-        print(f"  {ident} {row.get('kind', 'work')} {row['task']}: {row['status']}{', ' + outcome if outcome else ''}")
+        _line(f"  {ident} {row.get('kind', 'work')} {row['task']}: {row['status']}{', ' + outcome if outcome else ''}")
     if not work:
-        print("  none")
+        _line("  none")
 
     queued = [row for row in state.get("actions", []) if row.get("status") == "queued"]
-    print("queued actions:")
+    _line("queued actions:")
     for row in queued:
         command = _grant_command(session.folder, row)
-        print(_shown(f"  {row.get('id')} {row.get('action')} {row.get('task')}: {command}"))
+        _line(f"  {row.get('id')} {row.get('action')} {row.get('task')}: {command}")
     if not queued:
-        print("  none")
+        _line("  none")
 
     grants = state.get("grants") or {}
-    print("grants:")
+    _line("grants:")
     now = session.clock()
     for ident, grant in grants.items():
         expires = grant.get("expires")
@@ -292,23 +303,23 @@ def _display(session, state):
         limits = grant.get("limits") or {}
         limit_text = ", ".join(f"{key}={'$' if key == 'amount' else ''}{limits[key]}"
                                for key in ("branch", "version", "amount") if key in limits) or "none"
-        print(f"  {ident}: {status}; actions {', '.join(grant.get('actions') or ()) or 'none'}; "
+        _line(f"  {ident}: {status}; actions {', '.join(grant.get('actions') or ()) or 'none'}; "
               f"tasks {', '.join(grant.get('tasks') or ()) or 'none'}; limits {limit_text}; "
               f"spent {_money(grant.get('spent'))}; "
               f"expires {_local_time(expires) if expires is not None else 'none'}")
     if not grants:
-        print("  none")
+        _line("  none")
 
     recent = [row for row in state.get("journal", []) if isinstance(row, dict) and row.get("reason")][-5:]
-    print("last five succession events:")
+    _line("last five succession events:")
     for row in recent:
         reason = row.get("reason", "")
         if row.get("event") == "chair":
             reason = f"{row.get('previous')} -> {row.get('chair')}: {reason}"
-        print(f"  {_local_time(row.get('at'))} {row.get('event', 'event')} "
-              f"epoch {row.get('epoch', '?')}: {_shown(reason)}")
+        _line(f"  {_local_time(row.get('at'))} {row.get('event', 'event')} "
+              f"epoch {row.get('epoch', '?')}: {reason}")
     if not recent:
-        print("  none")
+        _line("  none")
 
 
 def _start(args, config, core, clock):
@@ -355,7 +366,7 @@ def _finish_ended(session, make_agents, clock) -> int:
         return 0
     details = ", ".join(f"{p.get('agent', '?')} ({p.get('key', '?')})" for p in remaining)
     print(
-        f"Could not confirm stopped process(es) for ended session {session.folder}: {details}.",
+        _shown(f"Could not confirm stopped process(es) for ended session {session.folder}: {details}."),
         file=sys.stderr,
     )
     return 1
@@ -523,6 +534,6 @@ def run(args, config, core, clock=time.time) -> int:
     try:
         code = _run(args, config, core, clock)
     except SessionError as exc:
-        print(str(exc), file=sys.stderr)
+        print(_shown(exc, "  | "), file=sys.stderr)  # it can name stored tasks, runs and chairs
         return 2
     return 0 if code is None else int(code)

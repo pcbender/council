@@ -28,6 +28,15 @@ def payload(attempt=None):
                 member="codex", kind="ask")
 
 
+GROUP_DEADLINE = 35  # seconds for one group of writer processes, and so for each of their waits for the lock
+
+
+def group_lock(path, timeout, **kwargs):
+    """The production lock, with a wait that only the group's own deadline ends: on a slow disk, eight writers can
+    need longer than the production timeout."""
+    return council._file_lock(path, timeout=GROUP_DEADLINE, **kwargs)
+
+
 def append_group(repo, start, index, fail=False):
     rows = [payload(f"{index}/{item}") for item in range(1 if fail else 50)]
     if fail:
@@ -36,7 +45,7 @@ def append_group(repo, start, index, fail=False):
     start.wait(30)
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        written = events.emit_all(repo, rows, file_lock=council._file_lock, git_executable="git")
+        written = events.emit_all(repo, rows, file_lock=group_lock, git_executable="git")
     if written != [not fail] * len(rows) or err.getvalue().count("production event not recorded") != int(fail):
         raise AssertionError(err.getvalue())
 
@@ -46,6 +55,55 @@ def hold_lock(path, ready, release):
         ready.set()
         if not release.wait(30):
             raise RuntimeError("test did not release production lock")
+
+
+class FileLockWaitTest(unittest.TestCase):
+    """How `_file_lock` waits for a held lock, on a fake clock."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="council-lock-")
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "held.lock"
+        self.enterContext(council._file_lock(self.path, required=True))
+
+    def wait(self, timeout, wall_step):
+        """Time out on the held lock while the wall clock jumps by `wall_step` at each reading; return the delays."""
+        now, wall, delays = 0.0, 1e9, []
+
+        def wall_clock():
+            nonlocal wall
+            wall += wall_step
+            return wall
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+            delays.append(seconds)
+            if now > timeout + 1e-6:
+                raise AssertionError(f"waited {now} s for a timeout of {timeout} s")
+
+        with patch.object(council.time, "monotonic", side_effect=lambda: now), \
+                patch.object(council.time, "time", side_effect=wall_clock), \
+                patch.object(council.time, "sleep", side_effect=sleep), \
+                self.assertRaises(TimeoutError) as caught:
+            with council._file_lock(self.path, timeout=timeout, required=True):
+                self.fail("took a held lock")
+        self.assertEqual(str(caught.exception), f"Timed out waiting for lock {self.path}")
+        return delays
+
+    def test_wait_is_bounded_and_jittered_when_the_wall_clock_jumps(self):
+        for wall_step in (0, -3600, 3600):
+            with self.subTest(wall_step=wall_step):
+                delays = self.wait(10, wall_step)
+                self.assertAlmostEqual(sum(delays), 10, places=5)
+                full = delays[:-2]  # the last ones are cut to the time that remains
+                self.assertGreaterEqual(min(full), council.LOCK_MIN_DELAY)
+                self.assertLessEqual(max(delays), council.LOCK_MAX_DELAY)
+                self.assertGreater(len(set(full)), len(full) // 2)  # they vary
+                self.assertLess(len(delays), 10 / council.LOCK_MIN_DELAY / 4)  # and do not become a busy loop
+
+    def test_zero_timeout_is_one_attempt_without_a_sleep(self):
+        self.assertEqual(self.wait(0, 0), [])
 
 
 class EventTest(unittest.TestCase):
@@ -131,7 +189,7 @@ class EventTest(unittest.TestCase):
         self.addCleanup(self.stop_processes, processes)
         for process in processes:
             process.start()
-        deadline = time.monotonic() + 35
+        deadline = time.monotonic() + GROUP_DEADLINE
         for process in processes:
             process.join(max(0, deadline - time.monotonic()))
             self.assertEqual(process.exitcode, 0)

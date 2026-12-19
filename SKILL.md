@@ -227,6 +227,8 @@ Follow these tiers whether or not `scripts/policy_gate.py` is installed as a hoo
 - `AUTH` on `gemini`: run `agy` interactively once to refresh cached login.
 - `AUTH` on `codex`: run `codex login` with a ChatGPT subscription (not an API key).
 - `AUTH` on `claude`: run `claude auth login` with a claude.ai subscription.
+- "Codex finished but did not exit" beside an `ok` or `DONE` status: Codex gave its final answer and then hung, so Council stopped it and kept the work. Review it as usual.
+- A timed-out member keeps its status (`FAILED`), and its report starts with "Unfinished" and shows its output so far. Never treat that as an answer.
 - `REFUSED` means the provider flagged the brief for content policy. Rephrase the brief before retrying.
 - `OFFLINE` / `NO MODELS` on `ollama`: start Ollama and pull a coding model (e.g., `ollama pull qwen2.5-coder:14b`).
 - `pywinpty` missing (Windows only): `pip install pywinpty` (ask the user first — Tier 2 dependency install).

@@ -67,6 +67,7 @@ Waiting and recurring items:
 
 - Branch `claude/session-runtime` made sessions runnable (`council.py session`, `session supervise [--detach]`, a process-backed agent adapter, packaging and approval prompts) and resolved B-33, the quota registry follow-ups from the `registry3` review.
 - Branch `claude/ignore-prefetch-refs` resolved B-34: refs that Git's scheduled background fetch moves (`refs/prefetch/`) no longer count as a violation of a worker's run. Every other ref stays strict.
+- Branch `claude/status-and-events` resolved B-40, Windows `_file_lock` starvation under concurrent `fsync` load: the wait is measured with `time.monotonic()` and polls with a short, jittered backoff (1 to 25 ms) instead of a fixed 50 ms sleep, so that a writer which releases the lock and takes it again within a millisecond no longer starves the others. The concurrent append test waits for the lock up to its own 35 s process deadline; the production timeout is unchanged.
 - [PR #6](https://github.com/pcbender/council/pull/6) shipped user-confirmed chair handoff and reconciliation.
 - [PR #7](https://github.com/pcbender/council/pull/7) shipped the initial case suite, deterministic validators, installers for safe Markdown references, isolated stub and live runner modes, host trace parsers, and an optional subscription-backed rubric judge.
 - [PR #9](https://github.com/pcbender/council/pull/9) shipped provider quota reporting, assignment ranking, and dispatch preflight for confirmed quota exhaustion.
