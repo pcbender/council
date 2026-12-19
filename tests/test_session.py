@@ -795,14 +795,19 @@ class SessionTest(unittest.TestCase):
 
     def test_recorded_work_counts_as_begun_whatever_is_left_of_its_files(self):
         chair, epoch = self.running_chair("a")
-        self.with_run()
-        ident = self.session.request_work(chair, epoch, "t1", "resume")
-        self.step()
-        self.work.finish(self.session, ident, exit=0, state="review")
-        self.step()
-        (self.repo / ".council" / "runs" / "r1" / "swarm-change.json").unlink()
-        with self.assertRaisesRegex(SessionError, "already has run"):
-            self.ask_work(chair, epoch, "t1")
+        records = {"t1": dict(exit=0, state="review"),
+                   "t2": dict(error="it broke", state=None, pending_reconcile=[{"kind": "task"}])}
+        for task, result in records.items():
+            with self.subTest(task):
+                self.with_run(run_name=f"run-{task}", task=task)
+                ident = self.session.request_work(chair, epoch, task, "resume")
+                self.step()
+                self.work.finish(self.session, ident, **result)
+                self.step()
+                folder = self.repo / ".council" / "runs" / f"run-{task}"
+                folder.rename(folder.with_name(f"moved-{task}"))
+                with self.assertRaisesRegex(SessionError, "already has run"):
+                    self.ask_work(chair, epoch, task)
 
     def test_surviving_records_of_a_worker_count_as_begun(self):
         chair, epoch = self.running_chair("a")

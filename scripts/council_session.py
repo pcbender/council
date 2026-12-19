@@ -671,7 +671,8 @@ class Session:
         """Swarm saves its task and the ledger journals the operation before any worker starts, so a run with neither
         never began. Its task can be dispatched again in a new run, which waits like any write step until nothing is
         left of the first."""
-        if any(a["run"] == run and (a["result"] or {}).get("state") for a in s["assignments"].values()):
+        results = [a["result"] or {} for a in s["assignments"].values() if a["run"] == run]
+        if any(r.get("state") or r.get("pending_reconcile") for r in results):
             return True
         folder = self._run_folder(s, run)
         try:
