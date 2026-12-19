@@ -999,11 +999,21 @@ def _member_cancel_signals():
             raise SystemExit(128 + pending)
 
 
-def _run_plain(argv, stdin_text, cwd, timeout, *, env=None):
+FINISH_GRACE = 60  # seconds of silence after a finished turn before Council stops the process
+
+
+def _run_plain(argv, stdin_text, cwd, timeout, finished=None, *, env=None):
+    """Run to exit, or raise TimeoutExpired carrying the output so far. `finished(stdout)` says whether
+    that output is a complete turn: a process that then stays silent is stopped and gets returncode None."""
     # Files let the timeout depend on the child process, even if a descendant
     # inherits its standard handles and leaves them open.
     with contextlib.ExitStack() as resources:
-        stdout = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
+        folder = resources.enter_context(
+            tempfile.TemporaryDirectory(prefix="council-output-", ignore_cleanup_errors=True))
+        stdout_path = Path(folder) / "stdout"
+        stdout = resources.enter_context(stdout_path.open("wb"))
+        # A separate handle: reading through the child's own would move the position it writes at.
+        reader = resources.enter_context(stdout_path.open("rb"))
         stderr = resources.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace"))
         stdin = subprocess.DEVNULL
         if stdin_text is not None:
@@ -1015,14 +1025,95 @@ def _run_plain(argv, stdin_text, cwd, timeout, *, env=None):
                 start_new_session=os.name != "nt") as proc:
             try:
                 arm()
-                proc.wait(timeout=timeout)
+                try:
+                    code = _wait_for_exit(proc, timeout, reader, finished)
+                except subprocess.TimeoutExpired:
+                    code = None
+                arm(False)
+                if code is None:
+                    _kill_tree(proc)
             except BaseException:
                 arm(False)
                 _kill_tree(proc)
                 raise
-        stdout.seek(0)
+        output = _output_text(reader)
+        # Judge the final output: the process may have gone back to work just before it was stopped.
+        if code is None and (finished is None or not finished(output)):
+            raise subprocess.TimeoutExpired(argv, timeout, output=output)
         stderr.seek(0)
-        return subprocess.CompletedProcess(argv, proc.returncode, stdout.read(), stderr.read())
+        return subprocess.CompletedProcess(argv, code, output, stderr.read())
+
+
+def _output_text(reader, end: int = -1) -> str:
+    """The output up to byte `end` (all of it by default), leaving `reader` positioned there."""
+    reader.seek(0)
+    return reader.read(end).decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _wait_for_exit(proc, timeout, reader, finished) -> int | None:
+    """The exit code, or None once a finished turn has been silent for FINISH_GRACE seconds."""
+    if finished is None:
+        return proc.wait(timeout=timeout)
+    now = time.monotonic()
+    deadline, quiet_since, checked = now + timeout, now, False
+    while True:
+        try:
+            return proc.wait(timeout=max(0.0, min(1.0, deadline - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            now = time.monotonic()
+            if now >= deadline:
+                raise
+        if reader.read():
+            quiet_since, checked = now, False
+        elif not checked and now - quiet_since >= FINISH_GRACE:
+            if finished(_output_text(reader, reader.tell())):  # only what has been silent this long
+                return None
+            checked = True
+
+
+@dataclass
+class CodexOutput:
+    """What a `codex exec --json` stream says, in the terms its plain text mode used."""
+    finished: bool = False
+    answer: str = ""
+    messages: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    events: bool = False  # whether any line was an event
+    other: str = ""  # lines that are not events, such as a launcher's own error
+
+
+def _codex_output(stdout: str) -> CodexOutput:
+    out, other = CodexOutput(), []
+    candidate = False  # the latest activity is a message that may be the answer
+    for line in stdout.split("\n"):  # splitlines() also splits on separators that JSON strings may contain
+        try:
+            event = json.loads(line)
+            kind = event["type"]
+        except (ValueError, RecursionError, TypeError, KeyError):
+            other.append(line)
+            continue
+        out.events = True
+        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+        if kind == "item.completed" and item.get("type") == "agent_message":
+            out.messages.append(str(item.get("text") or ""))
+            out.finished = item.get("phase") == "final_answer"
+            candidate = item.get("phase") != "commentary"  # a message without a phase counts once the turn ends
+        elif kind in ("item.started", "turn.started", "turn.failed", "error"):
+            out.finished = candidate = False  # a hook can send Codex back to work after its final answer
+        elif kind == "turn.completed":
+            out.finished = candidate
+        if kind in ("error", "turn.failed"):
+            error = event.get("error") if isinstance(event.get("error"), dict) else event
+            text = str(error.get("message") or "")
+            if text and text not in out.errors:
+                out.errors.append(text)
+    out.answer = out.messages[-1] if out.finished and out.messages else ""
+    out.other = "\n".join(other)
+    return out
+
+
+def _codex_finished(stdout: str) -> bool:
+    return bool(_codex_output(stdout).answer.strip())
 
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
@@ -1033,6 +1124,11 @@ def _time_left(deadline, argv, timeout):
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, timeout)
     return remaining
+
+
+def _keep_pty_output(exc, chunks) -> None:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        exc.output = ANSI.sub("", "".join(chunks)).replace("\r", "")
 
 
 def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
@@ -1080,10 +1176,11 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
                 if isinstance(item, Exception):
                     raise item
                 chunks.append(item)
-        except BaseException:
+        except BaseException as exc:
             _kill_tree(proc)
             with contextlib.suppress(Exception):
                 proc.terminate(force=True)
+            _keep_pty_output(exc, chunks)
             raise
         code = proc.exitstatus if proc.exitstatus is not None else 0
         return ANSI.sub("", "".join(chunks)).replace("\r", ""), code
@@ -1113,8 +1210,9 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
             while not (exited := os.waitpid(pid, os.WNOHANG))[0]:
                 time.sleep(min(0.05, _time_left(deadline, argv, timeout)))
             _, status = exited
-        except BaseException:
+        except BaseException as exc:
             arm(False)
+            _keep_pty_output(exc, chunks)
             with contextlib.suppress(OSError):
                 os.killpg(pid, signal.SIGKILL)
             with contextlib.suppress(OSError):
@@ -1125,6 +1223,20 @@ def _run_pty(argv, cwd, timeout) -> tuple[str, int]:
         finally:
             os.close(fd)
     return ANSI.sub("", "".join(chunks)).replace("\r", ""), os.waitstatus_to_exitcode(status)
+
+
+LOGIN_CUE = re.compile(r"\b(?:sign(?:ing)?|log(?:ging)?)[ -]?in\b|oauth|authoriz|authenticat|browser"
+                       r"|\b(?:device|verification|one-time|login)[ _-]?code\b", re.I)
+LOGIN_SECRET = re.compile(r"https?://|\bcode\b", re.I)
+
+
+def _partial_report(name: str, output: str, timeout: int) -> str:
+    """What a member had said when its time ran out, labelled so that nobody takes it for an answer."""
+    if name == "codex":  # its messages are the model's own words, never the CLI's login prompt
+        output = "\n\n".join(_codex_output(output).messages)
+    elif looks_like_auth(output) or (LOGIN_CUE.search(output) and LOGIN_SECRET.search(output)):
+        output = ""  # a login prompt can carry a link or code
+    return f"(Unfinished: stopped after {timeout}s. Output so far:)\n\n{output.strip()}" if output.strip() else ""
 
 
 def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Path, cfg: dict,
@@ -1166,6 +1278,7 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                                       text=True, encoding="utf-8", errors="replace").stdout
                        for cmd in (["status", "--porcelain"], ["diff", "HEAD"]))
     before_state = tree_state() if write else ""
+    stopped = False  # finished its turn, then had to be stopped
     try:
         with contextlib.ExitStack() as execution:
             # Codex writes its last message before Council can classify the exit.
@@ -1186,10 +1299,25 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                 deadline = time.monotonic() + timeout
                 before_spawn()
                 result.started_at = time.time()
-                done = _run_plain(argv, stdin_text, cwd, timeout)
+                if name == "codex":
+                    # The event stream marks the final answer, so a process that then hangs is not a failure.
+                    if "--json" not in argv:
+                        argv[2:2] = ["--json"]
+                    done = _run_plain(argv, stdin_text, cwd, timeout, _codex_finished)
+                    events = _codex_output(done.stdout)
+                    stdout = events.answer if events.events else events.other
+                    # Plain mode prints errors on stderr, where the failure checks look for them.
+                    done.stderr = "\n".join([done.stderr, events.other if events.events else "",
+                                             *(f"ERROR: {text}" for text in events.errors)])
+                    stopped = done.returncode is None
+                    if stopped:
+                        result.notes.append("Codex finished but did not exit, so Council stopped it.")
+                else:
+                    done = _run_plain(argv, stdin_text, cwd, timeout)
+                    stdout = done.stdout
                 result.exit_code, result.stderr = done.returncode, done.stderr
-                stdout = done.stdout
-                text = adapter.read_answer(stdout, provider_file)
+                # A stopped Codex may have left an older or half-written answer file.
+                text = stdout if stopped else adapter.read_answer(stdout, provider_file)
                 if name == "gemini" and done.returncode == 0 and not text.strip():
                     changed = write and tree_state() != before_state
                     if changed:
@@ -1202,17 +1330,19 @@ def run_member(name: str, prompt_file: Path, workspace: Path | None, out_dir: Pa
                         result.started_at = time.time()
                         text, result.exit_code = _run_pty(argv, cwd, remaining)
                         result.used_pty = True
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 result.timed_out = True
-                text = ""
+                text = _partial_report(name, exc.output or "", timeout)
             result.text = text.strip()
             if result.exit_code not in (0, None):
                 prompt = prompt_file.read_text(encoding="utf-8", errors="replace")
                 _classify_failure(result, stdout, prompt)
             if name == "codex" and not (result.auth_problem or result.refused or result.timed_out):
-                if provider_file.is_file():
+                if stopped:
+                    out_file.write_text(result.text, encoding="utf-8")
+                elif provider_file.is_file():
                     shutil.copyfile(provider_file, out_file)
-        result.ok = bool(result.text) and result.exit_code == 0 and not result.timed_out
+        result.ok = bool(result.text) and (result.exit_code == 0 or stopped) and not result.timed_out
         denied = AGY_DENIED.search(result.text) if name == "gemini" else None
         if denied:
             result.ok = False
