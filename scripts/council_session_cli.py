@@ -391,7 +391,9 @@ def _supervise_detach(session, state, chair_options: list[str]) -> int:
     except (OSError, subprocess.SubprocessError) as exc:
         # A start that failed late may still have launched. Stopping the key also prevents a later launch.
         if council_process.stop(processes, key):
-            print(f"Could not launch the supervisor: {exc}. See log: {log_path}", file=sys.stderr)
+            print(f"Could not launch the supervisor: {exc}. If it ran briefly, a chair that it already started may "
+                  f"still be running. Check it with: {_status_command(session_dir)}\nSee log: {log_path}",
+                  file=sys.stderr)
         else:
             print(f"The supervisor launch failed ({exc}), but it may still be running. Check it with: "
                   f"{_status_command(session_dir)}\nSee log: {log_path}", file=sys.stderr)
