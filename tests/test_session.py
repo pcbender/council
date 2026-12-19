@@ -366,7 +366,17 @@ class SessionTest(unittest.TestCase):
         folder = self.repo / ".council" / "runs" / run_name
         folder.mkdir(parents=True, exist_ok=True)
         council.save_ledger(folder, ledger)
+        (folder / "swarm-change.json").write_text("{}", encoding="utf-8")  # its task began
         return ledger
+
+    def test_a_run_that_never_began_needs_no_reviewers(self):
+        self.running_chair("a")
+        self.with_run(chairs=("a",), authors=("b",))
+        ledger = {"chairs": ["a"], "authors": ["b"], "policy": {"votes": 1}}
+        with mock.patch.object(council, "load_ledger", return_value=ledger):
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), ["c"])
+            (self.repo / ".council" / "runs" / "r1" / "swarm-change.json").unlink()
+            self.assertEqual(self.session._needed_reviewers(self.session.read()), [])
 
     def test_selection_spares_a_member_a_change_still_needs_as_its_reviewer(self):
         self.running_chair("a")
@@ -687,13 +697,39 @@ class SessionTest(unittest.TestCase):
         self.created(ident)  # the run was opened, then Swarm refused the task
         self.work.finish(self.session, ident, exit=2, message="refused", leftover=True)
         self.step()
-        with self.assertRaisesRegex(SessionError, "still being stopped"):
-            self.ask_work(chair, epoch, "t1")
-        with self.session._txn() as s:
-            s["assignments"][ident]["leftover_stopped"] = True
-        again = self.ask_work(chair, epoch, "t1")
+        again = self.ask_work(chair, epoch, "t1")  # accepted at once, so the chair can wait for it
+        with mock.patch.object(self.work, "stop", return_value=False):
+            self.step()
+        self.assertEqual(self.row(again)["status"], "requested")  # what the first left behind still runs
+        self.step()
+        self.step()
+        self.assertEqual(self.row(again)["status"], "running")
         self.assertNotEqual(self.row(again)["run"], self.row(ident)["run"])
         self.assertEqual(self.session.read()["tasks"]["t1"]["run"], self.row(again)["run"])
+
+    def test_a_step_that_keeps_failing_the_same_way_is_not_repeated(self):
+        chair, epoch = self.running_chair("a")
+        self.with_run()
+        def fail(error, kind="return", **details):
+            ident = self.session.request_work(chair, epoch, "t1", kind, **details)
+            self.step()
+            self.work.finish(self.session, ident, error=error)
+            self.step()
+        same = dict(fingerprint="f", text="again")
+        fail("nobody can review it", **same)
+        fail("nobody can review it", **same)
+        with self.assertRaisesRegex(SessionError, "nobody can review it"):
+            self.session.request_work(chair, epoch, "t1", "return", **same)
+        self.assertEqual(self.session.read()["assignments"][list(self.session.read()["assignments"])[-1]]["status"],
+                         "reported")  # the refusal changed nothing
+        fail("nobody can review it", fingerprint="f", text="something else")  # another step is another attempt
+        fail("busy", **same)
+        fail("no worker", **same)
+        fail("no worker", **same)
+        self.world.now += 901  # what stood in the way may be gone by now
+        with self.session._txn() as s:
+            s["lease"]["renewed_at"] = self.world.now
+        self.session.request_work(chair, epoch, "t1", "return", **same)
 
     def test_a_chair_gives_itself_only_fast_work(self):
         chair, epoch = self.running_chair("a")

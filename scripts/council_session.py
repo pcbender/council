@@ -39,6 +39,7 @@ MANDATE = {"soft_percent": 90, "margin_percent": 5, "checkpoint_seconds": 120, "
 WORK = {"dispatch": ("member", "tier", "brief"), "answer": ("text",), "resume": (), "review": (), "gate": (),
         "approve": ("fingerprint",), "return": ("fingerprint", "text"), "reconcile_op": ("op_id", "note"),
         "commit": ("message",)}
+REPEATS = 2  # failures of one step in a row, with the same outcome, before a chair must do something else
 WRITE_WORK = frozenset({"dispatch", "answer", "resume", "return", "commit"})
 STRIKES = 3  # consecutive doubtful observations before a working chair is replaced
 FAILURES = 4  # consecutive failures before a member waits for the owner instead of another try
@@ -338,11 +339,8 @@ class Session:
                 if details["member"] == chair and details["tier"] != "fast":
                     raise SessionError(f"You are {chair}. Work you give yourself is for small changes: its tier must "
                                        "be fast. Give harder work to another member.")
-                # Swarm saves its task before any worker starts, so a run without one never began.
-                if item.get("run") and any(self._run_folder(s, item["run"]).glob("swarm-*.json")):
+                if item.get("run") and self._begun(s, item["run"]):
                     raise SessionError(f"Task {task} already has run {item['run']}; resume or reconcile it instead.")
-                if any(a["task"] == task and self._leftover(a) for a in s["assignments"].values()):
-                    raise SessionError(f"Task {task}'s last dispatch is still being stopped; wait, then try again.")
                 brief = details.pop("brief").encode("utf-8", "surrogatepass")
                 details["brief_sha256"] = hashlib.sha256(brief).hexdigest()
                 path = self.brief_path(ident)
@@ -355,6 +353,9 @@ class Session:
                 raise SessionError(f"Task {task}'s run {item['run']} was released from this session.")
             elif not (self._run_folder(s, item["run"]) / self.core.LEDGER_NAME).exists():
                 raise SessionError(f"Task {task}'s dispatch did not create its run; dispatch it again.")
+            if failure := self._repeated_failure(s, task, kind, details):
+                raise SessionError(f"This step just failed {REPEATS} times in the same way: {failure} Do something "
+                                   "else, or ask the owner.")
             for row in s["assignments"].values():
                 if row["task"] == task and row["status"] == "reported":
                     row["status"] = "closed"
@@ -652,6 +653,23 @@ class Session:
     def _run_folder(self, s: dict, run: str) -> Path:
         return Path(s["checkout"]) / ".council" / "runs" / run
 
+    def _repeated_failure(self, s: dict, task: str, kind: str, details: dict) -> str:
+        """Why the task's last steps failed, if they were all this one, recently, with the same outcome. Otherwise a
+        chair could repeat a hopeless step for as long as its quota lasts."""
+        def failure(row):
+            result = row["result"] or {}
+            return str(result.get("error") or result.get("exit") and (result.get("message") or "it failed") or "")
+
+        last = [a for a in s["assignments"].values() if a["task"] == task][-REPEATS:]
+        same = [failure(a) for a in last if (a["kind"], a["details"]) == (kind, details)
+                and self.clock() - a["since"] <= s["mandate"]["recheck_seconds"]]
+        return _plain(same[0]) if len(same) == REPEATS and len(set(same)) == 1 else ""
+
+    def _begun(self, s: dict, run: str) -> bool:
+        """Swarm saves its task before any worker starts, so a run without one never began. Its task can be dispatched
+        again in a new run, which waits like any write step until nothing is left of the first."""
+        return any(self._run_folder(s, run).glob("swarm-*.json"))
+
     @staticmethod
     def _leftover(row: dict) -> bool:
         """A finished step whose leftover process could not be stopped yet."""
@@ -679,7 +697,8 @@ class Session:
         released = set(s.get("released_runs") or ())
         needed, critical = set(), set()
         for item in s["tasks"].values():
-            if item["status"] == "done" or not item.get("run") or item["run"] in released:
+            if (item["status"] == "done" or not item.get("run") or item["run"] in released
+                    or not self._begun(s, item["run"])):
                 continue
             try:
                 ledger = self.core.load_ledger(self._run_folder(s, item["run"]))
