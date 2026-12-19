@@ -343,6 +343,36 @@ class SessionCliTest(unittest.TestCase):
         self.assertIn(f"{self.ESCAPED} (k)", stderr.getvalue())
         self.assertEqual(len(stderr.getvalue().splitlines()), 1)
 
+    def test_prefer_and_status_say_what_becomes_of_the_request(self):
+        folder = self.running()
+
+        def prefer(name, **row):
+            if row:
+                with self.session()._txn() as s:
+                    s["resources"] = {name: {"name": name, "recovers_at": None, "reason": "", **row}}
+            code, out, err = self.invoke("prefer", "--dir", folder, name, "--user-confirmed")
+            self.assertEqual((code, err, len(out.splitlines())), (0, "", 1))
+            status = self.invoke("status", "--dir", folder)[1]
+            if name != "none":
+                self.assertIn(out, status)  # the same line, for as long as the request is open
+            else:
+                self.assertNotIn("preferred chair:", status)
+            return out
+
+        out = prefer("b", eligible=False, reason="pool at 89.4%, limit 85%", recovers_at=self.now + 60)
+        self.assertIn("preferred chair: b cannot take over now: pool at 89.4%, limit 85%.", out)
+        self.assertIn("stays open", out)
+        self.assertIn(f"expected {session_cli._local_time(self.now + 60)}", out)
+        self.assertNotIn("expected", prefer("b", eligible=False, reason="login expired"))
+        self.assertIn(r"login expired\nnext: line", prefer("b", eligible=False, reason="login expired\nnext: line"))
+        self.assertIn("b is eligible and takes over", prefer("b", eligible=True))
+        self.assertIn("c has not been checked yet", prefer("c"))
+        self.assertIn("a is the chair", prefer("a"))
+        self.assertIn("none", prefer("none"))
+        prefer("b")
+        self.assertEqual(self.invoke("cancel", "--dir", folder, "--user-confirmed")[0], 0)
+        self.assertIn("b did not take over before the session ended", self.invoke("status", "--dir", folder)[1])
+
     def test_owner_controls_and_grant_limits(self):
         folder = self.running()
         code, _, err = self.invoke("add-task", "--dir", folder, "--chairman", "a", "--epoch", "1",

@@ -129,7 +129,8 @@ def assess(session: dict, readings: dict, now: float) -> dict[str, dict]:
             row.update(kind="auth", reason="login expired")
         elif spent:
             resets = [p.get("resets_at") for p in spent]
-            row.update(kind="quota", reason=_plain(f"{', '.join(p.get('label') or p['id'] for p in spent)} at {row['used']}%"),
+            labels = ", ".join(p.get("label") or p["id"] for p in spent)
+            row.update(kind="quota", reason=_plain(f"{labels} at {row['used']:.4g}%, limit {limit:g}%"),
                        recovers_at=None if None in resets else max(resets))
         elif session["failures"].get(name, 0) >= FAILURES:
             row.update(kind="failing", reason=f"failed {session['failures'][name]} times in a row as chair")

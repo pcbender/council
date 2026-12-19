@@ -236,6 +236,26 @@ def _line(text) -> None:
     print(_shown(text))
 
 
+def _preference(state) -> str:
+    """What becomes of the owner's choice of chair, or "" when none is open."""
+    name = state.get("override")
+    if not name:
+        return ""
+    if name == (state.get("lease") or {}).get("chair"):
+        return f"preferred chair: {name} is the chair"
+    if state["state"] in FINAL:
+        return f"preferred chair: {name} did not take over before the session ended"
+    row = (state.get("resources") or {}).get(name)
+    if not row:
+        return f"preferred chair: {name} has not been checked yet. It takes over once it is eligible"
+    if row.get("eligible"):
+        return f"preferred chair: {name} is eligible and takes over at the next step"
+    recovery = row.get("recovers_at")
+    expected = f", expected {_local_time(recovery)}" if recovery is not None else ""
+    return (f"preferred chair: {name} cannot take over now: {row.get('reason') or 'not eligible'}. The request stays "
+            f"open until it can{expected}. `session prefer none` withdraws it")
+
+
 def _display(session, state):
     """Print the status. Every line goes through `_line`, so that no stored value can start a line of its own; only
     the blocked reason may span lines, which `_shown` indents."""
@@ -243,6 +263,8 @@ def _display(session, state):
     _line(f"state: {state['state']}")
     _line(f"objective: {state['objective']}")
     _line(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
+    if preference := _preference(state):
+        _line(preference)
     _line(f"supervisor: {_supervisor_line(session)}")
     blocked = state.get("blocked")
     if blocked:
@@ -475,6 +497,7 @@ def _run(args, config, core, clock):
         session.cancel()
     elif action == "prefer":
         session.prefer(None if args.name == "none" else args.name)
+        _line(_preference(session.read()) or "preferred chair: none. The normal order applies")
     elif action == "retry":
         session.retry(args.name)
     elif action == "answer":

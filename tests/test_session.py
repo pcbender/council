@@ -349,6 +349,18 @@ class SessionTest(unittest.TestCase):
         with self.assertRaises(SessionError):
             self.session.prefer("stranger")
 
+    def test_a_choice_that_must_wait_is_explained_and_applies_later(self):
+        self.running_chair("a")
+        self.world.pools["c"]["used"] = 89.4240252673626  # enough for a chair at work, too much for a new one
+        self.session.prefer("c")
+        for _ in range(3):
+            self.step()
+        s = self.session.read()
+        self.assertEqual((s["state"], s["lease"]["chair"], s["override"]), ("RUNNING", "a", "c"))
+        self.assertRegex(s["resources"]["c"]["reason"], r" at 89\.42%, limit 85%$")
+        self.world.pools["c"]["used"] = 5
+        self.assertEqual(self.next_chair()["lease"]["chair"], "c")
+
     def with_run(self, chairs=("a",), authors=(), *, run_name="r1", task="t1"):
         """An open task whose run ledger is a stand-in: these chairs cannot chair a real run."""
         if task not in self.session.read()["tasks"]:
