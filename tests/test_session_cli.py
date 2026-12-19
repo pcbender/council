@@ -261,6 +261,9 @@ class SessionCliTest(unittest.TestCase):
 
     def test_no_stored_value_can_start_a_status_line_or_reach_the_terminal_raw(self):
         folder, ordinary = self.full_status("escape every field")
+        ordinary["override"] = "b"  # so that the ordinary status has that line too
+        with self.session()._txn() as s:
+            s["override"] = "b"
         expected = len(self.invoke("status", "--dir", folder)[1].splitlines())
 
         def rename(table):
