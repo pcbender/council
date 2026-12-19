@@ -1,6 +1,6 @@
 # Council System Specification
 
-> **Status:** Authoritative specification of implemented behavior on `main` (v0.5.0 + Phase 3 items `P3-1`–`P3-4`, as of 2026-12-18).
+> **Status:** Authoritative specification of implemented behavior on `main` (v0.5.0 + Phase 3 items `P3-1`–`P3-4`, as of 2026-12-18). `P3-5` and the code of `P3-6` are also on `main`, but not yet described in full here.
 > Unshipped work lives in [docs/plans/](plans/chairman-succession.md); strategic milestones live in [roadmap.md](roadmap.md); open issues live in [backlog.md](backlog.md).
 
 Council coordinates multiple AI coding CLIs from one interactive session (`codex`, `claude`, `gemini` via `agy`) alongside local (`ollama`) and metered (`openrouter`) workers, enforcing worktree isolation, diff-bound cross-provider review, monotonic chair authority, and owner-gated integration.
