@@ -864,6 +864,18 @@ class SessionCliTest(unittest.TestCase):
                     self.assert_refused(self.invoke("supervise", "--dir", other, *extra, "--user-confirmed"),
                                         "a, b, c")
 
+    def test_a_failed_detached_launch_points_to_the_status(self):
+        folder = self.member_session("late launch failure")
+        for stopped, says in ((True, "a chair or work step that it already started may still be running"),
+                              (False, "it may still be running")):
+            with self.subTest(stopped=stopped), \
+                    mock.patch.object(session_cli.council_process, "start", side_effect=OSError("late")), \
+                    mock.patch.object(session_cli.council_process, "stop", return_value=stopped):
+                code, _, err = self.invoke("supervise", "--dir", folder, "--detach", "--user-confirmed")
+                self.assertEqual(code, 1)
+                self.assertIn(says, err)
+                self.assertIn("session status --dir", err)
+
     def test_supervise_detach_forwards_the_agents_file_or_the_tier(self):
         folder = self.member_session("detach options")
         agents_file = folder / "agents.json"

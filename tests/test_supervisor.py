@@ -221,6 +221,32 @@ class RunTests(unittest.TestCase):
         # The second tick comes one second later, long before a routine refresh is due.
         self.assertEqual(read_status(session)["last_tick_at"], START + 1.0)
 
+    def test_an_interrupted_retry_leaves_no_temporary_file(self):
+        session = FakeSession(self.folder, ["RUNNING"])
+        with mock.patch.object(supervisor.os, "replace", side_effect=PermissionError(13, "in use")), \
+                mock.patch.object(supervisor.time, "sleep", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            supervisor._write_status(session, {"state": "RUNNING"})
+        self.assertEqual(list(self.folder.glob("*.tmp")), [])
+
+    def test_a_status_held_by_the_writer_is_read_again(self):
+        supervisor.status_path(self.folder).write_text(json.dumps({"state": "RUNNING"}), encoding="utf-8")
+        read, busy = Path.read_text, []
+
+        def refuse_at_first(path, *args, **kwargs):
+            if len(busy) < 3:
+                busy.append(path)
+                raise PermissionError(13, "in use")
+            return read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", refuse_at_first), mock.patch.object(supervisor.time, "sleep"):
+            self.assertEqual(supervisor.read_status(self.folder), {"state": "RUNNING"})
+        self.assertEqual(len(busy), 3)
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError(13, "denied")), \
+                mock.patch.object(supervisor.time, "sleep") as sleep:
+            self.assertIsNone(supervisor.read_status(self.folder))  # a lasting refusal still ends
+        self.assertLess(sleep.call_count, 20)
+
     def test_cancelled_returns_zero(self):
         session = FakeSession(self.folder, ["CANCELLED"])
         code, clock = self.run_with(session)
