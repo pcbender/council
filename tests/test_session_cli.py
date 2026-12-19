@@ -866,7 +866,7 @@ class SessionCliTest(unittest.TestCase):
 
     def test_a_failed_detached_launch_points_to_the_status(self):
         folder = self.member_session("late launch failure")
-        for stopped, says in ((True, "a chair that it already started may still be running"),
+        for stopped, says in ((True, "a chair or work step that it already started may still be running"),
                               (False, "it may still be running")):
             with self.subTest(stopped=stopped), \
                     mock.patch.object(session_cli.council_process, "start", side_effect=OSError("late")), \
