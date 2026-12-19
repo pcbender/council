@@ -15,7 +15,7 @@ import uuid
 
 from council_agents import chair_agents, chair_monitor, load_agents
 import council_process
-from council_session import FINAL, Session, SessionError
+from council_session import FINAL, Session, SessionError, assess
 import council_supervisor
 from council_work import Work
 
@@ -236,6 +236,36 @@ def _line(text) -> None:
     print(_shown(text))
 
 
+def _preference(session, state) -> str:
+    """Where the owner's choice of chair stands, or "" when none is open: what is known, not what comes next."""
+    name, now = state.get("override"), session.clock()
+    if not name:
+        return ""
+    if state["state"] in FINAL:
+        return f"preferred chair: {name}, when the session ended"
+    lease = state.get("lease") or {}
+    if (state["state"] == "RUNNING" and name == lease.get("chair") and lease.get("started")
+            and now - lease["renewed_at"] < state["mandate"]["lease_seconds"]):
+        return f"preferred chair: {name} is the chair"
+    readings = state.get("readings") or {}
+    row = assess(state, readings, now).get(name) if name in readings else None  # the stored rows may be outdated
+    if not row:
+        known = "not checked yet"
+    elif row["eligible"]:
+        known = "eligible at the last check"
+    else:
+        recovery = row["recovers_at"]
+        known = f"not eligible: {row['reason']}" + (
+            f", expected recovery {_local_time(recovery)}" if recovery is not None else "")
+    holds = [text for held, text in (
+        (state["state"] in ("SUCCESSION", "REACTIVATING"), "a change of chair is under way"),
+        (state["state"] in ("HIBERNATING", "BLOCKED"), f"the session is {state['state'].lower()}"),
+        (state.get("paused"), "the session is paused"),
+        (not council_supervisor.lock_held(session.core, session.folder), "no supervisor is running")) if held]
+    held = f", but {' and '.join(holds)}" if holds else ""
+    return f"preferred chair: {name}, {known}. The request stays open{held}. `session prefer none` withdraws it"
+
+
 def _display(session, state):
     """Print the status. Every line goes through `_line`, so that no stored value can start a line of its own; only
     the blocked reason may span lines, which `_shown` indents."""
@@ -243,6 +273,8 @@ def _display(session, state):
     _line(f"state: {state['state']}")
     _line(f"objective: {state['objective']}")
     _line(f"chair: {lease.get('chair') or 'none'} | epoch: {state.get('epoch', 0)}")
+    if preference := _preference(session, state):
+        _line(preference)
     _line(f"supervisor: {_supervisor_line(session)}")
     blocked = state.get("blocked")
     if blocked:
@@ -475,6 +507,7 @@ def _run(args, config, core, clock):
         session.cancel()
     elif action == "prefer":
         session.prefer(None if args.name == "none" else args.name)
+        _line(_preference(session, session.read()) or "preferred chair: none")
     elif action == "retry":
         session.retry(args.name)
     elif action == "answer":

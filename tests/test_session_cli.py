@@ -261,6 +261,9 @@ class SessionCliTest(unittest.TestCase):
 
     def test_no_stored_value_can_start_a_status_line_or_reach_the_terminal_raw(self):
         folder, ordinary = self.full_status("escape every field")
+        ordinary["override"] = "b"  # so that the ordinary status has that line too
+        with self.session()._txn() as s:
+            s["override"] = "b"
         expected = len(self.invoke("status", "--dir", folder)[1].splitlines())
 
         def rename(table):
@@ -270,6 +273,7 @@ class SessionCliTest(unittest.TestCase):
             "objective": lambda s, text: s.update(objective=text),
             "epoch": lambda s, text: s.update(epoch=text),
             "lease chair": lambda s, text: s["lease"].update(chair=text),
+            "preferred chair": lambda s, text: s.update(override=text),
             "blocked kind": lambda s, text: s.update(blocked={"kind": text, "reason": "r"}),
             "candidate name": lambda s, text: s["mandate"].update(chairs=["a", "b", text]),
             "candidate reason": lambda s, text: s["resources"]["a"].update(reason=text),
@@ -342,6 +346,55 @@ class SessionCliTest(unittest.TestCase):
             self.assertEqual(session_cli._finish_ended(self.session(), None, self.clock), 1)
         self.assertIn(f"{self.ESCAPED} (k)", stderr.getvalue())
         self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+
+    def test_prefer_and_status_say_where_the_request_stands(self):
+        folder = self.running()
+
+        def change(**values):
+            with self.session()._txn() as s:
+                s.update(values)
+
+        def read(used, **more):
+            pool = {"id": "p", "label": "weekly", "used": used, "resets_at": self.now + 60, "confidence": "measured"}
+            change(readings={"b": {"pools": [pool], **more}})
+
+        def prefer(name):
+            code, out, err = self.invoke("prefer", "--dir", folder, name, "--user-confirmed")
+            self.assertEqual((code, err, len(out.splitlines())), (0, "", 1))
+            status = self.invoke("status", "--dir", folder)[1]
+            self.assertIn(out, status) if name != "none" else self.assertNotIn("preferred chair:", status)
+            return out
+
+        with mock.patch.object(council_supervisor, "lock_held", return_value=True):
+            self.assertIn("preferred chair: b, not checked yet. The request stays open. ", prefer("b"))
+            read(89.4240252673626)
+            self.assertIn("b, not eligible: weekly at 89.42%, limit 85%, expected recovery "
+                          f"{session_cli._local_time(self.now + 60)}. The request stays open. ", prefer("b"))
+            read(5)
+            self.assertIn("b, eligible at the last check. The request stays open. ", prefer("b"))
+            for state, hold in (("HIBERNATING", "the session is hibernating"), ("BLOCKED", "the session is blocked"),
+                                ("SUCCESSION", "a change of chair is under way"),
+                                ("REACTIVATING", "a change of chair is under way")):
+                change(state=state)
+                self.assertIn(f"stays open, but {hold}. ", prefer("b"))
+                self.assertNotIn("is the chair", prefer("a"))  # it may be the one that is replaced
+            change(state="RUNNING", paused=True)
+            self.assertIn("stays open, but the session is paused. ", prefer("b"))
+            change(paused=False)
+            self.assertEqual(prefer("a"), "preferred chair: a is the chair\n")
+            change(cooldowns={"b": self.now + 60})
+            self.assertIn("not eligible: recently failed as chair", prefer("b"))
+            self.assertEqual(self.invoke("retry", "--dir", folder, "b", "--user-confirmed")[0], 0)
+            self.assertIn("b, eligible at the last check", prefer("b"))  # at once, not after the next check
+            read(99)
+            self.now += 61
+            self.assertIn("b, eligible at the last check", prefer("b"))  # its quota was reset meanwhile
+            read(5, error="x\ny: z")
+            self.assertIn(r"b, not eligible: x\ny: z. The", prefer("b"))
+            self.assertEqual(prefer("none"), "preferred chair: none\n")
+        self.assertIn("stays open, but no supervisor is running. ", prefer("b"))
+        self.assertEqual(self.invoke("cancel", "--dir", folder, "--user-confirmed")[0], 0)
+        self.assertIn("preferred chair: b, when the session ended\n", self.invoke("status", "--dir", folder)[1])
 
     def test_owner_controls_and_grant_limits(self):
         folder = self.running()
